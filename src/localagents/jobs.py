@@ -254,6 +254,9 @@ class Job:
     # shows it (the two summaries agree); the transcript's [start] line names it, and a
     # resume_job of this job runs with it unless the call passes its own
     _background_tasks: bool | None = field(default=None, repr=False)
+    # the caller's own sampling argument (levers["sampling"] is it laid over the config's
+    # defaults): runtime only, like the above, kept for a resume_job of this job
+    _sampling_call: dict[str, Any] | None = field(default=None, repr=False)
     _done: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
     _conn: sqlite3.Connection | None = field(default=None, repr=False)  # the store's db connection
     _pending_tools: dict[str, int] = field(default_factory=dict, repr=False)  # tool_use_id -> rowid of its tool_calls row (spec write rule)

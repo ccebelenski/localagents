@@ -40,5 +40,18 @@ endpoints:
     host: strata-box
     # api_key: sk-...                      # for a server started with --api-key; sent on every call, never shown to the agent
 
+# Sampler defaults, by endpoint (or "*": every endpoint) and served model (an exact id, a glob,
+# or "*"). The one place a model is named here, and only as a pattern: whichever model matches
+# when a job starts gets these. The more specific model match wins, then the named endpoint over
+# "*"; run_agent's and local_complete's `sampling` override per key. Without any, the backend's
+# own defaults decide; llama.cpp takes them from its flags, Strata greedy-decodes. Keys:
+# temperature, top_p, top_k, min_p, presence_penalty, frequency_penalty, repetition_penalty, seed.
+# The set_sampling tool writes these to models.local.yaml, whose entries replace these.
+# sampling:
+#   strata-box:
+#     "qwen3.8-*": {temperature: 0.6, top_p: 0.95, top_k: 20, min_p: 0.0}
+#   "*":
+#     "*": {temperature: 0.7}
+
 # monitor: {port: 8765, attention_hours: 24.0, retention_days: 7}   # the monitor's own section (localagents monitor); the MCP server ignores it
 

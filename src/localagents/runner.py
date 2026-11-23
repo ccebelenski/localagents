@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from .derive import DIFF_FILES_MAX, background_tasks_named
-from . import harnesses
+from . import harnesses, sampling
 from .harnesses import SessionSpec
 from .jobs import Job, prune, state_dir
 from .registry import Registry, Resolution, backend_kind, fetch_metrics, metrics_delta
@@ -373,6 +373,9 @@ async def run_job(
             f"[start] endpoint={res.endpoint.name} ({res.endpoint.url}) via shim {shim_base_url} "
             f"model={res.served_model} context={res.context or '?'} ({res.context_source or 'unknown'}) cwd={job.run_cwd}"
             f" background_tasks={'on' if background else 'off'}"
+            + (f" effort={effort}" if effort is not None else "")
+            + (f" sampling={sampling.describe(job.levers['sampling'])}"
+               if job.levers and job.levers.get("sampling") else "")
         )
         spec = SessionSpec(
             defaults=d, shim_base_url=shim_base_url, background=background,

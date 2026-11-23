@@ -36,6 +36,51 @@ resumed job keeps the value its first run had unless the call passes one, and th
 transcript's `[start]` line names it (`background_tasks=on`). An endpoint's own `env:` still
 wins over the variables this sets.
 
+`run_agent(effort=...)` sets a job's reasoning effort: `low`, `medium` or `high`; another value
+is `bad_argument`. Left out, the model runs at its own default, as before. The shim writes it
+into every request the session sends as `reasoning_effort`, and a Claude Code job also gets it
+as the session's `--effort`. Whether a
+model does anything with it is the model's business: one that has no notion of effort ignores
+it, and a calibrated row's `facts.effort` in the router's `scorecard` says `honoured` or `inert`.
+A resumed job keeps its first run's effort unless the call passes one, and the `[start]` line
+names it (`effort=low`). `local_complete(effort=...)` takes the same values for a one-shot.
+
+### Sampling
+
+Neither harness sends sampler settings of its own (beyond a token cap), so a job samples with
+whatever the backend defaults to. llama.cpp takes those from its launch flags; Strata leaves
+them to the caller and decodes greedily (three default calls, one identical answer). Two ways to
+set them, both with the keys `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`,
+`frequency_penalty`, `repetition_penalty` and `seed`:
+
+- **Per call**: `run_agent(sampling={"temperature": 0.6, "top_k": 20})`, and the same on
+  `local_complete` (whose `temperature` argument is sampling's). A key set to `null` drops that
+  default for the call, so the backend's own applies.
+- **Defaults per endpoint and model**: `set_sampling(endpoint, model, sampling)` writes them to
+  `models.local.yaml`; a `sampling:` block in `models.yaml` works the same by hand. `endpoint`
+  is a configured name or `*` (every endpoint); `model` a served id, a glob (`qwen3.8-*`) or
+  `*`. Leaving `sampling` out removes the entry (a hand-written one for the same pair applies
+  again); `{}` sets an empty one over it.
+
+```yaml
+sampling:
+  ai1:
+    "qwen3.8-*": {temperature: 0.6, top_p: 0.95, top_k: 20, min_p: 0.0}
+  "*":
+    "*": {temperature: 0.7}
+```
+
+When a job starts, every entry that matches its endpoint and served model applies, from the
+least specific to the most: `*`, then globs in file order, then the exact id, with the named
+endpoint over `*` at each of those; the call's own values go last. A job that a router places
+gets the defaults of the row it lands on. `list_models` shows each served model's defaults
+under `sampling`, and the `[start]` line names what the job sends
+(`sampling=temperature=0.6,...`); `defaults.dump_requests` shows it in each request body. A value out of its range, or a key not
+on the list, is `bad_argument`: every backend accepts an unknown key without a word, so a
+misspelt one would otherwise do nothing. `repetition_penalty` goes out under llama.cpp's name
+`repeat_penalty` too. A resumed job keeps its first run's `sampling` argument and reads the
+defaults again.
+
 `wait_jobs` is the fallback for calls that cannot background: start each job with
 `wait_s: 0` and wait on all the ids in one call. Each job's `timeout_s` counts from its
 own admission, as `wait_job`'s does, so time a job spends in the queue does not spend it,
@@ -64,12 +109,13 @@ to check with you if the id looks unfamiliar, and `list_models` flags windows un
 | tool | what it does |
 |---|---|
 | `list_models` | endpoints with live health (`host` up/down separately from the endpoint), served ids, context window, slot occupancy |
-| `run_agent` | start a job: `task`, `model`, `endpoint`, `harness` (`claude-code`/`opencode`), `cwd`, `isolation` (`none`/`worktree`), `wait_s`, `timeout_s`, `max_turns`, `permission_mode`, `allowed_tools`, `system_prompt_append`, `resume_job`, `background_tasks`, `priority`, and the router's `admit`, `tolerance` and `avoid_job` ([router.md](router.md)) |
+| `run_agent` | start a job: `task`, `model`, `endpoint`, `harness` (`claude-code`/`opencode`), `cwd`, `isolation` (`none`/`worktree`), `wait_s`, `timeout_s`, `max_turns`, `permission_mode`, `allowed_tools`, `system_prompt_append`, `resume_job`, `background_tasks`, `effort` (`low`/`medium`/`high`), `sampling`, `priority`, and the router's `admit`, `tolerance` and `avoid_job` ([router.md](router.md)) |
 | `wait_job` / `wait_jobs` / `cancel_job` | the waits block on any server's job — another server's is polled from its row in the shared database — reporting progress while they block; `wait_jobs` takes several ids (`mode` all/any); `cancel_job` stops a job this server started and returns its final record once the session's teardown has settled it (up to two minutes, with progress; a `note` says when it has not) |
 | `job_status` / `job_log` / `list_jobs` | read any server's jobs, from the database; `job_log(tools=N)` adds the last N tool calls and carries a `note` when neither the finished job's `transcripts` row nor its directory exists — a finished job's transcript is read from the database, so it outlives the file's retention — `job_log(tail_lines=0)` returns the whole transcript, `list_jobs(all=True)` spans every server's, and the listing answers with the 50 newest by default (`limit=0` lists everything) |
 | `foreign_job` | the answer only `cancel_job` and `run_agent(resume_job=…)` give for a job another server started (they need its process); the waits and the three reads above work on any job |
 | `register_endpoint` | add a server from inside a session (written to `models.local.yaml`) |
-| `local_complete` | one-shot generation with no tools — summaries, drafts, classification |
+| `set_sampling` | set the sampler defaults for a model on an endpoint (written to `models.local.yaml`; [Sampling](#sampling)) |
+| `local_complete` | one-shot generation with no tools — summaries, drafts, classification; `effort` and `sampling` as for `run_agent` |
 
 ## The `local-agent` subagent
 
@@ -100,7 +146,7 @@ that, so it never picks a model for you. With
 no `model:` it refuses to start, and if the model isn't up it returns the
 `model_unavailable` error so Claude asks you as usual. Other header keys: `endpoint`,
 `cwd`, `isolation`, `max_turns`, `timeout_s`, `permission_mode`, `resume_job`,
-`background_tasks`. A resume header is
+`background_tasks`, `effort`, `sampling` (a JSON object). A resume header is
 the one case where `model:` can be left out: a resumed job continues on the model that
 ran the original session.
 

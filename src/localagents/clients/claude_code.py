@@ -27,6 +27,5 @@ WAIT_MORE = """\
 
 REVIEWER = "Claude"
 
-WAIT_S = """\
-Claude Code backgrounds a long call,
-        its record a task notification. Use for every job, swarms included."""
+WAIT_S = ("Claude Code backgrounds a long call, its record a task notification. Use for every job, "
+          "swarms included.")

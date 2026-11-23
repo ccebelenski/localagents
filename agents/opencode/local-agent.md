@@ -1,5 +1,5 @@
 ---
-description: "Runs a task on a LOCAL model through the localagents MCP server and reports the job record when it finishes. It never picks a model - you must. Call the server's list_models first, choose a served id, and start the prompt with a header line 'model: <served id>' (optional header lines: isolation, endpoint, cwd, max_turns, timeout_s, permission_mode, resume_job, background_tasks), then a line of three dashes, then the brief."
+description: "Runs a task on a LOCAL model through the localagents MCP server and reports the job record when it finishes. It never picks a model - you must. Call the server's list_models first, choose a served id, and start the prompt with a header line 'model: <served id>' (optional header lines: isolation, endpoint, cwd, max_turns, timeout_s, permission_mode, resume_job, background_tasks, effort, sampling), then a line of three dashes, then the brief."
 mode: subagent
 steps: 20
 permissions:
@@ -35,10 +35,11 @@ Add a --json flag to the CLI in src/app/cli.py and cover it in tests/test_cli.py
 ```
 
 Header keys are `run_agent` arguments: `model`, `endpoint`, `isolation`, `cwd`, `max_turns`,
-`timeout_s`, `permission_mode`, `resume_job`, `background_tasks`. Pass the ones present; leave out
-the rest. `max_turns` and `timeout_s` are passed as numbers and `background_tasks: true` or
-`false` as a boolean, not as text. If the header has any other key, ignore it and say so in your
-report. If there is no `---` line, there is no header.
+`timeout_s`, `permission_mode`, `resume_job`, `background_tasks`, `effort` (`low`, `medium` or
+`high`), `sampling` (a JSON object). Pass the ones present; leave out the rest. `max_turns` and
+`timeout_s` are passed as numbers, `background_tasks: true` or `false` as a boolean and
+`sampling` as an object, not as text. If the header has any other key, ignore it and say so in
+your report. If there is no `---` line, there is no header.
 
 ## Steps
 

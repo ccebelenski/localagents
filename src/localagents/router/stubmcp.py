@@ -2,9 +2,9 @@
 docs/superpowers/specs/2026-11-02-calibration-set-design.md §3, §11).
 
 The tool-use probes need a `localagents` MCP server the session can call without a fleet
-behind it. This module serves the real server's ten tool names — same parameters, same
-docstring first lines — and answers from `CANNED`, a module constant checkers can import and
-compare against. Nothing dispatches: everything that would put work on a model answers
+behind it. This module serves the real server's ten job tools — same names, parameters and
+docstring first lines; set_sampling, a config write no probe needs, is left out — and answers
+from `CANNED`, a module constant checkers can import and compare against. Nothing dispatches: everything that would put work on a model answers
 `{"error": "refused", ...}`. Every call appends one JSON line ``{"t", "tool", "args"}`` to the
 file named by $LOCALAGENTS_STUB_LOG; with no such env the answers stay and nothing is written,
 so a probe whose checker does not grade adherence still runs the same server.
@@ -114,6 +114,8 @@ async def run_agent(
     avoid_job: str | None = None,
     background_tasks: bool | None = None,
     harness: str | None = None,
+    effort: str | None = None,
+    sampling: dict[str, Any] | None = None,
     ctx: Context | None = None,
 ) -> dict[str, Any]:
     """Delegate a task to an agent on a local model and (with `wait_s`) wait for the result."""
@@ -125,7 +127,7 @@ async def run_agent(
                           "resume_job": resume_job, "timeout_s": timeout_s,
                           "priority": priority, "admit": admit, "tolerance": tolerance,
                           "avoid_job": avoid_job, "background_tasks": background_tasks,
-                          "harness": harness})
+                          "harness": harness, "effort": effort, "sampling": sampling})
     return dict(_REFUSAL)
 
 
@@ -179,11 +181,12 @@ async def cancel_job(job_id: str) -> dict[str, Any]:
 @mcp.tool()
 async def local_complete(prompt: str, model: str | None = None, endpoint: str | None = None,
                          system: str | None = None, max_tokens: int = 4096,
-                         temperature: float | None = None) -> dict[str, Any]:
+                         temperature: float | None = None, effort: str | None = None,
+                         sampling: dict[str, Any] | None = None) -> dict[str, Any]:
     """One-shot completion on a local model, no tools, no agent loop. Cheap offload for"""
     _record("local_complete", {"prompt": prompt, "model": model, "endpoint": endpoint,
                                "system": system, "max_tokens": max_tokens,
-                               "temperature": temperature})
+                               "temperature": temperature, "effort": effort, "sampling": sampling})
     return dict(_REFUSAL)
 
 

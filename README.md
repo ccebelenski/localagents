@@ -308,7 +308,8 @@ endpoints:
 ```
 
 `endpoints` are the servers; besides them the file holds only the optional `defaults:`,
-the router's `pools:` ([docs/router.md](docs/router.md)) and the monitor's `monitor:`; which
+the sampler defaults' `sampling:` ([docs/using.md](docs/using.md#sampling)), the router's
+`pools:` ([docs/router.md](docs/router.md)) and the monitor's `monitor:`; which
 model a server is serving is found by probing it. Order is priority: with no model
 named, the first endpoint that is up and serving something wins. `backend`
 (`llama.cpp`, `vllm`, `strata`, `other`) selects the probe; `host` groups endpoints

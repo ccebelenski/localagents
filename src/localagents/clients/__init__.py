@@ -44,40 +44,60 @@ Workflow:
 `local_complete`: cheap one-shot generation, no tools (summaries, drafts, classification).
 """
 
-# run_agent's description, as the raw docstring it was before 6.1 (the indentation is the
-# client's to read, so it is kept). Slots: `infer` (what local models are compared with) and
-# `wait_s` (the client's half of the wait_s argument).
+# Claude Code cuts each MCP tool description, and the server instructions, at this many
+# characters when they load up front (its default since 2.1.296, up from 2,048; tool search loads
+# a description with 16,384; CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH overrides both). An
+# argument's own description in the input schema is not cut (checked on 2.1.330: a 6,000-character
+# one arrived whole either way), so run_agent's argument text lives there (RUN_AGENT_ARGS).
+DESCRIPTION_CAP = 4096
+
+# run_agent's description: what the tool is and how to brief it. It was the raw docstring
+# before 6.1, with an `Args:` block after these lines; that block is RUN_AGENT_ARGS now.
 RUN_AGENT = """Delegate a task to an agent on a local model and (with `wait_s`) wait for the result.
 
     A headless agent session in the working tree (project CLAUDE.md): brief it like a
     junior engineer (what, where, how to verify).
-
-    Args:
-      task: The brief; be explicit, local models infer less than {infer}.
-      model: Served id, glob or fuzzy name (list_models), or a router entry's name to route
-        (the record carries `routed_by`).
-      endpoint: Force an endpoint (no `model`: whatever it serves); never beside a router entry.
-      cwd: Working directory (default: the server's).
-      isolation: none | worktree (git worktree on local-agent/<job id>, kept only if changed).
-      wait_s: If > 0, block (through the queue: `queued #n, ~m min`) for the final record,
-        else return the job id. Counts from admission, like timeout_s. Pass the job's timeout
-        (shorter: `running` while the session works); {wait_s}
-      permission_mode: acceptEdits (default) | bypassPermissions | default | plan. max_turns: Turn cap.
-      allowed_tools: Override auto-approved tools. system_prompt_append: Appended to the system prompt.
-      resume_job: Continue a job's session with `task` on its model, endpoint, cwd and
-        isolation unless a real `model` is given. Refused while it runs.
-      timeout_s: Session wall-clock cap, from admission. priority: urgent | normal | background.
-      admit: queue | now (would_queue, no job, no wait) | force (skip the wait).
-      tolerance: Routed: acceptable shortfall distance from the best row.
-      avoid_job: A job id (routed or named); routing never picks its model, naming it too is
-        bad_argument.
-      background_tasks: false: foreground only, the job ends at its result; true (config
-        default) allows background commands; a resume keeps its job's.
-      harness: claude-code (config default) | opencode; a resume keeps its job's.
     """
-# (Epic 6.7: `harness` described, the job sentences harness-neutral; four argument sentences
-# tightened to stay under Claude Code's 2048-character description cap. tests/test_clients.py
-# lists every change since the 6.1 snapshot.)
+
+# Each run_agent argument's description, written into the tool's input schema by apply().
+# Slots: `infer` (what local models are compared with) and `wait_s` (the client's half of the
+# wait_s argument). Epic 6.7 tightened four of these, and `effort`/`sampling` three more, to fit
+# a 2,048-character description; out of the description there is no cap, so the 6.7 wording of
+# `model` and `endpoint` is back to the original and the others are as they were before.
+# tests/test_clients.py holds each against the 6.1 snapshot's `Args:` block.
+RUN_AGENT_ARGS = {
+    "task": "The brief; be explicit, local models infer less than {infer}.",
+    "model": "Served id, glob or fuzzy name (list_models), or a router entry's name to route "
+             "(the record names the real endpoint and model, plus `routed_by`).",
+    "endpoint": "Force an endpoint (no `model`: whatever it serves). A router entry routes alone: "
+                "a real `model` or `endpoint` beside it is bad_argument.",
+    "cwd": "Working directory (default: the server's).",
+    "isolation": "none | worktree (git worktree on local-agent/<job id>, kept only if changed).",
+    "wait_s": "If > 0, block (through the queue: `queued #n, ~m min`) for the final record, else "
+              "return the job id. Counts from admission, like timeout_s. Pass the job's timeout "
+              "(shorter: `running` while the session works); {wait_s}",
+    "permission_mode": "acceptEdits (default) | bypassPermissions | default | plan.",
+    "max_turns": "Turn cap.",
+    "allowed_tools": "Override auto-approved tools.",
+    "system_prompt_append": "Appended to the system prompt.",
+    "resume_job": "Continue a job's session with `task` on its model, endpoint, cwd and isolation "
+                  "unless a real `model` is given. Refused while it runs.",
+    "timeout_s": "Session wall-clock cap, from admission.",
+    "priority": "urgent | normal | background.",
+    "admit": "queue | now (would_queue, no job, no wait) | force (skip the wait).",
+    "tolerance": "Routed: acceptable shortfall distance from the best row.",
+    "avoid_job": "A job id (routed or named); routing never picks its model, naming it too is "
+                 "bad_argument.",
+    "background_tasks": "false: foreground only, the job ends at its result; true (config default) "
+                        "allows background commands; a resume keeps its job's.",
+    "harness": "claude-code (config default) | opencode; a resume keeps its job's.",
+    "effort": "Reasoning effort: low | medium | high (unset: the model's default); a resume keeps "
+              "its job's.",
+    "sampling": "Sampler settings, laid over the defaults set_sampling gave the model on its "
+                "endpoint (list_models shows them): any of temperature, top_p, top_k, min_p, "
+                "presence_penalty, frequency_penalty, repetition_penalty, seed. A key set to null "
+                "drops its default for this job; a resume keeps its job's.",
+}
 
 
 def from_client_info(params: Mapping[str, Any] | None) -> str | None:
@@ -114,15 +134,31 @@ def instructions(client: str) -> str:
 
 
 def run_agent_description(client: str) -> str:
+    return RUN_AGENT
+
+
+def run_agent_args(client: str) -> dict[str, str]:
     c = CLIENTS[client]
-    return RUN_AGENT.format(infer=c.REVIEWER, wait_s=c.WAIT_S)
+    return {name: text.format(infer=c.REVIEWER, wait_s=c.WAIT_S)
+            for name, text in RUN_AGENT_ARGS.items()}
 
 
 def apply(mcp: Any, client: str) -> None:
-    """Give a server the client's text: the instructions sent at initialize and run_agent's
-    description. Called once, before the server runs (initialize reads the instructions then)."""
+    """Give a server the client's text: the instructions sent at initialize, run_agent's
+    description and each of its arguments' descriptions in the input schema. Called at import
+    for the default client and again before the server runs (initialize reads the instructions
+    then). An argument the schema does not have, or one left undescribed, is a KeyError here:
+    the text and the signature never drift apart in silence."""
     mcp._lowlevel_server.instructions = instructions(client)
-    mcp._tool_manager.get_tool("run_agent").description = run_agent_description(client)
+    tool = mcp._tool_manager.get_tool("run_agent")
+    tool.description = run_agent_description(client)
+    properties = tool.parameters["properties"]
+    args = run_agent_args(client)
+    if set(args) != set(properties):
+        raise KeyError(f"run_agent arguments without text: {sorted(set(properties) - set(args))}; "
+                       f"text without an argument: {sorted(set(args) - set(properties))}")
+    for name, text in args.items():
+        properties[name]["description"] = text
 
 
 def adapt_at_handshake(mcp: Any, on_client: Any) -> None:

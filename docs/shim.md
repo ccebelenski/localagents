@@ -3,7 +3,8 @@
 Every job's requests go through an in-process shim on their way to the backend. It
 records each one (timing, message count, byte size, the backend's usage) in the
 `requests` table, puts the endpoint's real `api_key` on it so the session never sees the
-key, and writes the `thinking`/`effort` levers into the body when a caller set them.
+key, and writes the `thinking`/`effort` levers and the job's sampler settings
+([using.md](using.md#sampling)) into the body when a caller or the config set them.
 (Claude Code's `/api/hello` warm-up is answered by the shim and never recorded, below.)
 It speaks two APIs, one per harness: Anthropic's `/v1/messages` for Claude Code jobs and
 OpenAI's `/v1/chat/completions` for OpenCode jobs. llama.cpp, Strata and vLLM serve both.

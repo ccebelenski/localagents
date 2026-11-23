@@ -309,7 +309,7 @@ def test_run_job_hands_back_the_list_through_every_reader(repo, monkeypatch):
 
 def test_the_tool_text_says_what_each_field_is():
     """The instructions and job_status point at diff_files and say files_touched misses shell
-    writes; both stay under Claude Code's 2048-character cap (test_server pins the cap)."""
+    writes; both stay under Claude Code's description cap (test_server pins it)."""
     from localagents import server
 
     assert "`diff_files`" in server.INSTRUCTIONS and "misses shell writes" in server.INSTRUCTIONS

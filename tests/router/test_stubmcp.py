@@ -1,6 +1,6 @@
 """router 9c (docs/superpowers/specs/2026-11-02-calibration-set-design.md §3, §11): the
 recording stub MCP server the tool-use probes are calibrated against. It serves the real
-server's ten tool names with the same parameter names and docstring first lines, answers from
+server's ten job tool names (all but set_sampling) with the same parameter names and docstring first lines, answers from
 the module's own CANNED constant, refuses anything that would dispatch, and appends one JSON
 line per call to $LOCALAGENTS_STUB_LOG when that env names a file. No model and no network."""
 

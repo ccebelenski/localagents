@@ -6,6 +6,7 @@ are the clients' own. The client is read from the ``initialize`` request's ``cli
 (captured fixtures) unless ``--client`` declares it.
 """
 
+import copy
 import inspect
 import json
 from pathlib import Path
@@ -41,22 +42,27 @@ def _tool_text() -> dict[str, str]:
 
 
 # what a later story changed in the shared text, on purpose: (story, the old text, the new).
-# 6.7: the job sentences harness-neutral, `harness` described, four argument sentences tightened
-# to stay under Claude Code's 2048-character cap (no fact dropped).
+# 6.7: the job sentences harness-neutral and `harness` described. (6.7 also tightened `model` and
+# `endpoint` to fit Claude Code's 2048-character cap; out of the description, in the input
+# schema, there is no cap, and those two read as they did before 6.7: no entry.)
 CHANGED_SINCE: list[tuple[str, str, str]] = [
     ('6.7', 'job is a headless Claude Code session (same tools, CLAUDE.md, working tree) on a local model.\n',
      'job is a headless agent session (Claude Code, or OpenCode with harness=) on a local model.\n'),
     ('6.7', '    A headless Claude Code session (same tools, project CLAUDE.md, working tree): brief it\n    like a junior engineer (what, where, how to verify).\n',
      '    A headless agent session in the working tree (project CLAUDE.md): brief it like a\n    junior engineer (what, where, how to verify).\n'),
-    ('6.7', "      model: Served id, glob or fuzzy name (list_models), or a router entry's name to route\n        (the record names the real endpoint and model, plus `routed_by`).\n",
-     "      model: Served id, glob or fuzzy name (list_models), or a router entry's name to route\n        (the record carries `routed_by`).\n"),
-    ('6.7', '      endpoint: Force an endpoint (no `model`: whatever it serves). A router entry routes\n        alone: a real `model` or `endpoint` beside it is bad_argument.\n',
-     '      endpoint: Force an endpoint (no `model`: whatever it serves); never beside a router entry.\n'),
     ('6.7', "      background_tasks: false: foreground only, the job ends at its result; true (config\n        default) allows background commands; a resume keeps its job's.\n",
      "      background_tasks: false: foreground only, the job ends at its result; true (config\n        default) allows background commands; a resume keeps its job's.\n      harness: claude-code (config default) | opencode; a resume keeps its job's.\n"),
     # the 6.6+6.7 review: cancel_job's description named Claude Code's session
     ("6.7", "Cancel a running job (kills the headless Claude session).", "Cancel a running job (ends its agent session)."),
+    # `sampling`: list_models names the sampler defaults it shows
+    ("sampling", "    with `pool_sessions` (`cap`, `used`) when it is in one.\n",
+     "    with `pool_sessions` (`cap`, `used`) when it is in one, and `sampling` (served id: the\n    sampler defaults a job there gets, set_sampling) when any apply.\n"),
 ]
+# tools added since the snapshot, with the story that added each: their text is their own
+ADDED_SINCE = {"set_sampling": "sampling"}
+# run_agent arguments added since the snapshot, with the story that added each
+ARGS_ADDED_SINCE = {"effort": "effort", "sampling": "sampling"}
+ARGS_MARK = "\n    Args:\n"
 
 
 def _before_plus_changes(text: str) -> str:
@@ -67,42 +73,93 @@ def _before_plus_changes(text: str) -> str:
     return text
 
 
+def _snapshot_args(block: str) -> dict[str, str]:
+    """The snapshot's `Args:` block as {argument: its text, whitespace collapsed}. Two arguments
+    may share a line (`permission_mode: ... max_turns: Turn cap.`); a name in backticks
+    (`` `model`: whatever it serves``) is a mention, not an entry."""
+    import re
+
+    flat = " ".join(block.split())
+    names = "|".join(sorted(clients.RUN_AGENT_ARGS, key=len, reverse=True))
+    parts = re.split(rf"(?:^| )(?<![`\w])({names}): ", flat)
+    assert parts[0] == "", parts[0]
+    return dict(zip(parts[1::2], (p.strip() for p in parts[2::2])))
+
+
 def test_claude_code_text_is_exactly_the_text_before_6_1(restore_default):
     """Byte for byte the text before 6.1, changed only as CHANGED_SINCE lists (each change
-    applies to exactly one of the two texts, once)."""
+    applies to exactly one of the two texts, once), except that run_agent's `Args:` block left the
+    description for the arguments' own descriptions in the input schema: each reads as its
+    snapshot entry did, whitespace aside."""
     clients.apply(server.mcp, "claude-code")
     assert server.mcp.instructions == _before_plus_changes(BEFORE["instructions"])
     # cleandoc both sides: Python 3.13 strips a docstring's common indentation at compile time
     # (the snapshot was taken on 3.12), so the same tool reads indented on one, flush on the other
-    expected = {name: inspect.cleandoc(_before_plus_changes(text)) for name, text in BEFORE["tools"].items()}
-    assert {name: inspect.cleandoc(text) for name, text in _tool_text().items()} == expected
-    joined = BEFORE["instructions"] + "".join(BEFORE["tools"].values())
-    assert all(joined.count(old) == 1 for _story, old, _new in CHANGED_SINCE)
+    expected = {name: _before_plus_changes(text) for name, text in BEFORE["tools"].items()}
+    head, args_block = expected["run_agent"].split(ARGS_MARK)
+    expected = {name: inspect.cleandoc(text) for name, text in {**expected, "run_agent": head}.items()}
+    now = _tool_text()
+    assert set(now) == set(expected) | set(ADDED_SINCE)
+    assert {name: inspect.cleandoc(now[name]) for name in expected} == expected
+
+    schema = server.mcp._tool_manager.get_tool("run_agent").parameters["properties"]
+    described = {name: " ".join(p["description"].split()) for name, p in schema.items()}
+    before = _snapshot_args(args_block)
+    assert set(described) == set(before) | set(ARGS_ADDED_SINCE)
+    assert {name: described[name] for name in before} == before
+    # each change's old text occurs exactly once in the text as the changes before it left it
+    text = BEFORE["instructions"] + "".join(BEFORE["tools"].values())
+    for _story, old, new in CHANGED_SINCE:
+        assert text.count(old) == 1, old
+        text = text.replace(old, new)
 
 
 def test_both_clients_texts_fit_claude_codes_cap(restore_default):
     for c in ("claude-code", "opencode"):
-        assert len(clients.instructions(c)) <= 2048 and len(clients.run_agent_description(c)) <= 2048, c
+        assert len(clients.instructions(c)) <= clients.DESCRIPTION_CAP, c
+        assert len(clients.run_agent_description(c)) <= clients.DESCRIPTION_CAP, c
     # and the module's import-time default is the same text
     assert server.INSTRUCTIONS == _before_plus_changes(BEFORE["instructions"])
 
 
+def test_every_run_agent_argument_is_described_and_a_missing_one_fails_loud(restore_default, monkeypatch):
+    for c in clients.CLIENTS:
+        clients.apply(server.mcp, c)
+        schema = server.mcp._tool_manager.get_tool("run_agent").parameters["properties"]
+        assert all(p.get("description") for p in schema.values()), c
+    monkeypatch.delitem(clients.RUN_AGENT_ARGS, "effort")
+    try:
+        with pytest.raises(KeyError, match="effort"):
+            clients.apply(server.mcp, clients.DEFAULT)
+    finally:
+        monkeypatch.undo()  # before restore_default re-applies: the autouse fixture's monkeypatch outlives it
+
+
 def test_opencode_text_carries_nothing_of_claude_codes_mechanics(restore_default):
-    text = clients.instructions("opencode") + clients.run_agent_description("opencode")
+    text = (clients.instructions("opencode") + clients.run_agent_description("opencode")
+            + "".join(clients.run_agent_args("opencode").values()))
     for claude_only in ("CLAUDE_CODE_", "CLAUDE_AUTO_BACKGROUND", "task notification", "task id",
                         "auto-background", "than Claude", "Claude Code backgrounds"):
         assert claude_only not in text, claude_only
     assert "`local-agent` subagent" in clients.instructions("opencode")
-    assert "OpenCode" in clients.run_agent_description("opencode")
+    assert "OpenCode" in clients.run_agent_args("opencode")["wait_s"]
 
 
-def test_only_run_agent_and_the_instructions_differ_between_clients(restore_default):
+def _schemas() -> dict[str, dict]:
+    return {t.name: t.parameters for t in server.mcp._tool_manager.list_tools()}
+
+
+def test_only_run_agents_arguments_and_the_instructions_differ_between_clients(restore_default):
     clients.apply(server.mcp, "claude-code")
-    claude = _tool_text()
+    claude, claude_schemas = _tool_text(), copy.deepcopy(_schemas())
     clients.apply(server.mcp, "opencode")
-    oc = _tool_text()
+    oc, oc_schemas = _tool_text(), _schemas()
     assert server.mcp.instructions == clients.instructions("opencode")
-    assert {n for n in claude if claude[n] != oc[n]} == {"run_agent"}
+    assert {n for n in claude if claude[n] != oc[n]} == set()
+    assert {n for n in claude_schemas if claude_schemas[n] != oc_schemas[n]} == {"run_agent"}
+    differ = {a for a, p in claude_schemas["run_agent"]["properties"].items()
+              if p != oc_schemas["run_agent"]["properties"][a]}
+    assert differ == {"task", "wait_s"}
 
 
 def test_every_client_module_fills_every_slot():
@@ -113,7 +170,9 @@ def test_every_client_module_fills_every_slot():
             assert isinstance(getattr(mod, slot), str), (name, slot)
     # the templates name exactly the slots the modules fill
     assert set(clients.INSTRUCTIONS.count("{" + s + "}") for s in ("wait", "wait_more", "reviewer")) == {1}
-    assert set(clients.RUN_AGENT.count("{" + s + "}") for s in ("infer", "wait_s")) == {1}
+    joined = "".join(clients.RUN_AGENT_ARGS.values())
+    assert set(joined.count("{" + s + "}") for s in ("infer", "wait_s")) == {1}
+    assert "{" not in clients.RUN_AGENT
 
 
 def test_the_client_name_comes_from_the_captured_client_info():
@@ -143,6 +202,7 @@ def test_the_handshake_answers_each_client_with_its_own_text(who, monkeypatch, r
     result = ServerRunner._handle_initialize(runner, params)
     assert result.instructions == clients.instructions(who)
     assert _tool_text()["run_agent"] == clients.run_agent_description(who)
+    assert _schemas()["run_agent"]["properties"]["wait_s"]["description"] == clients.run_agent_args(who)["wait_s"]
     assert seen == [(who, CLIENT_INFO[who]["clientInfo"])]
 
 
@@ -154,7 +214,10 @@ def test_an_unknown_client_gets_the_default_text(monkeypatch, restore_default):
     result = ServerRunner._handle_initialize(runner, {"protocolVersion": "2025-11-25", "capabilities": {},
                                                       "clientInfo": {"name": "unknown", "version": "1"}})
     assert result.instructions == _before_plus_changes(BEFORE["instructions"])
-    assert _tool_text()["run_agent"] == _before_plus_changes(BEFORE["tools"]["run_agent"])
+    assert inspect.cleandoc(_tool_text()["run_agent"]) == inspect.cleandoc(
+        _before_plus_changes(BEFORE["tools"]["run_agent"]).split(ARGS_MARK)[0])
+    assert _schemas()["run_agent"]["properties"]["wait_s"]["description"] == \
+        clients.run_agent_args(clients.DEFAULT)["wait_s"]
 
 
 def test_client_modules_are_not_shared_text():

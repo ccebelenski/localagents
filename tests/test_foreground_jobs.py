@@ -585,11 +585,11 @@ def test_without_task_messages_the_session_reads_as_today(live, monkeypatch):
 
 # ---- the tool surface: the description line and the stub ----
 
-def test_run_agent_describes_background_tasks_within_the_cap():
-    desc = {t.name: t.description or "" for t in server.mcp._tool_manager.list_tools()}["run_agent"]
-    assert "background_tasks: false: foreground only, the job ends at its result; true (config" in desc
-    assert "a resume keeps its job's" in desc
-    assert len(desc) <= 2048, len(desc)
+def test_run_agent_describes_background_tasks():
+    schema = server.mcp._tool_manager.get_tool("run_agent").parameters["properties"]
+    assert schema["background_tasks"]["description"] == (
+        "false: foreground only, the job ends at its result; true (config default) allows "
+        "background commands; a resume keeps its job's.")
 
 
 def test_the_stub_records_background_tasks(tmp_path, monkeypatch):

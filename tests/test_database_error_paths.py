@@ -86,6 +86,7 @@ def test_run_agent_answers_database_error_when_its_final_summary_cannot_be_read(
         defaults = SimpleNamespace(dump_requests=False, log_events=False, probe_timeout_s=1.0, harness="claude-code")
         endpoints = {"e": ep}
         pools: dict = {}  # router 12 (pin moved): admission reads the facts and the pool
+        sampling: dict = {}  # sampling (pin moved): start_job reads the sampler defaults
 
         async def resolve(self, model=None, endpoint=None):
             return Resolution(ep, "served-model")

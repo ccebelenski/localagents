@@ -14,12 +14,14 @@ import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Annotated, Any
 
 import httpx
 from mcp.server.mcpserver import Context, MCPServer
+from pydantic import Field
 
 from . import clients, db, derive, harnesses, jobs, status
+from . import sampling as sampler
 from .jobs import Job, JobStore, oldest_first, prune, state_dir
 from .registry import ModelUnavailable, Registry, config_path, local_path
 from .router import dispatch
@@ -28,7 +30,7 @@ from .router import scorecard
 from .router.capacity import from_probe, prior_curve
 from .router.decision import BriefUnresolved, DecisionUnavailable
 from .runner import run_job
-from .shim import Shim
+from .shim import Shim, _apply_levers
 
 import logging
 logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -152,7 +154,8 @@ async def list_models() -> dict[str, Any]:
     (`state`: prior | probed | refined, `points` its sample count, `measured` the concurrencies
     measured for the served model, `holds_from` where normal work starts waiting for a measured
     bottleneck, or null), and `pool` (its declared pool or null)
-    with `pool_sessions` (`cap`, `used`) when it is in one.
+    with `pool_sessions` (`cap`, `used`) when it is in one, and `sampling` (served id: the
+    sampler defaults a job there gets, set_sampling) when any apply.
     A `router` entry serves only its own name: it carries `router: True` and the fleet's
     `context_range` — the smallest and largest real windows probed right now — instead of a
     window of its own, plus `calibrated_rows` (endpoint x served id with a complete core
@@ -190,6 +193,10 @@ async def list_models() -> dict[str, Any]:
             d.update(router_facts)
         else:
             d.update(exposed.get(n, {}))
+            defaults = {m: v for m in probes[n].get("models") or []
+                        if (v := sampler.defaults_for(reg.sampling, n, m))}
+            if defaults:
+                d["sampling"] = defaults
         endpoints[n] = d
     out = {
         "config": str(reg.path),
@@ -225,6 +232,67 @@ async def register_endpoint(
     reg = _reg()
     probe = await reg.probe(reg.endpoints[name])
     return {"ok": True, "endpoint": name, "probe": probe, "config": str(local_path(reg.path))}
+
+
+@mcp.tool()
+async def set_sampling(
+    endpoint: Annotated[str, Field(description="A configured endpoint's name, or `*` for every endpoint.")],
+    model: Annotated[str, Field(description="A served id, an fnmatch glob (`qwen3.8-*`) or `*` (every "
+                                            "model on the endpoint).")] = "*",
+    sampling: Annotated[dict[str, Any] | None, Field(description=(
+        "Any of temperature, top_p, top_k, min_p, presence_penalty, frequency_penalty, "
+        "repetition_penalty, seed; it replaces this entry whole. Omitted: the entry is removed "
+        "(models.yaml's for the same endpoint and model, if any, applies again)."))] = None,
+) -> dict[str, Any]:
+    """Set the sampler defaults for a model on an endpoint (persisted to models.local.yaml).
+
+    A job gets every entry that matches its endpoint and served model, the more specific model
+    match winning (exact id over glob over `*`) and then the named endpoint over `*`;
+    run_agent's and local_complete's `sampling` override per key. Without any, the backend's own
+    defaults decide (Strata's are greedy). Returns the entry and what each model served there
+    now gets.
+    """
+    reg = _reg()
+    if endpoint != "*":
+        ep = reg.endpoints.get(endpoint)
+        if ep is None:
+            return {"error": "bad_argument", "message": f"no endpoint '{endpoint}' in the config "
+                    f"(one of {', '.join(sorted(reg.endpoints))}, or '*')"}
+        if ep.is_router:
+            return {"error": "bad_argument", "message": f"'{endpoint}' is a router entry and serves no "
+                    "model; set the defaults on the real endpoints (or '*')"}
+    if not isinstance(model, str) or not model:
+        return {"error": "bad_argument", "message": "model must be a served id, a glob or '*'"}
+    if sampling is not None and (bad := sampler.check(sampling)):
+        return {"error": "bad_argument", "message": "; ".join(bad)}
+
+    block = reg.local.get("sampling")
+    block = block if isinstance(block, dict) else {}
+    entries = block.get(endpoint)
+    entries = entries if isinstance(entries, dict) else {}
+    if sampling is None:
+        entries.pop(model, None)
+    else:
+        entries[model] = dict(sampling)
+    if entries:
+        block[endpoint] = entries
+    else:
+        block.pop(endpoint, None)
+    if block:
+        reg.local["sampling"] = block
+    else:
+        reg.local.pop("sampling", None)
+    reg.save()
+
+    reg = _reg()
+    scope = [e for e in reg.real_endpoints() if endpoint in ("*", e.name)]
+    probes = await asyncio.gather(*(reg.probe(e) for e in scope))
+    effective = {
+        e.name: {m: sampler.defaults_for(reg.sampling, e.name, m) for m in (p.get("models") or [])}
+        for e, p in zip(scope, probes)
+    }
+    return {"ok": True, "endpoint": endpoint, "model": model, "entry": sampling,
+            "effective": effective, "config": str(local_path(reg.path))}
 
 
 def _elapsed(job: Job) -> float:
@@ -615,6 +683,18 @@ def _bad(message: str) -> JobRefused:
     return JobRefused({"error": "bad_argument", "message": message})
 
 
+# the reasoning efforts a caller may name: the values both Claude Code's --effort and the
+# OpenAI-compatible backends' reasoning_effort take (shim._apply_levers writes it); None is the
+# model's own default
+EFFORTS = ("low", "medium", "high")
+
+
+def _effort_refusal(effort: Any) -> str | None:
+    if effort is None or effort in EFFORTS:
+        return None
+    return f"effort must be one of {', '.join(EFFORTS)}, or omitted for the model's default"
+
+
 async def _route(reg: Registry, router_ep: Any, task: str, work: str, priority: str,
                  tolerance: float | None, avoided: str | None) -> "dispatch.Routed":
     """§4 steps 1-4 for a job aimed at the router entry; every refusal is a JobRefused carrying
@@ -679,6 +759,7 @@ async def start_job(
     mcp_servers: dict[str, Any] | None = None,
     thinking: bool | None = None,
     effort: str | None = None,
+    sampling: dict[str, Any] | None = None,
     strict_mcp_config: bool | None = None,
     setting_sources: list[str] | None = None,
     resume_session: str | None = None,
@@ -708,6 +789,8 @@ async def start_job(
     ``run_cwd`` and ``worktree`` carry a resumed job's state, run_agent owns that preamble.
     ``harness`` (None: the config's ``defaults.harness``) is recorded on the job and runs its
     session; ``owner_session`` is the calling client's session id, when it sent one (Epic 6.4).
+    ``sampling`` is the caller's sampler settings, laid over the config's defaults for the row
+    the job lands on (sampling.resolve) and written into each request by the shim.
     """
     if priority not in ("urgent", "normal", "background"):
         raise _bad("priority must be 'urgent', 'normal' or 'background'")
@@ -716,6 +799,10 @@ async def start_job(
     if tolerance is not None and (isinstance(tolerance, bool) or not isinstance(tolerance, (int, float))
                                   or not math.isfinite(tolerance) or tolerance < 0):
         raise _bad("tolerance must be a number of 0 or more")
+    if (bad_effort := _effort_refusal(effort)) is not None:
+        raise _bad(bad_effort)
+    if sampling is not None and (bad_sampling := sampler.check(sampling, allow_none=True)):
+        raise _bad("; ".join(bad_sampling))
 
     reg = _reg()
     defaults = reg.defaults  # the 6.8 review: the check and the job read one config, not two
@@ -822,6 +909,9 @@ async def start_job(
     except (sqlite3.Error, db.SchemaError, json.JSONDecodeError) as e:
         raise JobRefused(_database_error(e)) from e
 
+    # the sampler settings: the config's defaults for the row the job lands on, then the call's
+    resolved = sampler.resolve(reg.sampling, res.endpoint.name, res.served_model, sampling)
+
     # Everything that can raise runs before new() or cannot raise after it: a job that exists
     # without its task stays `queued` for good (review of 1.7, finding 4). The shim serves every
     # job and does not depend on this one, so it starts first.
@@ -902,9 +992,11 @@ async def start_job(
             job._log_safe(f"[db-error] shim_port: {type(e).__name__}: {e}")
     _ensure_sampler()
     # router 9d: the levers the caller set, for the shim to write into the relayed body
-    levers = {k: v for k, v in (("thinking", thinking), ("effort", effort)) if v is not None}
+    levers = {k: v for k, v in (("thinking", thinking), ("effort", effort), ("sampling", resolved or None))
+              if v is not None}
     if levers:
         job.levers = levers
+    job._sampling_call = sampling
     job._task = asyncio.create_task(_queue_then_run(job, reg, res, admitted, dict(
         permission_mode=permission_mode,
         max_turns=max_turns,
@@ -930,7 +1022,7 @@ async def _wait_admitted(job: Job, ctx: Context | None) -> None:
     await jobs.wait_through_queue(job, _progress_reporter(ctx))
 
 
-@mcp.tool(description=clients.run_agent_description(clients.DEFAULT))
+@mcp.tool()
 async def run_agent(
     task: str,
     model: str | None = None,
@@ -950,13 +1042,15 @@ async def run_agent(
     avoid_job: str | None = None,
     background_tasks: bool | None = None,
     harness: str | None = None,
+    effort: str | None = None,
+    sampling: dict[str, Any] | None = None,
     ctx: Context | None = None,
 ) -> dict[str, Any]:
     """Delegate a task to an agent on a local model and (with `wait_s`) wait for the result.
 
-    The description the client reads (the arguments, the wait) is clients.RUN_AGENT rendered
-    for the client this server serves; the first line above is its first line (the calibration
-    stub, router/stubmcp.py, copies it)."""
+    The description the client reads is clients.RUN_AGENT and each argument's is
+    clients.RUN_AGENT_ARGS rendered for the client this server serves (clients.apply); the first
+    line above is its first line (the calibration stub, router/stubmcp.py, copies it)."""
     if isolation not in ("none", "worktree"):
         return {"error": "bad_argument", "message": "isolation must be 'none' or 'worktree'"}
     if background_tasks is not None and not isinstance(background_tasks, bool):
@@ -990,6 +1084,10 @@ async def run_agent(
         # the first run never reached run_job, which resolves it: the config's then)
         if background_tasks is None:
             background_tasks = prev._background_tasks
+        if effort is None:
+            effort = (prev.levers or {}).get("effort")
+        if sampling is None:
+            sampling = prev._sampling_call
         # a session resumes in the harness that holds it (Epic 6.4): another harness has no
         # such session to resume
         if harness is not None and harness != prev.harness:
@@ -1029,7 +1127,7 @@ async def run_agent(
             timeout_s=timeout_s, resume_session=resume_session, run_cwd=run_cwd,
             worktree=worktree, priority=priority, admit=admit, tolerance=tolerance,
             avoid_job=avoid_job, copy_ticket_from=copy_from, background_tasks=background_tasks,
-            harness=harness, owner_session=clients.owner_session(ctx),
+            effort=effort, sampling=sampling, harness=harness, owner_session=clients.owner_session(ctx),
         )
     except JobRefused as e:
         return e.reply
@@ -1042,6 +1140,11 @@ async def run_agent(
         # the final record's derive reads are reads too: their failure is the database's
         # problem, not the caller's traceback (story 1.9a row 1)
         return _database_error(e)
+
+
+# the default client's text: run_agent's description and each argument's in its input schema
+# (clients.RUN_AGENT_ARGS); main() applies the declared or the handshaking client's over it
+clients.apply(mcp, clients.DEFAULT)
 
 
 @mcp.tool()
@@ -1449,10 +1552,28 @@ async def local_complete(
     endpoint: str | None = None,
     system: str | None = None,
     max_tokens: int = 4096,
-    temperature: float | None = None,
+    temperature: Annotated[float | None, Field(description="sampling's temperature, as a shorthand.")] = None,
+    effort: Annotated[str | None, Field(description="Reasoning effort: low | medium | high (unset: the "
+                                                    "model's default).")] = None,
+    sampling: Annotated[dict[str, Any] | None, Field(description=(
+        "Sampler settings, laid over the defaults set_sampling gave the model on its endpoint: "
+        "any of temperature, top_p, top_k, min_p, presence_penalty, frequency_penalty, "
+        "repetition_penalty, seed. A key set to null drops its default for this call."))] = None,
 ) -> dict[str, Any]:
     """One-shot completion on a local model, no tools, no agent loop. Cheap offload for
     summaries, drafts, classification, translation, boilerplate. Returns the text."""
+    if (bad_effort := _effort_refusal(effort)) is not None:
+        return {"error": "bad_argument", "message": bad_effort}
+    call = dict(sampling) if isinstance(sampling, dict) else sampling
+    if temperature is not None and isinstance(call, dict):
+        if call.get("temperature", temperature) != temperature:
+            return {"error": "bad_argument",
+                    "message": "temperature and sampling.temperature disagree; pass one"}
+        call["temperature"] = temperature
+    elif temperature is not None:
+        call = {"temperature": temperature}
+    if call is not None and (bad_sampling := sampler.check(call, allow_none=True)):
+        return {"error": "bad_argument", "message": "; ".join(bad_sampling)}
     reg = _reg()
     try:
         # real_only: this posts to /v1/messages itself, and a router entry serves no such
@@ -1467,8 +1588,8 @@ async def local_complete(
     }
     if system:
         body["system"] = system
-    if temperature is not None:
-        body["temperature"] = temperature
+    resolved = sampler.resolve(reg.sampling, res.endpoint.name, res.served_model, call)
+    _apply_levers(body, {"effort": effort, "sampling": resolved})
     headers = {**res.endpoint.auth_headers(), "anthropic-version": "2023-06-01"}
     try:
         async with httpx.AsyncClient(timeout=reg.defaults.timeout_s) as c:
@@ -1491,6 +1612,7 @@ async def local_complete(
         "text": text,
         "stop_reason": data.get("stop_reason"),
         "usage": data.get("usage"),
+        **({"sampling": resolved} if resolved else {}),
     }
 
 

@@ -6,8 +6,9 @@ session), streams the response back, and records every forwarded request in the 
 ``requests`` table. What is one API's lives in its own version (Epic 6.6): shim_anthropic.py
 (``/v1/messages``, Claude Code's) and shim_openai.py (``/v1/chat/completions``, OpenCode's); the
 wire they share in shim_wire.py. A request matching neither is relayed as it is, with no usage.
-The backend-facing levers (thinking, effort) are written into either API's body here; a job's
-``on_request`` hook (a harness's, Epic 6.7) sees each parsed request body before it is sent.
+The backend-facing levers (thinking, effort, sampling) are written into either API's body here;
+a job's ``on_request`` hook (a harness's, Epic 6.7) sees each parsed request body before it is
+sent.
 """
 
 from __future__ import annotations
@@ -27,7 +28,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
-from . import shim_anthropic, shim_openai
+from . import sampling, shim_anthropic, shim_openai
 from .shim_wire import HEAD_BYTES, TAIL_BYTES, context_overflow
 
 if TYPE_CHECKING:
@@ -45,11 +46,12 @@ def api_for(path: str) -> ModuleType | None:
 
 
 def _apply_levers(body: dict[str, Any], levers: dict[str, Any] | None) -> dict[str, Any]:
-    """Write a job's thinking/effort levers into a ``/v1/messages`` body.
+    """Write a job's thinking/effort/sampling levers into a request body (either API).
 
     Thinking goes in ``chat_template_kwargs.enable_thinking`` (the argument Qwen-family
-    templates read; the backend honours only the per-request template argument) and effort in
-    the top-level ``reasoning_effort`` vLLM accepts. Only levers the caller set are written;
+    templates read; the backend honours only the per-request template argument), effort in
+    the top-level ``reasoning_effort`` vLLM accepts, and the sampler settings as top-level keys
+    (``sampling.wire``). Only levers the caller or the config set are written;
     with no levers the body is untouched. Returns what was applied, for the requests row's
     ``levers_applied`` note; whether the backend honours either is the facts probe's question.
     """
@@ -67,6 +69,11 @@ def _apply_levers(body: dict[str, Any], levers: dict[str, Any] | None) -> dict[s
     if effort is not None:
         body["reasoning_effort"] = effort
         applied["effort"] = effort
+    params = levers.get("sampling")
+    if params:
+        # the job's resolved sampler settings (sampling.resolve) over whatever the harness sent
+        body.update(sampling.wire(params))
+        applied["sampling"] = dict(params)
     return applied
 
 

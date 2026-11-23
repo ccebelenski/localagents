@@ -242,8 +242,10 @@ def test_tool_schemas_list_exactly_the_routers_tools():
     tools = router.mcp._tool_manager.list_tools()
     assert [t.name for t in tools] == ["definitions", "preflight", "calibrate", "scorecard", "verdict",
                                        "explain", "queue"]
+    from localagents import clients
+
     for t in tools:
-        assert len(t.description or "") <= 2048, t.name
+        assert len(t.description or "") <= clients.DESCRIPTION_CAP, t.name
 
 
 # --- the calibrate tool: the run is a background task of this server ----------------------------

@@ -296,10 +296,13 @@ def test_wait_jobs_already_finished_returns_immediately(reg):
 
 
 def test_instructions_and_descriptions_fit_claude_codes_cap():
-    """Claude Code truncates server instructions and each tool description at 2048 characters."""
-    assert len(server.INSTRUCTIONS) <= 2048, len(server.INSTRUCTIONS)
+    """Claude Code truncates server instructions and each tool description loaded up front at
+    clients.DESCRIPTION_CAP characters (an argument's own description is not cut)."""
+    from localagents import clients
+
+    assert len(server.INSTRUCTIONS) <= clients.DESCRIPTION_CAP, len(server.INSTRUCTIONS)
     for tool in server.mcp._tool_manager.list_tools():
-        assert len(tool.description or "") <= 2048, tool.name
+        assert len(tool.description or "") <= clients.DESCRIPTION_CAP, tool.name
 
 
 def test_swarm_guidance_names_the_rearm_trap():
@@ -309,7 +312,9 @@ def test_swarm_guidance_names_the_rearm_trap():
     assert "re-arm" in server.INSTRUCTIONS
     desc = {t.name: t.description or "" for t in server.mcp._tool_manager.list_tools()}
     assert "Fallback only" in desc["wait_jobs"] and "re-arm" in desc["wait_jobs"]
-    assert "swarms included" in desc["run_agent"]
+    # (pin moved: the sentence is wait_s's own description since the arguments left run_agent's)
+    wait_s = server.mcp._tool_manager.get_tool("run_agent").parameters["properties"]["wait_s"]
+    assert "swarms included" in wait_s["description"]
 
 
 def test_startup_writes_survive_a_locked_database(monkeypatch, tmp_path, capsys):

@@ -23,6 +23,5 @@ WAIT_MORE = ""
 
 REVIEWER = "a frontier model"
 
-WAIT_S = """\
-OpenCode waits on the call.
-        Use for every job; run several through one `local-agent` subagent each."""
+WAIT_S = ("OpenCode waits on the call. Use for every job; run several through one `local-agent` "
+          "subagent each.")

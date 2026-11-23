@@ -30,6 +30,8 @@ from urllib.parse import urlsplit
 import httpx
 import yaml
 
+from . import sampling
+
 # Below this per-request window a Claude Code session spends most of its turns compacting
 # (~20k fixed prompt + summary + re-attached files). See docs/shim.md "Context windows".
 MIN_USEFUL_CONTEXT = 128_000
@@ -258,6 +260,9 @@ class Registry:
     # router 11: models.yaml's optional ``pools:`` block, ``{<name>: {"max_concurrent": n}}``,
     # the declared pools with a usable cap only (``_read_pools``); empty when there is no block
     pools: dict[str, dict] = field(default_factory=dict)
+    # the sampling defaults, models.yaml's ``sampling:`` block under models.local.yaml's
+    # (sampling.read_table; sampling.resolve reads it for a job)
+    sampling: dict[str, dict[str, dict[str, Any]]] = field(default_factory=dict)
 
     # ---------- loading ----------
     @classmethod
@@ -278,7 +283,8 @@ class Registry:
         defaults.check()
         # A leftover ``models:`` section from older configs is ignored: served models are discovered.
         pools, refused = cls._read_pools(raw.get("pools"))
-        reg = cls(path=path, endpoints=endpoints, defaults=defaults, raw=raw, local=local, pools=pools)
+        reg = cls(path=path, endpoints=endpoints, defaults=defaults, raw=raw, local=local, pools=pools,
+                  sampling=sampling.read_table(raw.get("sampling"), local.get("sampling")))
         reg.validate()
         for ep in endpoints.values():
             if ep.invalid:
@@ -370,7 +376,7 @@ class Registry:
         """Persist ``self.local`` to the sidecar; ``models.yaml`` itself is left untouched."""
         lp = local_path(self.path)
         lp.parent.mkdir(parents=True, exist_ok=True)
-        header = "# Written by localagents register_endpoint; merged over models.yaml.\n"
+        header = "# Written by localagents register_endpoint and set_sampling; merged over models.yaml.\n"
         lp.write_text(header + yaml.dump(self.local, Dumper=_Dumper, sort_keys=False, width=10_000, allow_unicode=True))
 
     # ---------- probing ----------

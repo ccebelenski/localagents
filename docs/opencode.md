@@ -28,7 +28,7 @@ auto-background delay to tune. To run several jobs at once, give each to the `lo
 subagent. Subagents run in the background and wake the main session when their job ends. The
 relay takes the same header as Claude Code's (`model:`, optional `endpoint:`, `cwd:`,
 `isolation:`, `max_turns:`, `timeout_s:`, `permission_mode:`, `resume_job:`,
-`background_tasks:`, then `---` and the brief), makes one blocking `run_agent` call, and hands
+`background_tasks:`, `effort:`, `sampling:`, then `---` and the brief), makes one blocking `run_agent` call, and hands
 the record back. It runs on the session's model unless you add a `model:` line to its
 frontmatter, and its permissions allow only the server's tools. Registered under a name other
 than `local`, copy the file and change `local_*` in its permissions and the tool names in its
