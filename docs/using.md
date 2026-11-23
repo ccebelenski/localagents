@@ -73,13 +73,13 @@ sampling:
 When a job starts, every entry that matches its endpoint and served model applies, from the
 least specific to the most: `*`, then globs in file order, then the exact id, with the named
 endpoint over `*` at each of those; the call's own values go last. A job that a router places
-gets the defaults of the row it lands on. `list_models` shows each served model's defaults
-under `sampling`, and the `[start]` line names what the job sends
-(`sampling=temperature=0.6,...`); `defaults.dump_requests` shows it in each request body. A value out of its range, or a key not
-on the list, is `bad_argument`: every backend accepts an unknown key without a word, so a
-misspelt one would otherwise do nothing. `repetition_penalty` goes out under llama.cpp's name
-`repeat_penalty` too. A resumed job keeps its first run's `sampling` argument and reads the
-defaults again.
+gets the defaults of the row it lands on, and so does a calibration probe job. `list_models`
+shows each served model's defaults under `sampling`, and the `[start]` line names what the job
+sends (`sampling=temperature=0.6,...`); `defaults.dump_requests` shows it in each request body.
+A value out of its range, or a key not on the list, is `bad_argument`: every backend accepts an
+unknown key without a word, so a misspelt one would otherwise do nothing. `repetition_penalty`
+goes out under llama.cpp's name `repeat_penalty` too. A resumed job keeps its first run's
+`sampling` argument and reads the defaults again.
 
 `wait_jobs` is the fallback for calls that cannot background: start each job with
 `wait_s: 0` and wait on all the ids in one call. Each job's `timeout_s` counts from its

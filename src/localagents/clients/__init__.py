@@ -17,6 +17,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
+from .. import sampling
 from . import claude_code, opencode
 
 CLIENTS = {claude_code.NAME: claude_code, opencode.NAME: opencode}
@@ -91,12 +92,12 @@ RUN_AGENT_ARGS = {
     "background_tasks": "false: foreground only, the job ends at its result; true (config default) "
                         "allows background commands; a resume keeps its job's.",
     "harness": "claude-code (config default) | opencode; a resume keeps its job's.",
-    "effort": "Reasoning effort: low | medium | high (unset: the model's default); a resume keeps "
-              "its job's.",
+    # the values and keys from their one owner, sampling.py (the 4dd1df5 review)
+    "effort": f"Reasoning effort: {sampling.efforts_text()} (unset: the model's default); a resume "
+              "keeps its job's.",
     "sampling": "Sampler settings, laid over the defaults set_sampling gave the model on its "
-                "endpoint (list_models shows them): any of temperature, top_p, top_k, min_p, "
-                "presence_penalty, frequency_penalty, repetition_penalty, seed. A key set to null "
-                "drops its default for this job; a resume keeps its job's.",
+                f"endpoint (list_models shows them): any of {sampling.keys_text()}. A key set to "
+                "null drops its default for this job; a resume keeps its job's.",
 }
 
 

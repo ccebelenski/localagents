@@ -3,8 +3,8 @@
 Resume note for the next session. Rewritten at every session close; history is in git.
 
 **2026-11-23: reasoning effort and sampling parameters exposed; run_agent's argument text moved
-into its input schema.** One commit, coordinator-built (no local lanes), not reviewed by another
-model yet. `run_agent`/`local_complete` take `effort` (low | medium | high; the router 9d lever,
+into its input schema.** Two commits, coordinator-built (no local lanes): the change and its
+review fold. `run_agent`/`local_complete` take `effort` (low | medium | high; the router 9d lever,
 until now reachable only by calibration) and `sampling` (an allow-list of eight keys, laid over
 per-endpoint/model defaults that the new `set_sampling` tool writes to models.local.yaml;
 src/localagents/sampling.py owns the keys, the table and the merge). Live: Strata greedy-decodes
@@ -14,7 +14,9 @@ Inkling 2 Mini). Each run_agent argument's text is its own schema description
 budget is clients.DESCRIPTION_CAP = 4,096 (Claude Code's default since 2.1.296), so the
 "run_agent description sits at the 2048 cap" item in the 2026-11-04 entry below is closed. Open:
 the shim's per-request `levers_applied` note is computed but never stored (no column; it predates
-this work); a cross-model review of this commit.
+this work). Reviewed by DeepSeek-V4.1-Flash (job 6aaf5835; t/REVIEW-4dd1df5.md, untracked): one
+defect (an integer too large for a float raised instead of refusing) and one possible, both folded
+in the review fold with the key and effort lists moved to one owner (sampling.py).
 
 **2026-11-18 (evening): Epic 6 complete but for 6.9 (ON HOLD) and PUSHED to GitHub at the
 operator's word ("Then I think the last step is to push to github, and let the world use it").**

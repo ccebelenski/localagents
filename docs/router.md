@@ -182,6 +182,9 @@ that dispatches work through the stub fails the probe with the checker's reason 
 probe is the facts probe, which runs its brief five times as five jobs (defaults, thinking on
 and off, effort low and high) and writes what it saw to the row. The benchmark probes behind
 medium and large are unshipped, so those tiers plan nothing and a run of them is refused.
+Every probe job runs with the sampler defaults set for its row, like any job there
+([using.md](using.md#sampling)), so a row is measured as it serves; a calibration taken before
+those defaults changed was measured under the old ones.
 
 A probe runs on a freshly committed copy of its packaged fixture, materialised into the state
 directory; your checkout stays untouched and each attempt keeps its directory as evidence.

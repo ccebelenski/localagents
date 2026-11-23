@@ -323,3 +323,56 @@ def test_the_stub_records_sampling(tmp_path, monkeypatch):
     asyncio.run(stubmcp.local_complete(prompt="p", sampling={"top_k": 20}))
     recs = [json.loads(line) for line in log.read_text().splitlines()]
     assert [r["args"]["sampling"] for r in recs] == [{"temperature": 0.6}, {"top_k": 20}]
+
+
+# ---- the 4dd1df5 review (DeepSeek-V4.1-Flash, job 6aaf5835) ----
+
+@pytest.mark.parametrize("key,value", [("top_k", 10**400), ("seed", 10**400), ("temperature", 10**400),
+                                       ("seed", 10**5000), ("top_k", -10**400)],
+                         ids=["top_k-1e400", "seed-1e400", "temperature-1e400", "seed-1e5000", "top_k-neg1e400"])
+def test_an_integer_too_large_for_a_float_is_refused_not_raised(key, value):
+    errors = sampling.check({key: value})
+    assert len(errors) == 1 and f"{key} must be" in errors[0], errors
+
+
+def test_a_huge_integer_in_the_config_is_skipped_not_raised(capsys):
+    assert sampling.read_table({"ai1": {"*": {"top_k": 10**400}}}, None) == {}
+    assert "ignoring the entry" in capsys.readouterr().err
+
+
+def test_run_agent_refuses_a_huge_integer_before_any_job_exists(live):
+    before = server.store.conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
+    out = asyncio.run(server.run_agent(task="t", model="served-model", sampling={"seed": 10**400}))
+    assert out["error"] == "bad_argument" and "seed" in out["message"], out
+    assert server.store.conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == before
+
+
+@pytest.mark.parametrize("bad", ["temperature=0.6", ["top_k"], 42])
+def test_local_complete_refuses_a_sampling_that_is_no_object_even_beside_temperature(live, monkeypatch, bad):
+    up = _Upstream(monkeypatch)
+    out = asyncio.run(server.local_complete(prompt="hi", model="served-model", sampling=bad, temperature=0.5))
+    assert out["error"] == "bad_argument" and "sampling must be an object" in out["message"], out
+    assert up.bodies == []
+
+
+def test_every_description_and_doc_names_each_key_and_effort_from_their_one_owner():
+    """The keys and the efforts live in sampling.py; the tool descriptions are written from it,
+    and the prose copies (docs/using.md, models.example.yaml) are held to it here."""
+    from localagents import clients
+
+    root = Path(__file__).resolve().parents[1]
+    props = {name: server.mcp._tool_manager.get_tool(name).parameters["properties"]
+             for name in ("run_agent", "local_complete", "set_sampling")}
+    for text in (props["run_agent"]["sampling"]["description"], props["local_complete"]["sampling"]["description"],
+                 props["set_sampling"]["sampling"]["description"],
+                 *(clients.run_agent_args(c)["sampling"] for c in clients.CLIENTS)):
+        assert sampling.keys_text() in text
+    for text in (props["run_agent"]["effort"]["description"], props["local_complete"]["effort"]["description"]):
+        assert sampling.efforts_text() in text
+    using = (root / "docs" / "using.md").read_text()
+    section = using[using.index("### Sampling"):]
+    example = (root / "models.example.yaml").read_text()
+    for key in sampling.KEYS:
+        assert f"`{key}`" in section and key in example, key
+    effort_paragraph = using[using.index("`run_agent(effort=...)`"):using.index("### Sampling")]
+    assert all(f"`{e}`" in effort_paragraph for e in sampling.EFFORTS)

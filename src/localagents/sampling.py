@@ -1,4 +1,5 @@
-"""Sampling parameters: the keys a caller or the config may set, the defaults table, the merge.
+"""Sampling parameters: the keys a caller or the config may set, the defaults table, the merge;
+and the reasoning efforts a caller may name.
 
 A job's sampler settings are written into every request its session sends (shim._apply_levers),
 and a ``local_complete`` body gets them directly; the harnesses send none of their own beyond a
@@ -48,6 +49,30 @@ KEYS: dict[str, tuple[float, float, bool, bool]] = {
 }
 ALIASES = {"repetition_penalty": ("repeat_penalty",)}
 
+# the reasoning efforts a caller may name (run_agent's and local_complete's `effort`): the values
+# Claude Code's --effort and the backends' reasoning_effort both take, and that both Strata
+# templates checked on 2026-11-23 accept (Qwen3.8-Flash-Next maps high to its xhigh default and
+# raises on anything outside low, medium and xhigh); None is the model's own default. Here, not
+# in server.py, so the tool descriptions (clients, server) are written from it too.
+EFFORTS = ("low", "medium", "high")
+
+
+def keys_text() -> str:
+    """The keys as the tool descriptions list them."""
+    return ", ".join(KEYS)
+
+
+def efforts_text() -> str:
+    """The efforts as the tool descriptions list them."""
+    return " | ".join(EFFORTS)
+
+
+def effort_refusal(effort: Any) -> str | None:
+    """Why an ``effort`` is refused, or None when it is good (None itself: the model's default)."""
+    if effort is None or effort in EFFORTS:
+        return None
+    return f"effort must be one of {', '.join(EFFORTS)}, or omitted for the model's default"
+
 
 def check(params: Any, *, allow_none: bool = False) -> list[str]:
     """The problems with a sampling dict, one sentence each; [] when it is good. ``allow_none``:
@@ -62,12 +87,17 @@ def check(params: Any, *, allow_none: bool = False) -> list[str]:
         if v is None and allow_none:
             continue
         low, high, whole, open_low = KEYS[k]
-        number = not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(v)
-        if (not number or (whole and not float(v).is_integer()) or not low <= v <= high
-                or (open_low and v == low)):
+        # an int is compared as it is: float() and math.isfinite() raise OverflowError past ~1e308,
+        # and a value out of range is a refusal, never an exception (the 4dd1df5 review)
+        integer = isinstance(v, int) and not isinstance(v, bool)
+        finite = isinstance(v, float) and math.isfinite(v)
+        if (not (integer or finite) or (whole and not (integer or v.is_integer()))
+                or not low <= v <= high or (open_low and v == low)):
             kind = "a whole number" if whole else "a number"
             span = f"above {low} up to {high}" if open_low else f"from {low} to {high}"
-            errors.append(f"sampling: {k} must be {kind} {span}, got {v!r}")
+            # repr() of an int past 4,300 digits is a ValueError of its own
+            got = "an integer too large to show" if integer and abs(v) > 10**18 else repr(v)
+            errors.append(f"sampling: {k} must be {kind} {span}, got {got}")
     return errors
 
 

@@ -240,9 +240,8 @@ async def set_sampling(
     model: Annotated[str, Field(description="A served id, an fnmatch glob (`qwen3.8-*`) or `*` (every "
                                             "model on the endpoint).")] = "*",
     sampling: Annotated[dict[str, Any] | None, Field(description=(
-        "Any of temperature, top_p, top_k, min_p, presence_penalty, frequency_penalty, "
-        "repetition_penalty, seed; it replaces this entry whole. Omitted: the entry is removed "
-        "(models.yaml's for the same endpoint and model, if any, applies again)."))] = None,
+        f"Any of {sampler.keys_text()}; it replaces this entry whole. Omitted: the entry is "
+        "removed (models.yaml's for the same endpoint and model, if any, applies again)."))] = None,
 ) -> dict[str, Any]:
     """Set the sampler defaults for a model on an endpoint (persisted to models.local.yaml).
 
@@ -683,18 +682,6 @@ def _bad(message: str) -> JobRefused:
     return JobRefused({"error": "bad_argument", "message": message})
 
 
-# the reasoning efforts a caller may name: the values both Claude Code's --effort and the
-# OpenAI-compatible backends' reasoning_effort take (shim._apply_levers writes it); None is the
-# model's own default
-EFFORTS = ("low", "medium", "high")
-
-
-def _effort_refusal(effort: Any) -> str | None:
-    if effort is None or effort in EFFORTS:
-        return None
-    return f"effort must be one of {', '.join(EFFORTS)}, or omitted for the model's default"
-
-
 async def _route(reg: Registry, router_ep: Any, task: str, work: str, priority: str,
                  tolerance: float | None, avoided: str | None) -> "dispatch.Routed":
     """§4 steps 1-4 for a job aimed at the router entry; every refusal is a JobRefused carrying
@@ -799,7 +786,7 @@ async def start_job(
     if tolerance is not None and (isinstance(tolerance, bool) or not isinstance(tolerance, (int, float))
                                   or not math.isfinite(tolerance) or tolerance < 0):
         raise _bad("tolerance must be a number of 0 or more")
-    if (bad_effort := _effort_refusal(effort)) is not None:
+    if (bad_effort := sampler.effort_refusal(effort)) is not None:
         raise _bad(bad_effort)
     if sampling is not None and (bad_sampling := sampler.check(sampling, allow_none=True)):
         raise _bad("; ".join(bad_sampling))
@@ -1553,25 +1540,26 @@ async def local_complete(
     system: str | None = None,
     max_tokens: int = 4096,
     temperature: Annotated[float | None, Field(description="sampling's temperature, as a shorthand.")] = None,
-    effort: Annotated[str | None, Field(description="Reasoning effort: low | medium | high (unset: the "
-                                                    "model's default).")] = None,
+    effort: Annotated[str | None, Field(description=f"Reasoning effort: {sampler.efforts_text()} (unset: "
+                                                    "the model's default).")] = None,
     sampling: Annotated[dict[str, Any] | None, Field(description=(
         "Sampler settings, laid over the defaults set_sampling gave the model on its endpoint: "
-        "any of temperature, top_p, top_k, min_p, presence_penalty, frequency_penalty, "
-        "repetition_penalty, seed. A key set to null drops its default for this call."))] = None,
+        f"any of {sampler.keys_text()}. A key set to null drops its default for this call."))] = None,
 ) -> dict[str, Any]:
     """One-shot completion on a local model, no tools, no agent loop. Cheap offload for
     summaries, drafts, classification, translation, boilerplate. Returns the text."""
-    if (bad_effort := _effort_refusal(effort)) is not None:
+    if (bad_effort := sampler.effort_refusal(effort)) is not None:
         return {"error": "bad_argument", "message": bad_effort}
-    call = dict(sampling) if isinstance(sampling, dict) else sampling
-    if temperature is not None and isinstance(call, dict):
+    if sampling is not None and not isinstance(sampling, dict):
+        # checked before `temperature` is folded in, which would otherwise replace it unseen
+        return {"error": "bad_argument", "message": "; ".join(sampler.check(sampling))}
+    call = dict(sampling) if sampling is not None else None
+    if temperature is not None:
+        call = call or {}
         if call.get("temperature", temperature) != temperature:
             return {"error": "bad_argument",
                     "message": "temperature and sampling.temperature disagree; pass one"}
         call["temperature"] = temperature
-    elif temperature is not None:
-        call = {"temperature": temperature}
     if call is not None and (bad_sampling := sampler.check(call, allow_none=True)):
         return {"error": "bad_argument", "message": "; ".join(bad_sampling)}
     reg = _reg()
