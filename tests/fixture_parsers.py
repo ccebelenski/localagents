@@ -17,6 +17,7 @@ PARSERS = {
     "prometheus": lambda b: registry.parse_metrics(b.decode()),
     "strata_metrics": lambda b: registry.parse_strata_metrics(json.loads(b)),
     "basalt_metrics": lambda b: registry.parse_basalt_metrics(json.loads(b)),
+    "maya_metrics": lambda b: registry.JSON_METRICS["maya"][0](json.loads(b)),
     "json": lambda b: json.loads(b),
     "text": lambda b: b.decode(),
 }

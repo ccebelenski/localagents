@@ -371,6 +371,73 @@
     "digest": "664bb6c39feb481b5c3403c2263bfd70a35fbd9dded9de501d045f169b2882a8"
   },
   {
+    "path": "maya/ai2_metrics_1.json",
+    "endpoint": "ai2",
+    "backend": "maya",
+    "url": "http://10.0.0.60:8080/metrics",
+    "status": 200,
+    "captured_at": "2026-12-15T03:11:28Z",
+    "bytes": 20230,
+    "parser": "maya_metrics",
+    "digest": "65ea72b093fda035dde24ddff5d3c4d0928d2351718b8e9260ec8e2c8c15b167"
+  },
+  {
+    "path": "maya/ai2_props_1.json",
+    "endpoint": "ai2",
+    "backend": "maya",
+    "url": "http://10.0.0.60:8080/props",
+    "status": 200,
+    "captured_at": "2026-12-15T03:11:28Z",
+    "bytes": 18096,
+    "parser": "json",
+    "digest": "89e40cea8775428e8292cc4cb5bbc41c40be7c39fbfbec880880888f53c888f5"
+  },
+  {
+    "path": "maya/ai2_slots_1.json",
+    "endpoint": "ai2",
+    "backend": "maya",
+    "url": "http://10.0.0.60:8080/slots",
+    "status": 200,
+    "captured_at": "2026-12-15T03:11:28Z",
+    "bytes": 52,
+    "parser": "json",
+    "digest": "20efa487f04170f750248fd65d848d7a23ae8106c2efece12082e8c5e10161f2"
+  },
+  {
+    "path": "maya/ai2_models_1.json",
+    "endpoint": "ai2",
+    "backend": "maya",
+    "url": "http://10.0.0.60:8080/v1/models",
+    "status": 200,
+    "captured_at": "2026-12-15T03:11:28Z",
+    "bytes": 240,
+    "parser": "json",
+    "digest": "1b1ab68166db7588a24eac2c0ea9db267b3a05cd25ce2d2b6f43c00e2ba474d2"
+  },
+  {
+    "path": "maya/ai2_health_1.json",
+    "endpoint": "ai2",
+    "backend": "maya",
+    "url": "http://10.0.0.60:8080/health",
+    "status": 200,
+    "captured_at": "2026-12-15T03:11:28Z",
+    "bytes": 464,
+    "parser": "json",
+    "digest": "d4479b932c6e545bc8eaa53375644283cb118ee07260e97ba3c6edc8fe131e89"
+  },
+  {
+    "path": "strata/ai1_models_2.json",
+    "endpoint": "ai1",
+    "backend": "strata",
+    "url": "http://10.0.0.50:8080/v1/models",
+    "status": 200,
+    "captured_at": "2026-12-15T03:15:57Z",
+    "bytes": 460,
+    "parser": "json",
+    "digest": "8ae532a2da0ac99329bac9d769fe89fb46c5c6d9d4dabc0f48375f08ed22b695",
+    "note": "strata 0.1.70: entries carry max_model_len (the vLLM field)"
+  },
+  {
     "path": "db/job_20261029-110844-8fd14e0e.json",
     "endpoint": "ai1",
     "backend": "localagents-db",

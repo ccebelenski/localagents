@@ -141,6 +141,8 @@ def test_cached_prompt_tokens_are_the_cache_read_column():
     # basalt 0.7.3, captured 2026-12-14: the same body on /v1/messages and /v1/chat/completions,
     # in strata's earlier wording (max_tokens counted against the window)
     ("basalt-overflow-400.txt", 1204248, 524288),
+    # maya 1.2.9, captured 2026-12-14 (the same body on both APIs); its wording gained a pattern
+    ("maya-overflow-400.txt", 380180, 262144),
 ])
 def test_an_overflow_goes_back_as_the_backend_sent_it_and_the_row_notes_it(tmp_path, monkeypatch, capture,
                                                                             actual, limit):

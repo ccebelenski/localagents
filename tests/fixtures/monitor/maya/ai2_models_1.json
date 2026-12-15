@@ -1,0 +1,1 @@
+{"object": "list", "data": [{"id": "hy4-flash", "object": "model", "status": {"value": "loaded"}, "meta": {"n_ctx": 262144}, "context_length": 262144, "architecture": {"input_modalities": ["text", "image"], "output_modalities": ["text"]}}]}

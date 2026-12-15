@@ -55,11 +55,11 @@ class _Dumper(yaml.SafeDumper):
 
 
 def backend_kind(backend: str) -> str:
-    """Normalise the config's ``backend`` string: llamacpp | vllm | strata | basalt | ollama | router | other."""
+    """Normalise the config's ``backend`` string: llamacpp | vllm | strata | basalt | maya | ollama | router | other."""
     b = backend.replace(".", "").replace("-", "").replace("_", "").lower()
     if b in ("llamacpp", "llama"):
         return "llamacpp"
-    if b in ("vllm", "strata", "basalt", "ollama", "router", "other"):
+    if b in ("vllm", "strata", "basalt", "maya", "ollama", "router", "other"):
         return b
     return "other"
 
@@ -143,7 +143,7 @@ def classify_connect_failure(exc: BaseException, url: str) -> dict[str, Any]:
 class Endpoint:
     name: str
     base_url: str
-    backend: str = "other"  # llama.cpp | vllm | strata | basalt | ollama | router | other
+    backend: str = "other"  # llama.cpp | vllm | strata | basalt | maya | ollama | router | other
     host: str = "local"
     notes: str = ""
     env: dict[str, str] = field(default_factory=dict)  # extra env for claude sessions
@@ -460,9 +460,11 @@ class Registry:
         c: httpx.AsyncClient, ep: Endpoint, entries: list[dict[str, Any]]
     ) -> tuple[dict[str, int], str, dict[str, Any]]:
         """Returns (context per served id, source, extra probe fields such as slot occupancy)."""
-        # vLLM: /v1/models entries carry max_model_len
+        # vLLM: /v1/models entries carry max_model_len. Not for an endpoint DECLARED one of the
+        # JSON-metrics kinds: strata 0.1.70 carries the field too (capture strata/ai1_models_2.json)
+        # and was read as a vLLM here, without its slots or queue depth; the declaration decides.
         ctx = {m["id"]: int(m["max_model_len"]) for m in entries if isinstance(m.get("max_model_len"), int)}
-        if ctx:
+        if ctx and backend_kind(ep.backend) not in JSON_METRICS:
             extra: dict[str, Any] = {}
             try:
                 r = await c.get(f"{ep.url}/metrics")
@@ -492,12 +494,19 @@ class Registry:
         # strata: same /props and /slots shapes, but /slots and /metrics are always on and not
         # advertised, and /metrics is JSON (see parse_strata_metrics) with a live queue depth.
         # basalt: as strata here (its /metrics names its totals differently: JSON_METRICS).
+        # maya: as strata here and in /metrics too (1.2.9 uses strata's shapes and names).
         kind = backend_kind(ep.backend)
         is_llama = kind == "llamacpp" or any(m.get("owned_by") == "llamacpp" for m in entries)
-        is_strata = kind in JSON_METRICS  # declared strata or basalt: /slots and JSON /metrics, always on
-        if not (is_llama or is_strata or kind == "other"):
-            return {}, "", {}
+        is_strata = kind in JSON_METRICS  # declared strata, basalt or maya: /slots and JSON /metrics, always on
         extra: dict[str, Any] = {}
+        if kind != "basalt" and any(m.get("owned_by") == "basalt" for m in entries):
+            # basalt names itself in /v1/models (already read: no further request). Declared
+            # llama.cpp it shows no occupancy or metrics; declared strata, slots but no
+            # totals (basalt names them differently). Text only: the backend stays declared.
+            extra["hint"] = (f"/v1/models reports basalt; set `backend: basalt` for endpoint "
+                             f"'{ep.name}' to read its slots and metrics")
+        if not (is_llama or is_strata or kind == "other"):
+            return {}, "", extra
         try:
             r = await c.get(f"{ep.url}/props")
             if r.status_code != 200:
@@ -512,8 +521,7 @@ class Registry:
             gen = props.get("default_generation_settings")
             n_ctx = gen.get("n_ctx") if isinstance(gen, dict) else None
             if props.get("endpoint_slots") or is_strata:
-                sl = await c.get(f"{ep.url}/slots")
-                body = sl.json() if sl.status_code == 200 else None
+                body = await _side_json(c, f"{ep.url}/slots")
                 if isinstance(body, list):
                     slots = [x for x in body if isinstance(x, dict)]
                     busy = sum(1 for x in slots if x.get("is_processing"))
@@ -522,20 +530,12 @@ class Registry:
                 extra["slots"] = {"total": props["total_slots"]}
             extra["metrics"] = bool(props.get("endpoint_metrics")) or is_strata
             if is_strata:
-                mt = await c.get(f"{ep.url}/metrics")
-                if mt.status_code == 200:
-                    doc = mt.json()
-                    live = doc.get("live") if isinstance(doc, dict) else None
-                    live = live if isinstance(live, dict) else {}
-                    if isinstance(live.get("queued"), int):
-                        extra["load"] = {"requests_waiting": live["queued"]}
-            if kind != "basalt" and any(m.get("owned_by") == "basalt" for m in entries):
-                # basalt names itself in /v1/models (already read: no further request). Declared
-                # llama.cpp it shows no occupancy or metrics; declared strata, slots but no
-                # totals (basalt names them differently). Text only: the backend stays declared.
-                extra["hint"] = (f"/v1/models reports basalt; set `backend: basalt` for endpoint "
-                                 f"'{ep.name}' to read its slots and metrics")
-            elif is_llama and kind == "llamacpp":
+                # the queue depth as the kind's own counters parser reads it (one reading of
+                # live.queued; the review found a second here that took a bool for a number)
+                waiting = JSON_METRICS[kind][0](await _side_json(c, f"{ep.url}/metrics")).get("requests_waiting")
+                if waiting is not None:
+                    extra["load"] = {"requests_waiting": int(waiting)}
+            if "hint" not in extra and is_llama and kind == "llamacpp":
                 # An endpoint configured as llama.cpp that is really strata loses nothing today,
                 # but the strata branch reads its slots and metrics; say so.
                 hint = await _strata_hint(c, ep)
@@ -749,7 +749,7 @@ def parse_metrics(text: str) -> dict[str, float]:
 # the last two measured 2026-12-14: three default calls, three answers. A strata of 2026-11-23
 # listed the same keys while a default call decoded greedily; which version changed that is not
 # known here, so on an old strata this key can state values the server does not apply.
-PROPS_SAMPLING_KINDS = ("llamacpp", "basalt", "strata")
+PROPS_SAMPLING_KINDS = ("llamacpp", "basalt", "strata", "maya")  # maya 1.2.9: measured the same day
 
 
 def _props_sampling(gen: Any) -> dict[str, float | int]:
@@ -771,6 +771,18 @@ def _props_sampling(gen: Any) -> dict[str, float | int]:
             out[key] = v if isinstance(v, int) else round(v, 6)
             break
     return out
+
+
+async def _side_json(c: httpx.AsyncClient, url: str) -> Any:
+    """A side route's JSON body, or None when it is absent: not 200, a failed request, or a body
+    that is not JSON (a wrongly declared backend asks a llama-server ``/metrics`` for JSON and
+    gets Prometheus text). Its failure is its own: the window ``/props`` already gave stands
+    (review of the basalt kind, D4: one unreadable side route wiped it)."""
+    try:
+        r = await c.get(url)
+        return r.json() if r.status_code == 200 else None
+    except (httpx.HTTPError, ValueError):
+        return None
 
 
 async def _strata_hint(c: httpx.AsyncClient, ep: Endpoint) -> str | None:
@@ -848,8 +860,17 @@ STRATA_HARDWARE_KEYS = (
 
 
 def _number(v: Any) -> float | None:
-    """A JSON number as a float; anything else (null, a string, a bool) is None."""
-    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+    """A JSON number as a finite float; anything else is None: null, a string, a bool, NaN or an
+    infinity (``json.loads`` reads both), and an integer too large for a float. A figure that is
+    not a number is one the server did not report (review of the basalt kind, D1 and D3: a huge
+    integer raised OverflowError out of the collector's tick, a NaN prompt came out as 0.0)."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    try:
+        f = float(v)
+    except OverflowError:
+        return None
+    return f if math.isfinite(f) else None
 
 
 def parse_strata_extra(doc: Any) -> dict[str, Any]:
@@ -923,7 +944,7 @@ def parse_basalt_extra(doc: Any) -> dict[str, Any]:
         hardware[column] = float(fold(values)) if values else None
     out = _extra(doc, hardware)
     active = _number(_section(_section(doc, "live"), "slots").get("active"))
-    if active is not None:
+    if active is not None and active >= 0 and active == int(active):  # a count; else the state rule
         out["requests_running"] = int(active)
     return out
 
@@ -933,13 +954,16 @@ def parse_basalt_extra(doc: Any) -> dict[str, Any]:
 JSON_METRICS = {
     "strata": (parse_strata_metrics, parse_strata_extra),
     "basalt": (parse_basalt_metrics, parse_basalt_extra),
+    # maya (1.2.9, captured 2026-12-14) writes strata's document: the same totals, live and
+    # flat hardware names, so the same two readers (one owner; a divergence gets its own here)
+    "maya": (parse_strata_metrics, parse_strata_extra),
 }
 
 
 async def fetch_metrics_doc(ep: Endpoint, timeout_s: float = 2.5) -> tuple[str, str | dict[str, Any]] | None:
     """The server's ``/metrics`` document, unparsed: ``("prometheus", text)`` (llama.cpp with
     ``--metrics``; vLLM) or, for a JSON document, ``(kind, doc)`` with ``kind`` a ``JSON_METRICS``
-    key: the kind the endpoint DECLARES when that is one of them (``basalt``), else ``strata``
+    key: the kind the endpoint DECLARES when that is one of them (``basalt``, ``maya``), else ``strata``
     (the only JSON document there was before basalt; nothing is detected from the body).
     None if unavailable (not 200, an HTTP error, or a body that starts as a JSON object and
     does not parse as one)."""
@@ -985,7 +1009,7 @@ def metrics_delta(
     already counts cached tokens, so llama.cpp's cached/(processed+cached) must never be applied
     to a vLLM snapshot — a vLLM without the prefix-cache series reports the prompt delta as
     processed and omits the cache keys rather than guessing them. A backend that names a counter
-    format (``llamacpp``, ``strata``, ``basalt``) never sniffs. One that names none (``None``, ``other``,
+    format (``llamacpp``, ``strata``, ``basalt``, ``maya``) never sniffs. One that names none (``None``, ``other``,
     ``ollama``; ``other`` is the config default and the prober finds a vLLM whatever the
     backend says) is taken as vLLM when ``prefix_queries`` is in both snapshots. The prefix
     arithmetic itself also needs the series in both: present in one only, it is the no-prefix

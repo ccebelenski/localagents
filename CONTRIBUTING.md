@@ -4,7 +4,7 @@
 
 - Python 3.12+
 - [uv](https://docs.astral.sh/uv/)
-- A llama.cpp `llama-server`, Strata, Basalt or vLLM server if you want to run a real job (see the
+- A llama.cpp `llama-server`, Strata, Basalt, Maya or vLLM server if you want to run a real job (see the
   README's Backends section for the flags), and `opencode` on your `PATH` for an OpenCode job.
 
 ## Setup

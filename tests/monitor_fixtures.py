@@ -77,6 +77,13 @@ BASALT_AI9 = {
     "/metrics": "basalt/ai9_metrics_1.json",
     "/health": "basalt/ai9_health_1.json",
 }
+MAYA_AI2 = {
+    "/v1/models": "maya/ai2_models_1.json",
+    "/props": "maya/ai2_props_1.json",
+    "/slots": "maya/ai2_slots_1.json",
+    "/metrics": "maya/ai2_metrics_1.json",
+    "/health": "maya/ai2_health_1.json",
+}
 VLLM_DGX1A = {
     "/v1/models": "vllm/dgx1-a_models_1.json",
     "/metrics": "vllm/dgx1-a_metrics_1.txt",

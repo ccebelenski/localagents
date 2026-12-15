@@ -39,7 +39,7 @@ wins over the variables this sets.
 `run_agent(effort=...)` sets a job's reasoning effort: `low`, `medium` or `high`; another value
 is `bad_argument`. Left out, the model runs at its own default, as before. The shim writes it
 into every request the session sends as `reasoning_effort` (and, on `/v1/messages`, as
-Anthropic's `output_config.effort`, which is the key Basalt reads there), and a Claude Code job
+Anthropic's `output_config.effort`, which is the key Basalt and Maya read there), and a Claude Code job
 also gets it as the session's `--effort`. Whether a
 model does anything with it is the model's business: one that has no notion of effort ignores
 it, and a calibrated row's `facts.effort` in the router's `scorecard` says `honoured` or `inert`.
@@ -49,8 +49,8 @@ names it (`effort=low`). `local_complete(effort=...)` takes the same values for 
 ### Sampling
 
 Neither harness sends sampler settings of its own (beyond a token cap), so a job samples with
-whatever the backend defaults to. llama.cpp takes those from its launch flags; Strata and
-Basalt have defaults of their own. `list_models` shows them as `backend_sampling`. An older
+whatever the backend defaults to. llama.cpp takes those from its launch flags; Strata,
+Basalt and Maya have defaults of their own. `list_models` shows them as `backend_sampling`. An older
 Strata listed defaults and still decoded greedily (three default calls, one identical answer),
 so on an old build check before trusting the listing. Two ways to
 set them, both with the keys `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`,

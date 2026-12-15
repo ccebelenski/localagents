@@ -10,7 +10,7 @@ the auto-background setting, the status line, and every endpoint in the config p
 want it) or info, with the fix in one sentence naming INSTALL.md's step. Re-running the install,
 updating and uninstalling all read the same items. It writes nothing anywhere.
 
-``check --url URL`` identifies the server at an address (llama.cpp, vLLM, Strata or Basalt; what it
+``check --url URL`` identifies the server at an address (llama.cpp, vLLM, Strata, Basalt or Maya; what it
 serves, its window, the flags it lacks) and prints the ``models.yaml`` entry for it.
 """
 from __future__ import annotations
@@ -460,19 +460,35 @@ async def identify(url: str, api_key: str | None = None, timeout_s: float = 5.0)
                 health = h.json() if h.status_code == 200 else {}
             except (httpx.HTTPError, ValueError):
                 pass
+            # maya names itself only in its JSON /metrics (engine.maya_version); asked for when
+            # nothing else has named the server
+            maya = False
+            if not (isinstance(health, dict) and health.get("service") in ("strata", "basalt")) \
+                    and not owners & {"llamacpp", "vllm", "basalt"}:
+                try:
+                    m = await c.get(f"{url}/metrics")
+                    doc = m.json() if m.status_code == 200 else None
+                    engine = doc.get("engine") if isinstance(doc, dict) else None
+                    maya = isinstance(engine, dict) and isinstance(engine.get("maya_version"), str)
+                except (httpx.HTTPError, ValueError):
+                    pass
     except Exception as e:  # noqa: BLE001
         from .registry import classify_connect_failure
 
         return {"url": url, "up": False, **classify_connect_failure(e, url)}
     if isinstance(health, dict) and health.get("service") in ("strata", "basalt"):
         kind = health["service"]  # both name themselves in /health; the entry declares what it says
+    elif "basalt" in owners:
+        kind = "basalt"  # and basalt in /v1/models too (the probe's hint reads the same field)
+    elif maya:
+        kind = "maya"
     elif "llamacpp" in owners:
         kind = "llama.cpp"
     elif "vllm" in owners:
         kind = "vllm"
     else:
         kind = "other"
-        notes.append("not llama.cpp, vLLM, Strata or Basalt by its answers: no window, occupancy or metrics are read")
+        notes.append("not llama.cpp, vLLM, Strata, Basalt or Maya by its answers: no window, occupancy or metrics are read")
     probe_ep.backend = kind
     reg = Registry(path=Path("-"), endpoints={}, defaults=Defaults(probe_timeout_s=timeout_s), raw={}, local={})
     p = await reg.probe(probe_ep)

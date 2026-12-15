@@ -49,7 +49,7 @@ _NULL_RATES = {"prompt_tps": None, "gen_tps": None, "cached_tps": None, "spec_ac
 # story 3.7s: the backends whose collectors write probe_counters rows (the ones rates.py's
 # COUNTER_COLUMNS describe); an ollama/other endpoint has no counters to watch, so its
 # "last active" witness is the requests table.
-COUNTER_BACKENDS = ("llamacpp", "vllm", "strata", "basalt")
+COUNTER_BACKENDS = ("llamacpp", "vllm", "strata", "basalt", "maya")
 
 # The endpoint's counters rows, newest first: one indexed walk (probes_endpoint_t, the counters
 # row by its primary key). Story 3.7-fold-2 (D5) moved ``_last_active`` off this walk onto the

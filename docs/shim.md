@@ -7,7 +7,7 @@ key, and writes the `thinking`/`effort` levers and the job's sampler settings
 ([using.md](using.md#sampling)) into the body when a caller or the config set them.
 (Claude Code's `/api/hello` warm-up is answered by the shim and never recorded, below.)
 It speaks two APIs, one per harness: Anthropic's `/v1/messages` for Claude Code jobs and
-OpenAI's `/v1/chat/completions` for OpenCode jobs. llama.cpp, Strata, Basalt and vLLM serve both.
+OpenAI's `/v1/chat/completions` for OpenCode jobs. llama.cpp, Strata, Basalt, Maya and vLLM serve both.
 
 ## Claude Code jobs: `/v1/messages`
 
@@ -79,7 +79,7 @@ Two layers keep a session inside the real window:
    Anthropic's `prompt is too long: N tokens > M maximum`, which Claude Code
    answers by compacting and retrying. llama.cpp reports the overflow as
    `exceed_context_size_error`; vLLM's Anthropic endpoint reports it as an HTTP 500
-   `internal_error`; Strata and Basalt refuse earlier, because they count `max_tokens`
+   `internal_error`; Strata, Basalt and Maya refuse earlier, because they count `max_tokens`
    against the window. All of these are translated.
 
 An OpenCode job gets the window as its model's `limit.context` in the configuration the

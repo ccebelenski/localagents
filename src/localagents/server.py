@@ -156,7 +156,7 @@ async def list_models() -> dict[str, Any]:
     bottleneck, or null), and `pool` (its declared pool or null)
     with `pool_sessions` (`cap`, `used`) when it is in one, and `sampling` (served id: the
     sampler defaults a job there gets, set_sampling) when any apply; `backend_sampling` is the
-    server's own, used for any key `sampling` leaves out (llama.cpp, strata and basalt report them).
+    server's own, used for any key `sampling` leaves out (llama.cpp, strata, basalt and maya report them).
     A `router` entry serves only its own name: it carries `router: True` and the fleet's
     `context_range` — the smallest and largest real windows probed right now — instead of a
     window of its own, plus `calibrated_rows` (endpoint x served id with a complete core
@@ -223,9 +223,9 @@ async def register_endpoint(
     """Add or update an inference endpoint (persisted to models.local.yaml) and probe it.
 
     `base_url` is the server root that exposes `/v1/messages`, e.g. `http://127.0.0.1:8080`.
-    `backend` is one of llama.cpp | vllm | strata | basalt | ollama | other; it selects how the
-    context window and occupancy are probed (strata and basalt are llama.cpp-compatible but
-    advertise nothing).
+    `backend` is one of llama.cpp | vllm | strata | basalt | maya | ollama | other; it selects
+    how the context window and occupancy are probed (strata, basalt and maya are
+    llama.cpp-compatible but advertise nothing).
     """
     reg = _reg()
     reg.local.setdefault("endpoints", {})[name] = {

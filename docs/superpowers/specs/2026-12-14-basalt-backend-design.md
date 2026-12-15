@@ -115,3 +115,23 @@ Captured 2026-12-14 (basalt 0.7.3):
 ## Left to the builder
 
 Names of helpers, where the shared strata/basalt reading is factored, test layout.
+
+## Addendum, same day
+
+**`backend_sampling`.** `list_models` shows the server's own sampler defaults (`/props`
+`default_generation_settings.params`, `seed` left out) for llama.cpp, strata, basalt and maya:
+the kinds measured to apply them to a request that sends none.
+
+**Review fold (DeepSeek, construct-it, over 59a364a).** Five reproduced defects, each pinned in
+`tests/test_basalt.py`: a number that is not finite or does not fit a float is a figure not
+reported (it raised, or came out as 0.0); `live.slots.active` counts only as a non-negative whole
+number; an unreadable side route (`/slots`, `/metrics`) no longer discards the window `/props`
+gave; the basalt hint reaches every other declaration (vllm and ollama returned before it); the
+probe's queue depth is the counters parser's reading.
+
+**`backend: maya`.** Maya 1.2.9 writes strata's `/props`, `/slots` and `/metrics` (captures
+under `tests/fixtures/monitor/maya/`), so the kind reads through strata's two parsers
+(`JSON_METRICS["maya"]`). Its own: the overflow wording ("maximum context length is L tokens;
+prompt (N tokens) + max tokens (M) exceeds the context"), which gained a pattern, and its name,
+found only in `/metrics` `engine.maya_version`, which `check --url` reads. The regular probe
+does not ask for it, so a Maya declared strata gets no hint. Effort and thinking: as basalt.

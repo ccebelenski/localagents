@@ -240,3 +240,95 @@ def test_rates_forward_and_reset():
     assert back.reset is True and back.reason.startswith("counters went backwards")
     moved = rates.rates(_counters(M1), _counters(M3), dt(M1, M3), "basalt", 1797300060.0, 1797300999.0)
     assert moved.reset is True and moved.reason.startswith("since changed")
+
+
+# ---- the cross-model review of 59a364a (DeepSeek, construct-it): its reproductions, pinned ----
+
+def test_review_d1_a_huge_integer_is_not_reported_not_raised():
+    """10**400 parses as a JSON integer no float holds: OverflowError came out of both parsers
+    and aborted the collector's tick. It is a figure the server did not report."""
+    d = doc(M1)
+    for section, key in (("totals", "prompt"), ("totals", "since"), ("totals", "written")):
+        bad = copy.deepcopy(d)
+        bad[section][key] = 10**400
+        parse_basalt_metrics(bad), parse_basalt_extra(bad)
+    bad = copy.deepcopy(d)
+    bad["totals"]["prompt"] = 10**400
+    assert "prompt_tokens" not in parse_basalt_metrics(bad)
+    bad = copy.deepcopy(d)
+    bad["hardware"]["ram_total"] = 10**400
+    bad["hardware"]["gpus"][0]["power"] = 10**400
+    hw = parse_basalt_extra(bad)["hardware"]
+    assert hw["ram_total"] is None and hw["gpu_power"] == float(d["hardware"]["gpus"][1]["power"])
+    assert rows.probe_to_rows(1, None, {"up": True}, ("basalt", bad), 0.0).hardware["ram_total"] is None
+
+
+def test_review_d2_a_running_count_that_is_not_a_count_falls_back_to_the_state():
+    busy = doc(M2)  # state "reading": the state rule says 1
+    for active in (float("nan"), float("inf"), 1.5, -1, True, "2", 10**400):
+        bad = copy.deepcopy(busy)
+        bad["live"]["slots"]["active"] = active
+        assert parse_basalt_extra(bad)["requests_running"] == 1, active
+    ok = copy.deepcopy(busy)
+    ok["live"]["slots"]["active"] = 3.0
+    assert parse_basalt_extra(ok)["requests_running"] == 3
+
+
+def test_review_d3_a_nan_is_absent_never_zero():
+    d = doc(M1)
+    bad = copy.deepcopy(d)
+    bad["totals"]["prompt"] = float("nan")
+    m = parse_basalt_metrics(bad)
+    assert "prompt_tokens" not in m and m["prompt_tokens_cached"] == 2344359.0
+    bad = copy.deepcopy(d)
+    bad["totals"]["reused"] = float("nan")
+    m = parse_basalt_metrics(bad)
+    assert m["prompt_tokens"] == 2408838.0 and "prompt_tokens_cached" not in m
+    bad = copy.deepcopy(d)
+    bad["hardware"]["gpus"][0]["power"] = float("nan")
+    assert parse_basalt_extra(bad)["hardware"]["gpu_power"] == float(d["hardware"]["gpus"][1]["power"])
+    # the same helper reads strata's document
+    s = copy.deepcopy(doc("strata/ai2_metrics_2.json"))
+    s["totals"]["prompt_tokens"] = float("nan")
+    assert "prompt_tokens" not in registry.parse_strata_metrics(s)
+
+
+def test_review_d4_an_unreadable_side_route_keeps_the_window(monkeypatch):
+    """Declared basalt (or strata) over a llama-server: /metrics answers Prometheus text, not
+    JSON. The window /props gave stands; before, the ValueError discarded it."""
+    for declared in ("basalt", "strata", "maya"):
+        p = _probe(monkeypatch, LLAMACPP, backend=declared)
+        assert p["up"] is True and list(p["context"].values()) == [262144], declared
+        assert p["slots"] == {"total": 2, "busy": 0, "free": 2} and "load" not in p
+    # /slots answering 200 with text: no occupancy, the window and the queue depth stand
+    p = _probe(monkeypatch, {**BASALT_AI9, "/slots": "llamacpp/llamacpp_metrics_1.txt"})
+    assert p["context"] == {MODEL: 524288} and p["slots"] == {"total": 1} and p["load"] == {"requests_waiting": 0}
+
+
+def test_review_d5_the_hint_reaches_every_other_declaration(monkeypatch):
+    for declared in ("vllm", "ollama", "maya"):
+        p = _probe(monkeypatch, BASALT_AI9, backend=declared)
+        assert p["up"] is True and p["hint"].startswith("/v1/models reports basalt; set `backend: basalt`"), declared
+
+
+def test_review_queue_depth_has_one_reading(monkeypatch):
+    """The probe's `load` copy is the counters parser's value: a bool is not a depth there either."""
+    import json as _json
+    import httpx
+    bad = copy.deepcopy(doc(M1))
+    bad["live"]["queued"] = True
+    real = httpx.AsyncClient.get
+
+    serve(monkeypatch, URL, BASALT_AI9)
+    served = httpx.AsyncClient.get
+
+    async def get(self, url, **kw):
+        if url.endswith("/metrics"):
+            return httpx.Response(200, content=_json.dumps(bad).encode(), request=httpx.Request("GET", url))
+        return await served(self, url, **kw)
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", get)
+    reg = Registry(path=None, endpoints={}, defaults=Defaults(), raw={}, local={})
+    p = asyncio.run(reg.probe(EP))
+    assert "load" not in p and "requests_waiting" not in parse_basalt_metrics(bad)
+    assert real is not None

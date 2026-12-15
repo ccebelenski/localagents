@@ -38,6 +38,10 @@ endpoints:
     base_url: http://strata-box.lan:8080   # strata (llama.cpp-compatible); llama.cpp also works, minus slot occupancy
     backend: strata
     host: strata-box
+  maya-box:
+    base_url: http://maya-box.lan:8080     # maya; reads as strata does, no flags needed
+    backend: maya
+    host: maya-box
   basalt-box:
     base_url: http://basalt-box.lan:8080   # basalt; needs no flags, its slots and metrics are always on
     backend: basalt

@@ -74,7 +74,7 @@ run in Claude Code with the harness's name.
 
 Each job is one `opencode run --standalone --format json` in the job's directory. It talks to
 the backend's OpenAI-compatible `/v1/chat/completions` through the shim (llama.cpp, Strata,
-Basalt and vLLM all serve it), so every request is recorded like a Claude Code job's and the same figures
+Basalt, Maya and vLLM all serve it), so every request is recorded like a Claude Code job's and the same figures
 come out: context fill, generation and prefill speed, cache reuse, tool calls, files touched.
 
 The job is kept apart from your own OpenCode and Claude Code setup. Its configuration is a file

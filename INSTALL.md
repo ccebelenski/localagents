@@ -11,7 +11,7 @@ steps for doing it by hand.
 
 You are a coding agent, Claude Code or OpenCode, and your user has asked you to install
 localagents. localagents is an MCP server that lets a coordinating session (you, from now on)
-hand coding tasks to models on the user's own llama.cpp, vLLM, Strata or Basalt servers: `run_agent`
+hand coding tasks to models on the user's own llama.cpp, vLLM, Strata, Basalt or Maya servers: `run_agent`
 starts a headless Claude Code or OpenCode session on a local model and returns its record. Read
 this whole file before you start.
 
@@ -100,14 +100,14 @@ For each server the user gave you:
 localagents check --url http://host:port [--api-key KEY]
 ```
 
-This says what is there (llama.cpp, vLLM, Strata or Basalt, the model, the window, launch flags that
+This says what is there (llama.cpp, vLLM, Strata, Basalt or Maya, the model, the window, launch flags that
 are missing) and prints the entry for `models.yaml`. Pass on its notes to the user. An entry's
 name is what the user and you will call it (`endpoint:` in `run_agent`); the suggested one is
 generic when the address is an IP, so use the user's. Every server not on this machine needs a
 `host:` line naming its machine (entries on one machine share it; the entry's own name is fine
 for a machine with one server). Without one, the monitor and the status line show it as this
 machine. A server that is down: write its
-entry by hand, with `backend:` as the user tells you (`llama.cpp`, `vllm`, `strata` or `basalt`).
+entry by hand, with `backend:` as the user tells you (`llama.cpp`, `vllm`, `strata`, `basalt` or `maya`).
 
 Start the file from the example's `defaults:` block, then the entries:
 
