@@ -82,8 +82,9 @@ Hardware, two cards against one set of GPU columns:
   (`strata` or `basalt`); a JSON document from an endpoint that declares neither keeps today's
   `strata` tag.
 - `metrics_delta`: basalt names its counter format, so it never sniffs for vLLM.
-- Hint: one `/health` read tells a llama.cpp- or strata-declared endpoint it is basalt (and,
-  as today, a llama.cpp-declared one that it is strata).
+- Hint: an endpoint declared anything else whose `/v1/models` entries say `owned_by: basalt`
+  is told to set `backend: basalt`. (Changed at build: the first draft read `/health`, but a
+  strata probe is pinned to make no `/health` request, and `/v1/models` is already read.)
 - `install_check`: `service == "basalt"` -> `backend: basalt`.
 - `monitor.read.COUNTER_BACKENDS` gains `basalt`; capacity uses the llama.cpp prior curve.
 - Tests run on the captured documents, stored as fixtures through the fixture manifest.
@@ -94,6 +95,22 @@ Hardware, two cards against one set of GPU columns:
 - How basalt takes reasoning effort per request (`/v1/models` lists `supported_efforts`).
 
 Both need a generation request to a live basalt server; each is captured, then pinned.
+
+Captured 2026-12-14 (basalt 0.7.3):
+
+- Overflow: HTTP 400 with the same body on `/v1/messages` and `/v1/chat/completions`, in
+  strata's earlier wording ("prompt (N tokens) + max tokens (M) exceeds the context (L)");
+  `max_tokens` counts against the window. The shim's existing pattern reads it; the capture is
+  pinned (`tests/fixtures/opencode/wire/basalt-overflow-400.txt`).
+- Effort: `/v1/chat/completions` reads `reasoning_effort` and
+  `chat_template_kwargs.enable_thinking`. `/v1/messages` reads neither; it reads Anthropic's
+  `output_config.effort` (an unknown value is a 400) and `thinking: {"type": "disabled"}`. So
+  the shim now also writes the effort lever as `output_config.effort` on a `/v1/messages` body
+  (`local_complete(effort=)` reached basalt in no key it read). A consequence nothing here
+  changes: Claude Code sends `output_config.effort` on every request by itself, and basalt
+  honours it where the other backends ignore it.
+- Seen, not worked around: a refused over-window request still adds its prompt tokens to
+  `totals.prompt`, so a job that hits a refusal shows that many tokens as processed.
 
 ## Left to the builder
 

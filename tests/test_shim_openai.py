@@ -138,6 +138,9 @@ def test_cached_prompt_tokens_are_the_cache_read_column():
 @pytest.mark.parametrize("capture, actual, limit", [
     ("strata-overflow-400.txt", 390295, 131072),
     ("llamacpp-overflow-400.txt", 585373, 212992),
+    # basalt 0.7.3, captured 2026-12-14: the same body on /v1/messages and /v1/chat/completions,
+    # in strata's earlier wording (max_tokens counted against the window)
+    ("basalt-overflow-400.txt", 1204248, 524288),
 ])
 def test_an_overflow_goes_back_as_the_backend_sent_it_and_the_row_notes_it(tmp_path, monkeypatch, capture,
                                                                             actual, limit):

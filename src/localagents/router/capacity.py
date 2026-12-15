@@ -30,6 +30,8 @@ CONTEXT_LOAD_TOKENS = {0: 8_000, 1: 16_000, 2: 32_000, 3: 64_000, 4: 128_000}
 PRIOR_CURVES = {
     "llamacpp": {1: 1.0, 2: 0.35, 3: 0.25},
     "vllm": {1: 1.0, 2: 0.85, 3: 0.75},
+    # basalt (spec 2026-12-14): no measured shape yet, so it starts from llama.cpp's
+    "basalt": {1: 1.0, 2: 0.35, 3: 0.25},
 }
 _PRIOR_FALLBACK = {1: 1.0, 2: 0.5}  # the "other" family of the same spec row
 

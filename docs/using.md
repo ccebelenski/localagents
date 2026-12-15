@@ -38,8 +38,9 @@ wins over the variables this sets.
 
 `run_agent(effort=...)` sets a job's reasoning effort: `low`, `medium` or `high`; another value
 is `bad_argument`. Left out, the model runs at its own default, as before. The shim writes it
-into every request the session sends as `reasoning_effort`, and a Claude Code job also gets it
-as the session's `--effort`. Whether a
+into every request the session sends as `reasoning_effort` (and, on `/v1/messages`, as
+Anthropic's `output_config.effort`, which is the key Basalt reads there), and a Claude Code job
+also gets it as the session's `--effort`. Whether a
 model does anything with it is the model's business: one that has no notion of effort ignores
 it, and a calibrated row's `facts.effort` in the router's `scorecard` says `honoured` or `inert`.
 A resumed job keeps its first run's effort unless the call passes one, and the `[start]` line

@@ -54,11 +54,11 @@ class _Dumper(yaml.SafeDumper):
 
 
 def backend_kind(backend: str) -> str:
-    """Normalise the config's ``backend`` string: llamacpp | vllm | strata | ollama | router | other."""
+    """Normalise the config's ``backend`` string: llamacpp | vllm | strata | basalt | ollama | router | other."""
     b = backend.replace(".", "").replace("-", "").replace("_", "").lower()
     if b in ("llamacpp", "llama"):
         return "llamacpp"
-    if b in ("vllm", "strata", "ollama", "router", "other"):
+    if b in ("vllm", "strata", "basalt", "ollama", "router", "other"):
         return b
     return "other"
 
@@ -142,7 +142,7 @@ def classify_connect_failure(exc: BaseException, url: str) -> dict[str, Any]:
 class Endpoint:
     name: str
     base_url: str
-    backend: str = "other"  # llama.cpp | vllm | strata | ollama | router | other
+    backend: str = "other"  # llama.cpp | vllm | strata | basalt | ollama | router | other
     host: str = "local"
     notes: str = ""
     env: dict[str, str] = field(default_factory=dict)  # extra env for claude sessions
@@ -490,9 +490,10 @@ class Registry:
         # (only when started with --slots, advertised as endpoint_slots).
         # strata: same /props and /slots shapes, but /slots and /metrics are always on and not
         # advertised, and /metrics is JSON (see parse_strata_metrics) with a live queue depth.
+        # basalt: as strata here (its /metrics names its totals differently: JSON_METRICS).
         kind = backend_kind(ep.backend)
         is_llama = kind == "llamacpp" or any(m.get("owned_by") == "llamacpp" for m in entries)
-        is_strata = kind == "strata"
+        is_strata = kind in JSON_METRICS  # declared strata or basalt: /slots and JSON /metrics, always on
         if not (is_llama or is_strata or kind == "other"):
             return {}, "", {}
         extra: dict[str, Any] = {}
@@ -527,13 +528,19 @@ class Registry:
                     live = live if isinstance(live, dict) else {}
                     if isinstance(live.get("queued"), int):
                         extra["load"] = {"requests_waiting": live["queued"]}
+            if kind != "basalt" and any(m.get("owned_by") == "basalt" for m in entries):
+                # basalt names itself in /v1/models (already read: no further request). Declared
+                # llama.cpp it shows no occupancy or metrics; declared strata, slots but no
+                # totals (basalt names them differently). Text only: the backend stays declared.
+                extra["hint"] = (f"/v1/models reports basalt; set `backend: basalt` for endpoint "
+                                 f"'{ep.name}' to read its slots and metrics")
             elif is_llama and kind == "llamacpp":
                 # An endpoint configured as llama.cpp that is really strata loses nothing today,
                 # but the strata branch reads its slots and metrics; say so.
                 hint = await _strata_hint(c, ep)
                 if hint:
                     extra["hint"] = hint
-            source = "strata:/props n_ctx" if is_strata else "llama.cpp:/props n_ctx"
+            source = f"{kind}:/props n_ctx" if is_strata else "llama.cpp:/props n_ctx"
             if isinstance(n_ctx, int) and n_ctx > 0:
                 return {m["id"]: n_ctx for m in entries}, source, extra
         except (httpx.HTTPError, ValueError):
@@ -743,6 +750,34 @@ async def _strata_hint(c: httpx.AsyncClient, ep: Endpoint) -> str | None:
     return None
 
 
+def _parse_totals(doc: Any, prompt_key: str, output_key: str) -> dict[str, float]:
+    """A JSON ``/metrics`` document's cumulative ``totals`` -> llama.cpp's short counter names;
+    ``prompt_key`` and ``output_key`` are what the server calls its prompt and output token totals
+    (the rest of the names strata and basalt share). The rules are ``parse_strata_metrics``'s."""
+    totals = doc.get("totals") if isinstance(doc, dict) else None
+    if not isinstance(totals, dict):
+        return {}
+    out: dict[str, float] = {}
+    prompt, reused = _number(totals.get(prompt_key)), _number(totals.get("reused"))
+    if prompt is not None:
+        out["prompt_tokens"] = max(0.0, prompt - reused) if reused is not None else prompt
+    if reused is not None:
+        out["prompt_tokens_cached"] = reused
+    for src, dst, scale in (("prompt_ms", "prompt_seconds", 1000.0),
+                            (output_key, "generated_tokens", 1.0),
+                            ("decode_ms", "generated_seconds", 1000.0),
+                            ("drafts_offered", "spec_draft_tokens", 1.0),
+                            ("drafts_accepted", "spec_accepted_tokens", 1.0)):
+        v = _number(totals.get(src))
+        if v is not None:
+            out[dst] = v / scale
+    live = doc.get("live")
+    queued = _number(live.get("queued")) if isinstance(live, dict) else None
+    if queued is not None:
+        out["requests_waiting"] = queued
+    return out
+
+
 def parse_strata_metrics(doc: dict[str, Any]) -> dict[str, float]:
     """strata's JSON ``/metrics`` -> the same short names as llama.cpp's counters.
 
@@ -756,32 +791,17 @@ def parse_strata_metrics(doc: dict[str, Any]) -> dict[str, float]:
     not "reported and zero". So ``prompt_tokens`` processed is ``prompt_tokens - reused`` when
     both are present; with ``reused`` absent it is ``prompt_tokens`` itself and the cached column
     is absent; with ``prompt_tokens`` absent no processed count is reported."""
-    totals = doc.get("totals") if isinstance(doc, dict) else None
-    if not isinstance(totals, dict):
-        return {}
+    return _parse_totals(doc, "prompt_tokens", "output_tokens")
 
-    def num(k: str) -> float | None:
-        v = totals.get(k)
-        return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
 
-    out: dict[str, float] = {}
-    prompt, reused = num("prompt_tokens"), num("reused")
-    if prompt is not None:
-        out["prompt_tokens"] = max(0.0, prompt - reused) if reused is not None else prompt
-    if reused is not None:
-        out["prompt_tokens_cached"] = reused
-    for src, dst, scale in (("prompt_ms", "prompt_seconds", 1000.0),
-                            ("output_tokens", "generated_tokens", 1.0),
-                            ("decode_ms", "generated_seconds", 1000.0),
-                            ("drafts_offered", "spec_draft_tokens", 1.0),
-                            ("drafts_accepted", "spec_accepted_tokens", 1.0)):
-        v = num(src)
-        if v is not None:
-            out[dst] = v / scale
-    live = doc.get("live") or {}
-    if isinstance(live.get("queued"), (int, float)) and not isinstance(live["queued"], bool):
-        out["requests_waiting"] = float(live["queued"])
-    return out
+def parse_basalt_metrics(doc: dict[str, Any]) -> dict[str, float]:
+    """basalt's JSON ``/metrics`` -> the same short names, under the same rules as strata's.
+
+    basalt (0.7.3) names its totals ``prompt`` (every prompt token, ``reused`` included) and
+    ``written`` (output tokens); ``reused``, ``prompt_ms``, ``decode_ms`` and ``live.queued`` are
+    strata's names. Its ``totals`` carries no draft counters, so the speculative-decode keys are
+    absent (they are read if a later version reports them under strata's names)."""
+    return _parse_totals(doc, "prompt", "written")
 
 
 # The probe_hardware columns (db.py schema version 3, plus the two disk columns appended by
@@ -812,12 +832,21 @@ def parse_strata_extra(doc: Any) -> dict[str, Any]:
     ``state``: ``live.state`` verbatim when it is a string, else None (story 3.1a ruling A:
     ``probes.state`` stores it as the backend writes it, never normalised).
     """
-    d = doc if isinstance(doc, dict) else {}
-    totals = d.get("totals") if isinstance(d.get("totals"), dict) else {}
-    live = d.get("live") if isinstance(d.get("live"), dict) else {}
-    hw = d.get("hardware") if isinstance(d.get("hardware"), dict) else {}
-    hardware = {k: _number(hw.get(k)) for k in STRATA_HARDWARE_KEYS}
-    if all(v is None for v in hardware.values()):
+    hw = _section(doc, "hardware")
+    return _extra(doc, {k: _number(hw.get(k)) for k in STRATA_HARDWARE_KEYS})
+
+
+def _section(doc: Any, name: str) -> dict[str, Any]:
+    """A named object of a JSON ``/metrics`` document; ``{}`` when absent or not an object."""
+    v = doc.get(name) if isinstance(doc, dict) else None
+    return v if isinstance(v, dict) else {}
+
+
+def _extra(doc: Any, hardware: dict[str, float | None] | None) -> dict[str, Any]:
+    """``parse_strata_extra``'s result for a document whose ``hardware`` columns the caller has
+    read (the one part strata and basalt shape differently); all-None columns are no row."""
+    totals, live, hw = _section(doc, "totals"), _section(doc, "live"), _section(doc, "hardware")
+    if hardware is not None and all(v is None for v in hardware.values()):
         hardware = None
     tps = _number(hw.get("tok_s"))
     if tps is None:
@@ -832,10 +861,54 @@ def parse_strata_extra(doc: Any) -> dict[str, Any]:
     }
 
 
+# basalt reports one object per card under ``hardware.gpus``; the store has one set of GPU
+# columns, so the cards are folded (spec 2026-12-14, operator's ruling): memory, power and PCIe
+# traffic are summed, utilisation and temperature are the highest card's.
+_BASALT_GPU_FOLD = (
+    ("gpu_util", "util", max), ("gpu_mem_used", "mem_used", sum), ("gpu_mem_total", "mem_total", sum),
+    ("gpu_temp", "temp", max), ("gpu_power", "power", sum), ("gpu_power_limit", "power_limit", sum),
+    ("gpu_pcie_rx_mb", "pcie_rx_mb", sum), ("gpu_pcie_tx_mb", "pcie_tx_mb", sum),
+)
+
+
+def parse_basalt_extra(doc: Any) -> dict[str, Any]:
+    """``parse_strata_extra`` for basalt's document: the same five keys under the same rules,
+    with two readings of basalt's own.
+
+    ``hardware``: the host columns (``cpu``, ``ram_*``, ``disk_*``) are read by name; each GPU
+    column is folded over the cards in ``hardware.gpus`` that report it as a number
+    (``_BASALT_GPU_FOLD``), None when no card does. So a sum over two cards of which one reports
+    is that one's value, never a zero for the other.
+    ``requests_running``: ``live.slots.active`` when it is a number (basalt can run several
+    slots); else the state rule strata's reading uses."""
+    hw = _section(doc, "hardware")
+    cards = [g for g in hw["gpus"] if isinstance(g, dict)] if isinstance(hw.get("gpus"), list) else []
+    hardware = {k: _number(hw.get(k)) for k in STRATA_HARDWARE_KEYS}
+    for column, key, fold in _BASALT_GPU_FOLD:
+        values = [v for v in (_number(g.get(key)) for g in cards) if v is not None]
+        hardware[column] = float(fold(values)) if values else None
+    out = _extra(doc, hardware)
+    active = _number(_section(_section(doc, "live"), "slots").get("active"))
+    if active is not None:
+        out["requests_running"] = int(active)
+    return out
+
+
+# The servers whose ``/metrics`` is a JSON document, by ``backend_kind``: (counters, extras).
+# ``fetch_metrics_doc`` tags a document with one of these keys and every reader dispatches here.
+JSON_METRICS = {
+    "strata": (parse_strata_metrics, parse_strata_extra),
+    "basalt": (parse_basalt_metrics, parse_basalt_extra),
+}
+
+
 async def fetch_metrics_doc(ep: Endpoint, timeout_s: float = 2.5) -> tuple[str, str | dict[str, Any]] | None:
     """The server's ``/metrics`` document, unparsed: ``("prometheus", text)`` (llama.cpp with
-    ``--metrics``; vLLM) or ``("strata", doc)`` for strata's JSON. None if unavailable (not 200,
-    an HTTP error, or a body that starts as a JSON object and does not parse as one)."""
+    ``--metrics``; vLLM) or, for a JSON document, ``(kind, doc)`` with ``kind`` a ``JSON_METRICS``
+    key: the kind the endpoint DECLARES when that is one of them (``basalt``), else ``strata``
+    (the only JSON document there was before basalt; nothing is detected from the body).
+    None if unavailable (not 200, an HTTP error, or a body that starts as a JSON object and
+    does not parse as one)."""
     try:
         async with httpx.AsyncClient(timeout=timeout_s, headers=ep.auth_headers()) as c:
             r = await c.get(f"{ep.url}/metrics")
@@ -849,19 +922,21 @@ async def fetch_metrics_doc(ep: Endpoint, timeout_s: float = 2.5) -> tuple[str, 
             doc = json.loads(text)
         except ValueError:
             return None
-        return ("strata", doc) if isinstance(doc, dict) else None
+        kind = backend_kind(ep.backend)
+        return (kind if kind in JSON_METRICS else "strata", doc) if isinstance(doc, dict) else None
     return "prometheus", text
 
 
 async def fetch_metrics(ep: Endpoint, timeout_s: float = 2.5) -> dict[str, float] | None:
     """Snapshot the server's counters: Prometheus text (llama.cpp needs ``--metrics``; vLLM) or
-    strata's JSON, parsed to short names. None if unavailable or nothing in it was understood."""
+    strata's or basalt's JSON, parsed to short names. None if unavailable or nothing in it was
+    understood."""
     got = await fetch_metrics_doc(ep, timeout_s)
     if got is None:
         return None
     kind, body = got
-    if kind == "strata":
-        return parse_strata_metrics(body) or None
+    if kind in JSON_METRICS:
+        return JSON_METRICS[kind][0](body) or None
     return parse_metrics(body) or None
 
 
@@ -876,7 +951,7 @@ def metrics_delta(
     already counts cached tokens, so llama.cpp's cached/(processed+cached) must never be applied
     to a vLLM snapshot — a vLLM without the prefix-cache series reports the prompt delta as
     processed and omits the cache keys rather than guessing them. A backend that names a counter
-    format (``llamacpp``, ``strata``) never sniffs. One that names none (``None``, ``other``,
+    format (``llamacpp``, ``strata``, ``basalt``) never sniffs. One that names none (``None``, ``other``,
     ``ollama``; ``other`` is the config default and the prober finds a vLLM whatever the
     backend says) is taken as vLLM when ``prefix_queries`` is in both snapshots. The prefix
     arithmetic itself also needs the series in both: present in one only, it is the no-prefix
@@ -909,7 +984,7 @@ def metrics_delta(
     elif vllm:  # vLLM without the prefix-cache series: prompt_tokens is itself the processed count
         if "prompt_tokens" in d:
             out["prompt_tokens_processed"] = d["prompt_tokens"]
-    else:  # llama.cpp (and strata, whose parser already splits the two): separate counters
+    else:  # llama.cpp (and strata and basalt, whose parsers already split the two): separate counters
         if "prompt_tokens" in d:
             out["prompt_tokens_processed"] = d["prompt_tokens"]
         if "prompt_tokens_cached" in d:

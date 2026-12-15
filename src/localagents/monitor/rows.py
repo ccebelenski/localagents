@@ -12,7 +12,7 @@ import sqlite3
 from dataclasses import dataclass
 from typing import Any
 
-from ..registry import STRATA_HARDWARE_KEYS, parse_metrics, parse_strata_extra, parse_strata_metrics
+from ..registry import JSON_METRICS, STRATA_HARDWARE_KEYS, parse_metrics
 
 # Column lists in the spec's order; the insert statements are built from these, never from a
 # caller's keys.
@@ -36,12 +36,13 @@ class ProbeRows:
 
 
 def parse_doc(doc: tuple[str, Any] | None) -> tuple[dict[str, float], dict[str, Any]]:
-    """``fetch_metrics_doc``'s result -> (short-name counters and gauges, strata extras)."""
+    """``fetch_metrics_doc``'s result -> (short-name counters and gauges, the JSON document's extras)."""
     if doc is None:
         return {}, {}
     kind, body = doc
-    if kind == "strata":
-        return parse_strata_metrics(body), parse_strata_extra(body)
+    if kind in JSON_METRICS:
+        counters, extra = JSON_METRICS[kind]
+        return counters(body), extra(body)
     return parse_metrics(body), {}
 
 

@@ -1,0 +1,8 @@
+STATUS 400
+Server: BaseHTTP Python/3.15.2
+Date: Tue, 15 Dec 2026 02:42:55 GMT
+Content-Type: application/json
+Content-Length: 411
+X-Request-Id: chatcmpl-41fef474264b4733babdc19d
+
+{"error": {"type": "invalid_request_error", "message": "request exceeds the context window: prompt (1204248 tokens) + max tokens (16) exceeds the context (524288); requests are never truncated. Send a smaller max_tokens (at most 0 here), or start the server with --fit-max-tokens (or set \"fit-max-tokens\": true in the \"engine\" section or a model entry of the --config file) to shorten it to the room left"}}

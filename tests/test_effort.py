@@ -81,12 +81,13 @@ def test_local_complete_writes_the_effort_into_the_body(live, monkeypatch):
     out = asyncio.run(server.local_complete(prompt="hi", model="served-model", effort="medium"))
     assert out["text"] == "ok"
     assert up.bodies[-1]["reasoning_effort"] == "medium"
+    assert up.bodies[-1]["output_config"] == {"effort": "medium"}  # /v1/messages: Anthropic's key too
 
 
 def test_local_complete_without_effort_sends_no_such_key(live, monkeypatch):
     up = _Upstream(monkeypatch)
     asyncio.run(server.local_complete(prompt="hi", model="served-model"))
-    assert "reasoning_effort" not in up.bodies[-1]
+    assert "reasoning_effort" not in up.bodies[-1] and "output_config" not in up.bodies[-1]
 
 
 def test_local_complete_refuses_an_unknown_effort_without_a_request(live, monkeypatch):

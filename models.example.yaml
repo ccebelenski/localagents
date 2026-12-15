@@ -38,6 +38,10 @@ endpoints:
     base_url: http://strata-box.lan:8080   # strata (llama.cpp-compatible); llama.cpp also works, minus slot occupancy
     backend: strata
     host: strata-box
+  basalt-box:
+    base_url: http://basalt-box.lan:8080   # basalt; needs no flags, its slots and metrics are always on
+    backend: basalt
+    host: basalt-box
     # api_key: sk-...                      # for a server started with --api-key; sent on every call, never shown to the agent
 
 # Sampler defaults, by endpoint (or "*": every endpoint) and served model (an exact id, a glob,

@@ -283,6 +283,94 @@
     "digest": "1781f9d3b3a15fbf2e91417bb1bdcb8a4975a9697b568f6cd329d45a66e0c995"
   },
   {
+    "path": "basalt/ai9_metrics_1.json",
+    "endpoint": "ai9",
+    "backend": "basalt",
+    "url": "http://10.0.0.62:8080/metrics",
+    "status": 200,
+    "captured_at": "2026-12-15T02:35:56Z",
+    "bytes": 22077,
+    "parser": "basalt_metrics",
+    "digest": "f4d1ad16e31a1acb0a11e7fc0d16c282c6efa958065754a3ea5155c681c03dd8"
+  },
+  {
+    "path": "basalt/ai9_metrics_2.json",
+    "endpoint": "ai9",
+    "backend": "basalt",
+    "url": "http://10.0.0.62:8080/metrics",
+    "status": 200,
+    "captured_at": "2026-12-15T02:35:56Z",
+    "bytes": 22095,
+    "parser": "basalt_metrics",
+    "digest": "f4d1ad16e31a1acb0a11e7fc0d16c282c6efa958065754a3ea5155c681c03dd8"
+  },
+  {
+    "path": "basalt/ai9_metrics_3.json",
+    "endpoint": "ai9",
+    "backend": "basalt",
+    "url": "http://10.0.0.62:8080/metrics",
+    "status": 200,
+    "captured_at": "2026-12-15T02:36:06Z",
+    "bytes": 26657,
+    "parser": "basalt_metrics",
+    "digest": "efa1e79519587c6015a47545eb61760694e0de7e81bd04e376912a3fb4199ec2"
+  },
+  {
+    "path": "basalt/ai9_props_1.json",
+    "endpoint": "ai9",
+    "backend": "basalt",
+    "url": "http://10.0.0.62:8080/props",
+    "status": 200,
+    "captured_at": "2026-12-15T02:35:56Z",
+    "bytes": 730,
+    "parser": "json",
+    "digest": "66cb131af117cc3eb35666bab837ebacd10c4050e14ced29e8dedcbbe45df5eb"
+  },
+  {
+    "path": "basalt/ai9_slots_1.json",
+    "endpoint": "ai9",
+    "backend": "basalt",
+    "url": "http://10.0.0.62:8080/slots",
+    "status": 200,
+    "captured_at": "2026-12-15T02:35:56Z",
+    "bytes": 455,
+    "parser": "json",
+    "digest": "288d1f5e9cda6532d7ec91c3f9bba9eb25e40e696e50dfb067d4b59f4663ecf3"
+  },
+  {
+    "path": "basalt/ai9_slots_2.json",
+    "endpoint": "ai9",
+    "backend": "basalt",
+    "url": "http://10.0.0.62:8080/slots",
+    "status": 200,
+    "captured_at": "2026-12-15T02:35:56Z",
+    "bytes": 458,
+    "parser": "json",
+    "digest": "c4562fb2680871383838e70c35c6a647fcd6781f2d92d1abd5c654acb1830167"
+  },
+  {
+    "path": "basalt/ai9_models_1.json",
+    "endpoint": "ai9",
+    "backend": "basalt",
+    "url": "http://10.0.0.62:8080/v1/models",
+    "status": 200,
+    "captured_at": "2026-12-15T02:35:56Z",
+    "bytes": 1122,
+    "parser": "json",
+    "digest": "95aa254a398e927aa469c1d532fabe95cd24fb85b69ac4827d43276928d8dede"
+  },
+  {
+    "path": "basalt/ai9_health_1.json",
+    "endpoint": "ai9",
+    "backend": "basalt",
+    "url": "http://10.0.0.62:8080/health",
+    "status": 200,
+    "captured_at": "2026-12-15T02:35:56Z",
+    "bytes": 186,
+    "parser": "json",
+    "digest": "664bb6c39feb481b5c3403c2263bfd70a35fbd9dded9de501d045f169b2882a8"
+  },
+  {
     "path": "db/job_20261029-110844-8fd14e0e.json",
     "endpoint": "ai1",
     "backend": "localagents-db",

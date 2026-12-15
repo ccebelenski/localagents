@@ -10,7 +10,7 @@ the auto-background setting, the status line, and every endpoint in the config p
 want it) or info, with the fix in one sentence naming INSTALL.md's step. Re-running the install,
 updating and uninstalling all read the same items. It writes nothing anywhere.
 
-``check --url URL`` identifies the server at an address (llama.cpp, vLLM or Strata; what it
+``check --url URL`` identifies the server at an address (llama.cpp, vLLM, Strata or Basalt; what it
 serves, its window, the flags it lacks) and prints the ``models.yaml`` entry for it.
 """
 from __future__ import annotations
@@ -464,15 +464,15 @@ async def identify(url: str, api_key: str | None = None, timeout_s: float = 5.0)
         from .registry import classify_connect_failure
 
         return {"url": url, "up": False, **classify_connect_failure(e, url)}
-    if isinstance(health, dict) and health.get("service") == "strata":
-        kind = "strata"
+    if isinstance(health, dict) and health.get("service") in ("strata", "basalt"):
+        kind = health["service"]  # both name themselves in /health; the entry declares what it says
     elif "llamacpp" in owners:
         kind = "llama.cpp"
     elif "vllm" in owners:
         kind = "vllm"
     else:
         kind = "other"
-        notes.append("not llama.cpp, vLLM or Strata by its answers: no window, occupancy or metrics are read")
+        notes.append("not llama.cpp, vLLM, Strata or Basalt by its answers: no window, occupancy or metrics are read")
     probe_ep.backend = kind
     reg = Registry(path=Path("-"), endpoints={}, defaults=Defaults(probe_timeout_s=timeout_s), raw={}, local={})
     p = await reg.probe(probe_ep)

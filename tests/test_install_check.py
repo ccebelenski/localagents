@@ -78,6 +78,22 @@ def test_identify_strata_vllm_and_other(monkeypatch):
     assert out["backend"] == "other" and out["up"]
 
 
+def test_identify_basalt(monkeypatch):
+    """The answers are basalt 0.7.3's (tests/fixtures/monitor/basalt/, read through this file's
+    route form): /health names the service, so the entry declares `backend: basalt`."""
+    import json
+    from pathlib import Path
+    cap = Path(__file__).parent / "fixtures" / "monitor" / "basalt"
+    routes = {route: (200, json.loads((cap / f"ai9_{name}_1.json").read_text()))
+              for route, name in (("/v1/models", "models"), ("/health", "health"), ("/props", "props"),
+                                  ("/slots", "slots"), ("/metrics", "metrics"))}
+    out = _identify(monkeypatch, routes, url="http://10.0.0.9:8080")
+    assert out["backend"] == "basalt" and out["up"]
+    assert out["entry"] == "  basalt-9:\n    base_url: http://10.0.0.9:8080\n    backend: basalt\n    host: basalt-9"
+    assert out["context"] == {"Qwen4-35B-A3B": 524288} and out["slots"] == {"total": 1, "busy": 0, "free": 1}
+    assert out["notes"] == []
+
+
 def test_identify_says_what_is_wrong_with_an_answer(monkeypatch):
     """The 6.11 review: an answer that is not a model list read as a raw AttributeError."""
     for routes in ({"/v1/models": (200, ["a"])}, {"/v1/models": (200, {"data": "x"})}, {"/v1/models": (500, {})}):

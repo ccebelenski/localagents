@@ -70,6 +70,13 @@ STRATA_AI2 = {
     "/metrics": "strata/ai2_metrics_1.json",
     "/health": "strata/ai2_health_1.json",
 }
+BASALT_AI9 = {
+    "/v1/models": "basalt/ai9_models_1.json",
+    "/props": "basalt/ai9_props_1.json",
+    "/slots": "basalt/ai9_slots_1.json",
+    "/metrics": "basalt/ai9_metrics_1.json",
+    "/health": "basalt/ai9_health_1.json",
+}
 VLLM_DGX1A = {
     "/v1/models": "vllm/dgx1-a_models_1.json",
     "/metrics": "vllm/dgx1-a_metrics_1.txt",

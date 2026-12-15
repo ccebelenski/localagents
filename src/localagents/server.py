@@ -221,8 +221,9 @@ async def register_endpoint(
     """Add or update an inference endpoint (persisted to models.local.yaml) and probe it.
 
     `base_url` is the server root that exposes `/v1/messages`, e.g. `http://127.0.0.1:8080`.
-    `backend` is one of llama.cpp | vllm | strata | ollama | other; it selects how the context
-    window and occupancy are probed (strata is llama.cpp-compatible but advertises nothing).
+    `backend` is one of llama.cpp | vllm | strata | basalt | ollama | other; it selects how the
+    context window and occupancy are probed (strata and basalt are llama.cpp-compatible but
+    advertise nothing).
     """
     reg = _reg()
     reg.local.setdefault("endpoints", {})[name] = {
@@ -1577,7 +1578,7 @@ async def local_complete(
     if system:
         body["system"] = system
     resolved = sampler.resolve(reg.sampling, res.endpoint.name, res.served_model, call)
-    _apply_levers(body, {"effort": effort, "sampling": resolved})
+    _apply_levers(body, {"effort": effort, "sampling": resolved}, messages_api=True)
     headers = {**res.endpoint.auth_headers(), "anthropic-version": "2023-06-01"}
     try:
         async with httpx.AsyncClient(timeout=reg.defaults.timeout_s) as c:

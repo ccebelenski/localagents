@@ -45,12 +45,16 @@ def api_for(path: str) -> ModuleType | None:
     return next((api for api in APIS if api.matches(path)), None)
 
 
-def _apply_levers(body: dict[str, Any], levers: dict[str, Any] | None) -> dict[str, Any]:
+def _apply_levers(body: dict[str, Any], levers: dict[str, Any] | None, messages_api: bool = False) -> dict[str, Any]:
     """Write a job's thinking/effort/sampling levers into a request body (either API).
 
     Thinking goes in ``chat_template_kwargs.enable_thinking`` (the argument Qwen-family
     templates read; the backend honours only the per-request template argument), effort in
-    the top-level ``reasoning_effort`` vLLM accepts, and the sampler settings as top-level keys
+    the top-level ``reasoning_effort`` vLLM accepts and, on a ``/v1/messages`` body
+    (``messages_api``), in Anthropic's own ``output_config.effort`` as well: the one key basalt's
+    ``/v1/messages`` reads (0.7.3, probed 2026-12-14: ``reasoning_effort`` there is ignored, an
+    unknown ``output_config.effort`` is a 400), and the key Claude Code itself sends every
+    backend. The sampler settings go as top-level keys
     (``sampling.wire``). Only levers the caller or the config set are written;
     with no levers the body is untouched. Returns what was applied, for the requests row's
     ``levers_applied`` note; whether the backend honours either is the facts probe's question.
@@ -68,6 +72,9 @@ def _apply_levers(body: dict[str, Any], levers: dict[str, Any] | None) -> dict[s
     effort = levers.get("effort")
     if effort is not None:
         body["reasoning_effort"] = effort
+        if messages_api:
+            cfg = body.get("output_config")
+            body["output_config"] = {**(cfg if isinstance(cfg, dict) else {}), "effort": effort}
         applied["effort"] = effort
     params = levers.get("sampling")
     if params:
@@ -136,7 +143,7 @@ class Shim:
         if body is not None and api is not None and not path.endswith("/count_tokens"):
             body = api.prepare(path, body)
             note = body.pop("_localagents", {})
-            applied = _apply_levers(body, job.levers)
+            applied = _apply_levers(body, job.levers, messages_api=api is shim_anthropic)
             if applied:
                 note["levers_applied"] = applied
             hook = job._on_request

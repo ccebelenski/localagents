@@ -129,6 +129,21 @@ def test_no_settings_leave_the_body_alone():
     assert body == {"model": "m", "temperature": 1.0, "reasoning_effort": "low"}
 
 
+def test_effort_on_the_messages_api_also_goes_in_anthropics_own_key():
+    """basalt 0.7.3's /v1/messages reads `output_config.effort` and ignores `reasoning_effort`
+    (probed 2026-12-14); the other backends ignore the former, which Claude Code sends anyway.
+    What the session already put in `output_config` is kept, its effort replaced."""
+    body = {"model": "m", "output_config": {"effort": "high", "format": "x"}}
+    assert _apply_levers(body, {"effort": "low"}, messages_api=True) == {"effort": "low"}
+    assert body == {"model": "m", "reasoning_effort": "low", "output_config": {"effort": "low", "format": "x"}}
+    body = {"model": "m", "output_config": "junk"}
+    _apply_levers(body, {"effort": "medium"}, messages_api=True)
+    assert body["output_config"] == {"effort": "medium"}
+    body = {"model": "m"}
+    _apply_levers(body, {"sampling": {"temperature": 0.6}}, messages_api=True)
+    assert "output_config" not in body  # no effort, nothing written
+
+
 # ---- run_agent ----
 
 def _with_defaults(live, table):
