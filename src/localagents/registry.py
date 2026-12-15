@@ -890,7 +890,10 @@ def _count(v: Any) -> int | None:
     one rule for a count, over ``_number``'s for a number (review of d69b022: ``True`` and
     10**400 were published as a window, a gauge of 1e308 as a 309-digit request count)."""
     f = _number(v)
-    return int(f) if f is not None and 0 <= f <= 2**53 and f == int(f) else None
+    if f is None or not 0 <= f <= 2**53 or f != int(f):
+        return None
+    n = v if isinstance(v, int) else int(f)  # the integer as sent: 2**53 + 1 rounds to 2**53 as a float
+    return n if n <= 2**53 else None
 
 
 def parse_strata_extra(doc: Any) -> dict[str, Any]:

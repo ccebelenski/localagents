@@ -76,7 +76,7 @@ def context_overflow(status: int, data: bytes) -> tuple[str, int | None, int | N
     if not (isinstance(actual, int) and isinstance(limit, int)):
         actual = limit = None
         # the wording that starts earliest in the message is the server's own; a phrase of
-        # another server's further on (quoted, appended) does not take the numbers. The tuple's
+        # another server's further on (quoted, appended) does not take the numbers.
         # Two that start at the same word (maya's and vLLM's do): the one that ends first, which
         # read the fewest words past the opening; then the tuple's order.
         found = [m for m in (pat.search(msg) for pat in _CTX_PATTERNS) if m]

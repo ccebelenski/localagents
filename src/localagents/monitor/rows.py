@@ -12,7 +12,7 @@ import sqlite3
 from dataclasses import dataclass
 from typing import Any
 
-from ..registry import JSON_METRICS, STRATA_HARDWARE_KEYS, parse_metrics
+from ..registry import JSON_METRICS, STRATA_HARDWARE_KEYS, _count, parse_metrics
 
 # Column lists in the spec's order; the insert statements are built from these, never from a
 # caller's keys.
@@ -46,8 +46,11 @@ def parse_doc(doc: tuple[str, Any] | None) -> tuple[dict[str, float], dict[str, 
     return parse_metrics(body), {}
 
 
-def _int(v: Any) -> int | None:
-    return int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+# every INTEGER column of a probe row is a count, and a count has one rule (registry._count).
+# The row reads the parsed document ahead of the probe's own copy, so a rule of its own here
+# stored what the probe had refused: a gauge of -1, and one of 2**63 that no INTEGER column
+# holds and whose insert raised (review of 7052261)
+_int = _count
 
 
 def _context(probe: dict[str, Any]) -> int | None:

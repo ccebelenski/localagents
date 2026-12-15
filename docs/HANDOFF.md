@@ -27,8 +27,16 @@ collector's own reading, a window or slot count could be `True` or 10**400, the 
 overflow patterns let a maya-worded sentence take another server's numbers, and a captured
 0.007 MB/s read "0.0 MB/s"; folded in the commit this note rides on (`parse_metrics` drops a
 non-finite sample where the text is read, `registry._count` is the one rule for a count, the
-earliest wording in a refusal is the one read, the tiles show "<0.1"). That fold's own review
-is the next step before a push. The 2026-11-23 fold d20e869 was read whole by the coordinator and has no review
+earliest wording in a refusal is the one read, the tiles show "<0.1"). Qwen4-35B-A3B over that fold (job fcd570b5,
+probes kept the same way): no difference on any real capture (3,190 comparisons, old module
+against new), one defect in code the fold had not touched (the row builder's own integer rule
+stored a gauge the probe refused), folded in the commit after it by making `rows._int` the
+probe's `_count`; that last change is small and was read whole by the coordinator, with no
+review of its own. Listed by that review and left alone, all older than this work: the
+overflow reader takes a boolean `n_prompt_tokens`/`n_ctx` for a number (shim_wire.py),
+shim_openai.py's usage fields the same, and a backend's oversized usage integer can raise out
+of jobs.py's record_request; the earliest-wording rule reads a quoted refusal's numbers when
+the quote comes before the server's own sentence (no captured message does this). The 2026-11-23 fold d20e869 was read whole by the coordinator and has no review
 of its own on record. Not done: the monitor page has not been opened in a browser since the
 tile change; Maya has no router prior of its own (it falls back as Strata does); whether
 OpenCode retries on a Basalt or Maya overflow refusal is unmeasured. The operator's models.yaml

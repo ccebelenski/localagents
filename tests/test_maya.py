@@ -284,3 +284,26 @@ def test_review_the_basalt_hint_is_reported_beside_a_max_model_len_window(monkey
     reg = Registry(path=None, endpoints={}, defaults=Defaults(), raw={}, local={})
     p = asyncio.run(reg.probe(Endpoint(name="ai9", base_url=URL, backend="llama.cpp")))
     assert p["up"] is True and p["hint"].startswith("/v1/models reports basalt")
+
+
+# ---- the review of that fold, 7052261 (Qwen4-35B-A3B, construct-it; job fcd570b5), pinned ----
+
+def test_review_the_row_reads_a_count_by_the_probes_rule(monkeypatch):
+    """The collector's row reads the parsed document ahead of the probe's copy and had an
+    integer rule of its own: a vLLM gauge of -1 was stored where the probe had left it out, and
+    one of 2**63 raised at the insert. Both readings are `registry._count`."""
+    from monitor_fixtures import VLLM_DGX1A, raw
+    assert rows._int is registry._count
+    assert registry._count(2**53) == 2**53 and registry._count(2**53 + 1) is None
+    text = raw("vllm/dgx1-a_metrics_1.txt").decode()
+    old = 'vllm:num_requests_running{engine="0",model_name="DeepSeek-V4.1-Flash-1017"} 1.0\n'
+    u = "http://10.0.0.70:8000"
+    reg = Registry(path=None, endpoints={}, defaults=Defaults(), raw={}, local={})
+    for value in ("-1", "9223372036854775808", "1E-2"):
+        bad = text.replace(old, old.replace(" 1.0\n", f" {value}\n"))
+        serve(monkeypatch, u, VLLM_DGX1A)
+        _override(monkeypatch, "/metrics", bad.encode())
+        p = asyncio.run(reg.probe(Endpoint(name="dgx1-a", base_url=u, backend="vllm")))
+        row = rows.probe_to_rows(1, 1, p, ("prometheus", bad), 0.0).probe
+        assert "requests_running" not in p["load"] and row["requests_running"] is None, value
+        assert row["requests_waiting"] == 0 and row["context"] == 307712
