@@ -48,13 +48,15 @@ def test_probe_reads_basalt(monkeypatch):
 
 def test_backend_sampling(monkeypatch):
     """The server's own sampler defaults (/props) are shown for the kinds a default request
-    really gets them from: basalt and llama.cpp. Strata's /props lists the same keys but a
-    default call there decodes greedily, so its probe carries none."""
+    gets them from: basalt, llama.cpp and strata (measured 2026-12-14 on basalt 0.7.3 and
+    strata 0.1.70)."""
     assert _probe(monkeypatch, BASALT_AI9)["backend_sampling"] == {"temperature": 1.0, "top_p": 0.95, "top_k": 20}
     assert _probe(monkeypatch, LLAMACPP, backend="llama.cpp")["backend_sampling"] == {
         "temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "presence_penalty": 0.0,
         "frequency_penalty": 0.0, "repetition_penalty": 1.0}
-    assert "backend_sampling" not in _probe(monkeypatch, STRATA_AI2, backend="strata")
+    assert _probe(monkeypatch, STRATA_AI2, backend="strata")["backend_sampling"] == {
+        "temperature": 1.0, "top_p": 0.95, "top_k": 20}
+    assert "backend_sampling" not in _probe(monkeypatch, BASALT_AI9, backend="other")
     for junk in ([], "x", None, {"params": []}, {"params": {"temperature": "1", "top_k": True, "top_p": float("nan")}}):
         assert registry._props_sampling(junk) == {}
 

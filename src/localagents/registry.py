@@ -745,10 +745,11 @@ def parse_metrics(text: str) -> dict[str, float]:
 
 
 # The kinds whose ``/props`` ``default_generation_settings.params`` are what a request that
-# sends no sampler setting gets: llama.cpp (its launch flags) and basalt (0.7.3, measured
-# 2026-12-14: three default calls, three answers; temperature 0 repeats). Not strata, whose
-# ``/props`` lists the same keys while a default call decodes greedily (docs/using.md, Sampling).
-PROPS_SAMPLING_KINDS = ("llamacpp", "basalt")
+# sends no sampler setting gets: llama.cpp (its launch flags), basalt (0.7.3) and strata (0.1.70),
+# the last two measured 2026-12-14: three default calls, three answers. A strata of 2026-11-23
+# listed the same keys while a default call decoded greedily; which version changed that is not
+# known here, so on an old strata this key can state values the server does not apply.
+PROPS_SAMPLING_KINDS = ("llamacpp", "basalt", "strata")
 
 
 def _props_sampling(gen: Any) -> dict[str, float | int]:

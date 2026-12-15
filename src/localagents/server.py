@@ -156,7 +156,7 @@ async def list_models() -> dict[str, Any]:
     bottleneck, or null), and `pool` (its declared pool or null)
     with `pool_sessions` (`cap`, `used`) when it is in one, and `sampling` (served id: the
     sampler defaults a job there gets, set_sampling) when any apply; `backend_sampling` is the
-    server's own, used for any key `sampling` leaves out (llama.cpp and basalt report them).
+    server's own, used for any key `sampling` leaves out (llama.cpp, strata and basalt report them).
     A `router` entry serves only its own name: it carries `router: True` and the fleet's
     `context_range` — the smallest and largest real windows probed right now — instead of a
     window of its own, plus `calibrated_rows` (endpoint x served id with a complete core

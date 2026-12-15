@@ -49,9 +49,10 @@ names it (`effort=low`). `local_complete(effort=...)` takes the same values for 
 ### Sampling
 
 Neither harness sends sampler settings of its own (beyond a token cap), so a job samples with
-whatever the backend defaults to. llama.cpp takes those from its launch flags and Basalt has
-defaults of its own; `list_models` shows both as `backend_sampling`. Strata leaves
-them to the caller and decodes greedily (three default calls, one identical answer). Two ways to
+whatever the backend defaults to. llama.cpp takes those from its launch flags; Strata and
+Basalt have defaults of their own. `list_models` shows them as `backend_sampling`. An older
+Strata listed defaults and still decoded greedily (three default calls, one identical answer),
+so on an old build check before trusting the listing. Two ways to
 set them, both with the keys `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`,
 `frequency_penalty`, `repetition_penalty` and `seed`:
 
