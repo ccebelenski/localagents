@@ -29,6 +29,11 @@ def _object(v: Any) -> dict[str, Any] | None:
 _CTX_PATTERNS = (
     # llama.cpp: "request (327691 tokens) exceeds the available context size (262144 tokens), ..."
     re.compile(r"request \((?P<actual>\d+) tokens\) exceeds the available context size \((?P<limit>\d+) tokens\)", re.I),
+    # maya (1.2.9, captured 2026-12-14, tests/fixtures/opencode/wire/maya-overflow-400.txt):
+    # "maximum context length is 262144 tokens; prompt (380180 tokens) + max tokens (16) exceeds
+    # the context; requests are never truncated". Before vLLM's two, which open with the same
+    # words and would take a later "requested N tokens" in a maya message for the prompt count.
+    re.compile(r"maximum context length is (?P<limit>\d+) tokens; prompt \((?P<actual>\d+) tokens\)", re.I),
     # vLLM (Anthropic endpoint, seen as HTTP 500): "This model's maximum context length is 937472 tokens. However,
     # you requested 16 output tokens and your prompt contains at least 937457 input tokens, for a total of at least 937473 tokens."
     re.compile(r"maximum context length is (?P<limit>\d+) tokens.*?total of at least (?P<actual>\d+) tokens", re.I | re.S),
@@ -41,10 +46,6 @@ _CTX_PATTERNS = (
     # strata-overflow-400.txt): "request exceeds the context window: prompt (390295 tokens) leaves
     # no room to answer in the context (131072); requests are never truncated"
     re.compile(r"prompt \((?P<actual>\d+) tokens\) leaves no room to answer in the context \((?P<limit>\d+)\)", re.I),
-    # maya (1.2.9, captured 2026-12-14, tests/fixtures/opencode/wire/maya-overflow-400.txt):
-    # "maximum context length is 262144 tokens; prompt (380180 tokens) + max tokens (16) exceeds
-    # the context; requests are never truncated" (the vLLM patterns above need words it lacks)
-    re.compile(r"maximum context length is (?P<limit>\d+) tokens; prompt \((?P<actual>\d+) tokens\)", re.I),
 )
 _CTX_HINTS = (
     "exceeds the available context", "maximum context length", "exceed context limit", "context length exceeded",

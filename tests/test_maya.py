@@ -105,3 +105,70 @@ def test_a_declared_strata_that_carries_max_model_len_is_still_read_as_strata(mo
     assert p["load"] == {"requests_waiting": 0} and "/props" in seen
     p, _ = _probe(monkeypatch, routes, backend="other")
     assert p["context_source"] == "vllm:max_model_len"
+
+
+# ---- the cross-model review of 489d61f..2a35c17 (Qwen3.8-Flash-Next, construct-it), pinned ----
+
+def test_review_an_oversized_sampler_default_is_not_reported_and_the_endpoint_stays_up(monkeypatch):
+    """`math.isfinite(10**400)` raised OverflowError out of the probe, which reported a box that
+    answered everything as down. The server's number has one rule (`registry._number`)."""
+    assert registry._props_sampling({"params": {"temperature": 10**400, "top_p": 0.9, "top_k": float("inf")}}) == {"top_p": 0.9}
+    props = doc("maya/ai2_props_1.json")
+    props["default_generation_settings"]["params"]["temperature"] = 10**400
+    serve(monkeypatch, URL, MAYA_AI2)
+    served = httpx.AsyncClient.get
+
+    async def get(self, url, **kw):
+        if url.endswith("/props"):
+            return httpx.Response(200, content=json.dumps(props).encode(), request=httpx.Request("GET", url))
+        return await served(self, url, **kw)
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", get)
+    reg = Registry(path=None, endpoints={}, defaults=Defaults(), raw={}, local={})
+    p = asyncio.run(reg.probe(EP))
+    assert p["up"] is True and p["context"] == {"hy4-flash": 262144} and p["backend_sampling"] == {"top_p": 1.0}
+
+
+def test_review_a_nan_gauge_does_not_take_a_vllm_down(monkeypatch):
+    """Pre-existing, found by the same review: `int(NaN)` on a Prometheus gauge raised in the
+    vLLM branch and the probe reported a healthy server as down."""
+    from monitor_fixtures import VLLM_DGX1A, raw
+    text = raw("vllm/dgx1-a_metrics_1.txt").decode()
+    old = 'vllm:num_requests_running{engine="0",model_name="DeepSeek-V4.1-Flash-1017"} 1.0\n'
+    assert text.count(old) == 1
+    text = text.replace(old, old.replace(" 1.0\n", " NaN\n"))
+    u = "http://10.0.0.70:8000"
+    serve(monkeypatch, u, VLLM_DGX1A)
+    served = httpx.AsyncClient.get
+
+    async def get(self, url, **kw):
+        if url.endswith("/metrics"):
+            return httpx.Response(200, content=text.encode(), request=httpx.Request("GET", url))
+        return await served(self, url, **kw)
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", get)
+    reg = Registry(path=None, endpoints={}, defaults=Defaults(), raw={}, local={})
+    p = asyncio.run(reg.probe(Endpoint(name="dgx1-a", base_url=u, backend="vllm")))
+    assert p["up"] is True and "requests_running" not in p["load"] and p["context"]
+
+
+def test_review_the_hint_survives_a_props_that_gives_no_window(monkeypatch):
+    from monitor_fixtures import BASALT_AI9
+    routes = {k: v for k, v in BASALT_AI9.items() if k != "/props"}  # /props answers 404
+    serve(monkeypatch, URL, routes)
+    reg = Registry(path=None, endpoints={}, defaults=Defaults(), raw={}, local={})
+    p = asyncio.run(reg.probe(Endpoint(name="ai2", base_url=URL, backend="llama.cpp")))
+    assert p["up"] is True and p["hint"].startswith("/v1/models reports basalt")
+
+
+def test_review_mayas_overflow_is_read_before_vllms_patterns():
+    """A maya message that also said "requested N tokens" was read by vLLM's chat pattern, N as
+    the prompt count. Maya's own pattern comes first."""
+    from localagents.shim_wire import context_overflow
+    msg = ("maximum context length is 262144 tokens; prompt (380180 tokens) + max tokens (16) exceeds "
+           "the context; requests are never truncated; you requested 16 tokens")
+    body = json.dumps({"error": {"type": "invalid_request_error", "message": msg}}).encode()
+    assert context_overflow(400, body)[1:] == (380180, 262144)
+    vllm = ("This model's maximum context length is 937472 tokens. However, you requested 16 output tokens and "
+            "your prompt contains at least 937457 input tokens, for a total of at least 937473 tokens.")
+    assert context_overflow(500, json.dumps({"error": {"message": vllm}}).encode())[1:] == (937473, 937472)

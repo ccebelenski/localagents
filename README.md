@@ -154,7 +154,9 @@ lives are in [docs/using.md](docs/using.md).
 An endpoint is anything that lists its models at `/v1/models` and serves the API the
 job's harness speaks: Anthropic's `/v1/messages` for Claude Code jobs, OpenAI's
 `/v1/chat/completions` for OpenCode jobs. llama.cpp, Strata, Basalt, Maya and vLLM serve both. Beyond that, what localagents can see depends on the backend and
-on how you start it. The `backend:` key in `models.yaml` picks the probe.
+on how you start it. The `backend:` key in `models.yaml` picks the probe, and it is taken at its word: an entry
+marked `strata`, `basalt` or `maya` that is really a vLLM server still runs jobs but
+reports no context window until the entry is corrected.
 
 | localagents reads | llama.cpp | Strata | vLLM |
 |---|---|---|---|

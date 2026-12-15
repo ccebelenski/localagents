@@ -476,7 +476,7 @@ class Registry:
                     # NULL — a 0.0 default would store a false "empty" (ruling 2026-10-29)
                     load = {}
                     for key in ("requests_running", "requests_waiting"):
-                        if key in mt:
+                        if key in mt and math.isfinite(mt[key]):  # a NaN gauge is no reading
                             load[key] = int(mt[key])
                     if "kv_cache_usage" in mt:
                         load["kv_cache_usage"] = round(mt["kv_cache_usage"], 3)
@@ -510,14 +510,14 @@ class Registry:
         try:
             r = await c.get(f"{ep.url}/props")
             if r.status_code != 200:
-                return {}, "", {}
+                return {}, "", extra  # no window; what is already known (the hint) stands
             # 3.11a row 20: a side route's body is the backend's, not ours — a JSON shape this
             # code does not read (an array where an object belongs, a non-object slot) is
             # ignored like an absent route, never an AttributeError that probe() would turn
             # into "down" for an endpoint that just answered /v1/models
             props = r.json()
             if not isinstance(props, dict):
-                return {}, "", {}
+                return {}, "", extra  # no window; what is already known (the hint) stands
             gen = props.get("default_generation_settings")
             n_ctx = gen.get("n_ctx") if isinstance(gen, dict) else None
             if props.get("endpoint_slots") or is_strata:
@@ -766,7 +766,7 @@ def _props_sampling(gen: Any) -> dict[str, float | int]:
             continue
         for name in (key, *sampling.ALIASES.get(key, ())):
             v = params.get(name)
-            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+            if _number(v) is None:  # the one rule for a server's number (an oversized int raised here)
                 continue
             out[key] = v if isinstance(v, int) else round(v, 6)
             break
