@@ -599,14 +599,16 @@ def test_endpoint_js_draws_one_tile_per_history_series():
     assert len(series) == len(set(series))
 
 
-def test_endpoint_js_reads_the_mb_fields_as_megabytes_per_sample():
-    """Story 3.2a ruling F: Strata's ``_mb`` hardware fields are megabytes per sample over a
-    window Strata does not document, so their tiles read ``MB``, never a rate, and each carries
-    the title that says so. The DOM is the browser smoke's; this pins the definitions."""
+def test_endpoint_js_reads_the_mb_fields_as_megabytes_per_second():
+    """Story 3.2a ruling F had these as megabytes per sample, never a rate, until the server
+    documented them. Replaced 2026-12-14 on the operator's word, from the values themselves:
+    every PCIe figure is a whole number of KiB (NVML's KB/s counter over 1024) and the disk
+    figures are fractions of a byte (a count divided by time). The tiles read ``MB/s`` and each
+    title says the unit is inferred. The DOM is the browser smoke's; this pins the definitions."""
     js = _endpoint_js()
-    assert "MB/s" not in js
-    assert 'var PER_SAMPLE = "per Strata sample; the sample window is not documented";' in js
-    mb = re.findall(r'series: "([a-z_]+_mb)", hint: PER_SAMPLE,', js)
+    assert js.count('"MB/s"') == 4 and 'withUnit(fmt.speed(v), "MB")' not in js
+    assert 'var PER_SECOND = "megabytes per second, read from the values; the server does not document the unit";' in js
+    mb = re.findall(r'series: "([a-z_]+_mb)", hint: PER_SECOND,', js)
     assert sorted(mb) == ["disk_read_mb", "disk_write_mb", "gpu_pcie_rx_mb", "gpu_pcie_tx_mb"]
 
 

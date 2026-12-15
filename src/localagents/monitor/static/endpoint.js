@@ -84,9 +84,12 @@
     return t === "" ? "" : t + (total != null ? " / " + fmt.gib(total) : "");
   }
 
-  // Strata's `_mb` hardware fields are megabytes per sample over a window Strata does not
-  // document (the 3.3 review's ruling): the tiles read `MB`, never a rate, until it does
-  var PER_SAMPLE = "per Strata sample; the sample window is not documented";
+  // The `_mb` hardware fields (Strata, Basalt, Maya) are megabytes per second. The servers do
+  // not document it; it is read from the values (2026-12-14, replacing ruling F's "MB per
+  // sample, never a rate"): every PCIe figure in 13,668 live samples and in the captures is a
+  // whole number of KiB, which is NVML's PCIe throughput counter (KB/s) over 1024, and the disk
+  // figures are fractions of a byte (7798.601 B, 27970121.031 B), a byte count divided by time.
+  var PER_SECOND = "megabytes per second, read from the values; the server does not document the unit";
 
   var TILES = [
     // tier 0: every endpoint
@@ -135,24 +138,24 @@
         var t = withUnit(fmt.int(v), "W");
         return t !== "" && hw && hw.gpu_power_limit != null ? t + " / " + fmt.int(hw.gpu_power_limit) + " W" : t;
       } },
-    { tier: 3, key: "gpu_pcie_rx_mb", label: "PCIe rx", series: "gpu_pcie_rx_mb", hint: PER_SAMPLE,
+    { tier: 3, key: "gpu_pcie_rx_mb", label: "PCIe rx", series: "gpu_pcie_rx_mb", hint: PER_SECOND,
       now: function (ep, hw) { return hw ? hw.gpu_pcie_rx_mb : null; },
-      show: function (v) { return withUnit(fmt.speed(v), "MB"); } },
-    { tier: 3, key: "gpu_pcie_tx_mb", label: "PCIe tx", series: "gpu_pcie_tx_mb", hint: PER_SAMPLE,
+      show: function (v) { return withUnit(fmt.speed(v), "MB/s"); } },
+    { tier: 3, key: "gpu_pcie_tx_mb", label: "PCIe tx", series: "gpu_pcie_tx_mb", hint: PER_SECOND,
       now: function (ep, hw) { return hw ? hw.gpu_pcie_tx_mb : null; },
-      show: function (v) { return withUnit(fmt.speed(v), "MB"); } },
+      show: function (v) { return withUnit(fmt.speed(v), "MB/s"); } },
     { tier: 3, key: "cpu", label: "CPU", series: "cpu",
       now: function (ep, hw) { return hw ? hw.cpu : null; },
       show: function (v) { return fmt.pct(v); } },
     { tier: 3, key: "ram_used", label: "RAM", series: "ram_used",
       now: function (ep, hw) { return hw ? hw.ram_used : null; },
       show: function (v, ep, hw) { return gibOf(v, hw ? hw.ram_total : null); } },
-    { tier: 3, key: "disk_read_mb", label: "disk read", series: "disk_read_mb", hint: PER_SAMPLE,
+    { tier: 3, key: "disk_read_mb", label: "disk read", series: "disk_read_mb", hint: PER_SECOND,
       now: function (ep, hw) { return hw ? hw.disk_read_mb : null; },
-      show: function (v) { return withUnit(fmt.speed(v), "MB"); } },
-    { tier: 3, key: "disk_write_mb", label: "disk write", series: "disk_write_mb", hint: PER_SAMPLE,
+      show: function (v) { return withUnit(fmt.speed(v), "MB/s"); } },
+    { tier: 3, key: "disk_write_mb", label: "disk write", series: "disk_write_mb", hint: PER_SECOND,
       now: function (ep, hw) { return hw ? hw.disk_write_mb : null; },
-      show: function (v) { return withUnit(fmt.speed(v), "MB"); } },
+      show: function (v) { return withUnit(fmt.speed(v), "MB/s"); } },
   ];
 
   function newest(ts, ys) {
