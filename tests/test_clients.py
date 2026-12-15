@@ -57,6 +57,9 @@ CHANGED_SINCE: list[tuple[str, str, str]] = [
     # `sampling`: list_models names the sampler defaults it shows
     ("sampling", "    with `pool_sessions` (`cap`, `used`) when it is in one.\n",
      "    with `pool_sessions` (`cap`, `used`) when it is in one, and `sampling` (served id: the\n    sampler defaults a job there gets, set_sampling) when any apply.\n"),
+    # `backend_sampling`: list_models names the server's own defaults beside ours
+    ("basalt", "sampler defaults a job there gets, set_sampling) when any apply.\n",
+     "sampler defaults a job there gets, set_sampling) when any apply; `backend_sampling` is the\n    server's own, used for any key `sampling` leaves out (llama.cpp and basalt report them).\n"),
     # `backend: basalt`: register_endpoint names the kind
     ("basalt", "    `backend` is one of llama.cpp | vllm | strata | ollama | other; it selects how the context\n    window and occupancy are probed (strata is llama.cpp-compatible but advertises nothing).\n",
      "    `backend` is one of llama.cpp | vllm | strata | basalt | ollama | other; it selects how the\n    context window and occupancy are probed (strata and basalt are llama.cpp-compatible but\n    advertise nothing).\n"),

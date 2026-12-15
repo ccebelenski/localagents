@@ -18,6 +18,7 @@ import asyncio
 import errno
 import fnmatch
 import json
+import math
 import os
 import re
 import sys
@@ -540,6 +541,10 @@ class Registry:
                 hint = await _strata_hint(c, ep)
                 if hint:
                     extra["hint"] = hint
+            if kind in PROPS_SAMPLING_KINDS:
+                own = _props_sampling(gen)
+                if own:
+                    extra["backend_sampling"] = own
             source = f"{kind}:/props n_ctx" if is_strata else "llama.cpp:/props n_ctx"
             if isinstance(n_ctx, int) and n_ctx > 0:
                 return {m["id"]: n_ctx for m in entries}, source, extra
@@ -736,6 +741,34 @@ def parse_metrics(text: str) -> dict[str, float]:
             out[key] = out.get(key, 0.0) + float(rest.split()[0])
         except (ValueError, IndexError):
             pass
+    return out
+
+
+# The kinds whose ``/props`` ``default_generation_settings.params`` are what a request that
+# sends no sampler setting gets: llama.cpp (its launch flags) and basalt (0.7.3, measured
+# 2026-12-14: three default calls, three answers; temperature 0 repeats). Not strata, whose
+# ``/props`` lists the same keys while a default call decodes greedily (docs/using.md, Sampling).
+PROPS_SAMPLING_KINDS = ("llamacpp", "basalt")
+
+
+def _props_sampling(gen: Any) -> dict[str, float | int]:
+    """The server's own sampler defaults from ``/props``, under ``sampling.KEYS`` names (an alias
+    such as llama.cpp's ``repeat_penalty`` under its key); only keys the server states as a finite
+    number. Floats are rounded to six places (llama.cpp prints 0.95 as 0.949999988079071).
+    ``seed`` is left out: llama.cpp states 4294967295 there, its word for "a new one each time"."""
+    params = gen.get("params") if isinstance(gen, dict) else None
+    if not isinstance(params, dict):
+        return {}
+    out: dict[str, float | int] = {}
+    for key in sampling.KEYS:
+        if key == "seed":
+            continue
+        for name in (key, *sampling.ALIASES.get(key, ())):
+            v = params.get(name)
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+                continue
+            out[key] = v if isinstance(v, int) else round(v, 6)
+            break
     return out
 
 

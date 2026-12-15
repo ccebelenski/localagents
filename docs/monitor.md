@@ -63,7 +63,7 @@ monitor:
 
 The overview is one card per host, in `models.yaml` order; a card never moves when its
 state changes. A live endpoint's card is a grid of tiles for what the backend reports —
-throughput, cache hit, KV fill, context window, and the GPU figures on Strata — with the
+throughput, cache hit, KV fill, context window, and the GPU figures on Strata and Basalt — with the
 jobs running on it listed at the foot. An endpoint that went down recently is drawn in
 the alert colour with the probe's own sentence ("connection refused" and the like); one
 that has been down longer than the attention window fades to a "last seen" line;
