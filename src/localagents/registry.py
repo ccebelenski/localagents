@@ -463,9 +463,17 @@ class Registry:
         # vLLM: /v1/models entries carry max_model_len. Not for an endpoint DECLARED one of the
         # JSON-metrics kinds: strata 0.1.70 carries the field too (capture strata/ai1_models_2.json)
         # and was read as a vLLM here, without its slots or queue depth; the declaration decides.
-        ctx = {m["id"]: int(m["max_model_len"]) for m in entries if isinstance(m.get("max_model_len"), int)}
-        if ctx and backend_kind(ep.backend) not in JSON_METRICS:
-            extra: dict[str, Any] = {}
+        ctx = {m["id"]: n for m in entries if (n := _count(m.get("max_model_len")))}
+        kind = backend_kind(ep.backend)
+        extra: dict[str, Any] = {}
+        if kind != "basalt" and any(m.get("owned_by") == "basalt" for m in entries):
+            # basalt names itself in /v1/models (already read: no further request). Declared
+            # llama.cpp it shows no occupancy or metrics; declared strata, slots but no
+            # totals (basalt names them differently). Text only: the backend stays declared.
+            # Worked out before either reading below, so both report it.
+            extra["hint"] = (f"/v1/models reports basalt; set `backend: basalt` for endpoint "
+                             f"'{ep.name}' to read its slots and metrics")
+        if ctx and kind not in JSON_METRICS:
             try:
                 r = await c.get(f"{ep.url}/metrics")
                 if r.status_code == 200:
@@ -476,8 +484,9 @@ class Registry:
                     # NULL — a 0.0 default would store a false "empty" (ruling 2026-10-29)
                     load = {}
                     for key in ("requests_running", "requests_waiting"):
-                        if key in mt and math.isfinite(mt[key]):  # a NaN gauge is no reading
-                            load[key] = int(mt[key])
+                        n = _count(mt.get(key))
+                        if n is not None:
+                            load[key] = n
                     if "kv_cache_usage" in mt:
                         load["kv_cache_usage"] = round(mt["kv_cache_usage"], 3)
                     # the cache_config_info labels: the engine's KV capacity in tokens and the
@@ -495,16 +504,8 @@ class Registry:
         # advertised, and /metrics is JSON (see parse_strata_metrics) with a live queue depth.
         # basalt: as strata here (its /metrics names its totals differently: JSON_METRICS).
         # maya: as strata here and in /metrics too (1.2.9 uses strata's shapes and names).
-        kind = backend_kind(ep.backend)
         is_llama = kind == "llamacpp" or any(m.get("owned_by") == "llamacpp" for m in entries)
         is_strata = kind in JSON_METRICS  # declared strata, basalt or maya: /slots and JSON /metrics, always on
-        extra: dict[str, Any] = {}
-        if kind != "basalt" and any(m.get("owned_by") == "basalt" for m in entries):
-            # basalt names itself in /v1/models (already read: no further request). Declared
-            # llama.cpp it shows no occupancy or metrics; declared strata, slots but no
-            # totals (basalt names them differently). Text only: the backend stays declared.
-            extra["hint"] = (f"/v1/models reports basalt; set `backend: basalt` for endpoint "
-                             f"'{ep.name}' to read its slots and metrics")
         if not (is_llama or is_strata or kind == "other"):
             return {}, "", extra
         try:
@@ -519,22 +520,22 @@ class Registry:
             if not isinstance(props, dict):
                 return {}, "", extra  # no window; what is already known (the hint) stands
             gen = props.get("default_generation_settings")
-            n_ctx = gen.get("n_ctx") if isinstance(gen, dict) else None
+            n_ctx = _count(gen.get("n_ctx")) if isinstance(gen, dict) else None
             if props.get("endpoint_slots") or is_strata:
                 body = await _side_json(c, f"{ep.url}/slots")
                 if isinstance(body, list):
                     slots = [x for x in body if isinstance(x, dict)]
                     busy = sum(1 for x in slots if x.get("is_processing"))
                     extra["slots"] = {"total": len(slots), "busy": busy, "free": len(slots) - busy}
-            if "slots" not in extra and isinstance(props.get("total_slots"), int):
-                extra["slots"] = {"total": props["total_slots"]}
+            if "slots" not in extra and _count(props.get("total_slots")) is not None:
+                extra["slots"] = {"total": _count(props["total_slots"])}
             extra["metrics"] = bool(props.get("endpoint_metrics")) or is_strata
             if is_strata:
                 # the queue depth as the kind's own counters parser reads it (one reading of
                 # live.queued; the review found a second here that took a bool for a number)
-                waiting = JSON_METRICS[kind][0](await _side_json(c, f"{ep.url}/metrics")).get("requests_waiting")
+                waiting = _count(JSON_METRICS[kind][0](await _side_json(c, f"{ep.url}/metrics")).get("requests_waiting"))
                 if waiting is not None:
-                    extra["load"] = {"requests_waiting": int(waiting)}
+                    extra["load"] = {"requests_waiting": waiting}
             if "hint" not in extra and is_llama and kind == "llamacpp":
                 # An endpoint configured as llama.cpp that is really strata loses nothing today,
                 # but the strata branch reads its slots and metrics; say so.
@@ -546,7 +547,7 @@ class Registry:
                 if own:
                     extra["backend_sampling"] = own
             source = f"{kind}:/props n_ctx" if is_strata else "llama.cpp:/props n_ctx"
-            if isinstance(n_ctx, int) and n_ctx > 0:
+            if n_ctx:
                 return {m["id"]: n_ctx for m in entries}, source, extra
         except (httpx.HTTPError, ValueError):
             pass
@@ -715,7 +716,7 @@ def parse_metrics(text: str) -> dict[str, float]:
 
     ``vllm:cache_config_info`` is the exception: its value is a constant, the data is in
     its labels, and two of those labels (KV capacity in tokens and the concurrency it
-    admits) become plain short-name entries rather than sums."""
+    admits) become plain short-name entries rather than sums. Every value is finite (``_sample``)."""
     out: dict[str, float] = {}
     for line in text.splitlines():
         if not line or line.startswith("#"):
@@ -729,19 +730,29 @@ def parse_metrics(text: str) -> dict[str, float]:
                 labels = dict(_PROM_LABEL.findall(line[lo:hi + 1]))
                 for key in ("kv_cache_size_tokens", "kv_cache_max_concurrency"):
                     if key in labels:
-                        try:
-                            out[key] = float(labels[key])
-                        except ValueError:
-                            pass
+                        v = _sample(labels[key])
+                        if v is not None:
+                            out[key] = v
                 continue
         key = _METRIC_KEYS.get(name)
         if key is None:
             continue
-        try:
-            out[key] = out.get(key, 0.0) + float(rest.split()[0])
-        except (ValueError, IndexError):
-            pass
+        v = _sample(rest.split()[0]) if rest.split() else None
+        if v is not None:
+            out[key] = out.get(key, 0.0) + v
     return out
+
+
+def _sample(text: str) -> float | None:
+    """A Prometheus sample value as a finite float, else None. The text format writes ``NaN``,
+    ``+Inf`` and ``-Inf``, and ``float`` reads all three (and ``1e400`` as inf): a sample that is
+    not a finite number is one the server did not report, here where the text is read, so no
+    reader of ``parse_metrics`` meets one (review of d69b022: the probe had guarded two gauges,
+    the three beside them and the collector's own reading had not)."""
+    try:
+        return _number(float(text))
+    except ValueError:
+        return None
 
 
 # The kinds whose ``/props`` ``default_generation_settings.params`` are what a request that
@@ -818,9 +829,9 @@ def _parse_totals(doc: Any, prompt_key: str, output_key: str) -> dict[str, float
         if v is not None:
             out[dst] = v / scale
     live = doc.get("live")
-    queued = _number(live.get("queued")) if isinstance(live, dict) else None
+    queued = _count(live.get("queued")) if isinstance(live, dict) else None
     if queued is not None:
-        out["requests_waiting"] = queued
+        out["requests_waiting"] = float(queued)
     return out
 
 
@@ -871,6 +882,15 @@ def _number(v: Any) -> float | None:
     except OverflowError:
         return None
     return f if math.isfinite(f) else None
+
+
+def _count(v: Any) -> int | None:
+    """A server's number as a count (a window, slots, requests): a whole number from 0 to 2**53,
+    the largest range a float holds exactly and well inside an INTEGER column; else None. The
+    one rule for a count, over ``_number``'s for a number (review of d69b022: ``True`` and
+    10**400 were published as a window, a gauge of 1e308 as a 309-digit request count)."""
+    f = _number(v)
+    return int(f) if f is not None and 0 <= f <= 2**53 and f == int(f) else None
 
 
 def parse_strata_extra(doc: Any) -> dict[str, Any]:
@@ -943,9 +963,9 @@ def parse_basalt_extra(doc: Any) -> dict[str, Any]:
         values = [v for v in (_number(g.get(key)) for g in cards) if v is not None]
         hardware[column] = float(fold(values)) if values else None
     out = _extra(doc, hardware)
-    active = _number(_section(_section(doc, "live"), "slots").get("active"))
-    if active is not None and active >= 0 and active == int(active):  # a count; else the state rule
-        out["requests_running"] = int(active)
+    active = _count(_section(_section(doc, "live"), "slots").get("active"))
+    if active is not None:  # a count; else the state rule
+        out["requests_running"] = active
     return out
 
 

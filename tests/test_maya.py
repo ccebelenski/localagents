@@ -5,6 +5,8 @@ reads through strata's two parsers; what is Maya's own is its name in `/metrics`
 """
 import asyncio
 import json
+import math
+import re
 
 import httpx
 
@@ -172,3 +174,113 @@ def test_review_mayas_overflow_is_read_before_vllms_patterns():
     vllm = ("This model's maximum context length is 937472 tokens. However, you requested 16 output tokens and "
             "your prompt contains at least 937457 input tokens, for a total of at least 937473 tokens.")
     assert context_overflow(500, json.dumps({"error": {"message": vllm}}).encode())[1:] == (937473, 937472)
+
+
+# ---- the cross-model review of d69b022..e4ed0d7 (Hy4-Flash, construct-it; job 08313c5c), pinned ----
+
+def _override(monkeypatch, suffix, body):
+    """Answer the route ending ``suffix`` with ``body`` in place of the capture already served."""
+    served = httpx.AsyncClient.get
+
+    async def get(self, url, **kw):
+        if url.endswith(suffix):
+            return httpx.Response(200, content=body, request=httpx.Request("GET", url))
+        return await served(self, url, **kw)
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", get)
+
+
+def test_review_a_prometheus_sample_that_is_not_finite_is_not_a_reading(monkeypatch):
+    """d69b022 guarded two gauges at the probe; the three beside them published NaN and inf, and
+    the collector's own reading of the same document still raised on a NaN gauge. The rule now
+    lives where the text is read (`parse_metrics`), so every reader has it."""
+    from monitor_fixtures import VLLM_DGX1A, raw
+    text = raw("vllm/dgx1-a_metrics_1.txt").decode()
+    assert registry.parse_metrics(text)["kv_cache_size_tokens"] == 307852
+    lines = []
+    for line in text.splitlines():
+        head = line.split("{")[0]
+        if head in ("vllm:num_requests_running", "vllm:kv_cache_usage_perc"):
+            line = line.rsplit(" ", 1)[0] + " NaN"
+        elif head == "vllm:num_requests_waiting":
+            line = line.rsplit(" ", 1)[0] + " +Inf"
+        elif head == "vllm:cache_config_info":
+            line = line.replace('kv_cache_size_tokens="307852"', 'kv_cache_size_tokens="NaN"')
+            line = re.sub(r'kv_cache_max_concurrency="[^"]*"', 'kv_cache_max_concurrency="1e400"', line)
+        lines.append(line)
+    bad = "\n".join(lines) + "\n"
+    assert bad != text and "NaN" in bad and "1e400" in bad
+    mt = registry.parse_metrics(bad)
+    assert not {"requests_running", "requests_waiting", "kv_cache_usage", "kv_cache_size_tokens",
+                "kv_cache_max_concurrency"} & set(mt)
+    assert all(math.isfinite(v) for v in mt.values()) and mt["generated_tokens"] > 0
+    u = "http://10.0.0.70:8000"
+    serve(monkeypatch, u, VLLM_DGX1A)
+    _override(monkeypatch, "/metrics", bad.encode())
+    reg = Registry(path=None, endpoints={}, defaults=Defaults(), raw={}, local={})
+    p = asyncio.run(reg.probe(Endpoint(name="dgx1-a", base_url=u, backend="vllm")))
+    assert p["up"] is True and p["load"] == {}
+    row = rows.probe_to_rows(1, 1, p, ("prometheus", bad), 0.0).probe  # the collector's reading
+    assert row["requests_running"] is None and row["requests_waiting"] is None and row["kv_cache_usage"] is None
+
+
+def test_review_a_count_is_a_whole_number_a_store_can_hold(monkeypatch):
+    """A window, a slot count and a request count are counts: `True`, 10**400 and a gauge of
+    1e308 were published as one (the last as a 309-digit integer no INTEGER column holds)."""
+    assert [registry._count(v) for v in (0, 4, 4.0, 524288)] == [0, 4, 4, 524288]
+    assert [registry._count(v) for v in (True, -1, 1.5, 10**400, 1e308, float("nan"), "4", None)] == [None] * 8
+    from monitor_fixtures import BASALT_AI9, VLLM_DGX1A, raw
+    reg = Registry(path=None, endpoints={}, defaults=Defaults(), raw={}, local={})
+    for n_ctx in (True, 10**400):
+        props = doc("basalt/ai9_props_1.json")
+        props["default_generation_settings"]["n_ctx"] = n_ctx
+        props["total_slots"] = 10**400
+        serve(monkeypatch, URL, {k: v for k, v in BASALT_AI9.items() if k != "/slots"})
+        _override(monkeypatch, "/props", json.dumps(props).encode())
+        p = asyncio.run(reg.probe(Endpoint(name="ai9", base_url=URL, backend="basalt")))
+        assert p["up"] is True and "context" not in p and "slots" not in p, p
+    u = "http://10.0.0.70:8000"
+    models = doc("vllm/dgx1-a_models_1.json")
+    models["data"][0]["max_model_len"] = True
+    serve(monkeypatch, u, VLLM_DGX1A)
+    _override(monkeypatch, "/v1/models", json.dumps(models).encode())
+    p = asyncio.run(reg.probe(Endpoint(name="dgx1-a", base_url=u, backend="vllm")))
+    assert p["up"] is True and "context" not in p
+    text = raw("vllm/dgx1-a_metrics_1.txt").decode()
+    old = 'vllm:num_requests_running{engine="0",model_name="DeepSeek-V4.1-Flash-1017"} 1.0\n'
+    assert text.count(old) == 1
+    serve(monkeypatch, u, VLLM_DGX1A)
+    _override(monkeypatch, "/metrics", text.replace(old, old.replace(" 1.0\n", " 1e308\n")).encode())
+    p = asyncio.run(reg.probe(Endpoint(name="dgx1-a", base_url=u, backend="vllm")))
+    assert p["up"] is True and "requests_running" not in p["load"] and p["load"]["requests_waiting"] == 0
+
+
+def test_review_the_refusal_is_read_by_the_wording_that_comes_first_in_it():
+    """Moving maya's pattern ahead of vLLM's let a maya-worded sentence anywhere in another
+    server's refusal take the numbers. The wording that starts earliest in the message is the
+    server's own; of two that start at the same word, the one that ends first."""
+    from localagents.shim_wire import context_overflow
+    tail = " maximum context length is 9003 tokens; prompt (9004 tokens)"
+    vllm = ("This model's maximum context length is 937472 tokens. However, you requested 16 output tokens and "
+            "your prompt contains at least 937457 input tokens, for a total of at least 937473 tokens.")
+    strata = ("request exceeds the context window: prompt (390295 tokens) leaves no room to answer in the "
+              "context (131072); requests are never truncated")
+    llama = "request (9001 tokens) exceeds the available context size (9002 tokens)"
+    for msg, want in ((vllm + tail, (937473, 937472)), (strata + tail, (390295, 131072)),
+                      (strata + " " + llama, (390295, 131072)), (llama + tail, (9001, 9002)),
+                      # two of vLLM's own wordings in one message: the first sentence's numbers
+                      ("maximum context length is 1005 tokens. However, you requested 1006 tokens. " + vllm, (1006, 1005))):
+        assert context_overflow(500, json.dumps({"error": {"message": msg}}).encode())[1:] == want, msg
+
+
+def test_review_the_basalt_hint_is_reported_beside_a_max_model_len_window(monkeypatch):
+    """A server that names itself basalt and also carries `max_model_len`, declared llama.cpp,
+    took the vLLM reading and lost the hint, which was worked out after that return."""
+    from monitor_fixtures import BASALT_AI9
+    models = doc("basalt/ai9_models_1.json")
+    models["data"][0]["max_model_len"] = 131072
+    serve(monkeypatch, URL, BASALT_AI9)
+    _override(monkeypatch, "/v1/models", json.dumps(models).encode())
+    reg = Registry(path=None, endpoints={}, defaults=Defaults(), raw={}, local={})
+    p = asyncio.run(reg.probe(Endpoint(name="ai9", base_url=URL, backend="llama.cpp")))
+    assert p["up"] is True and p["hint"].startswith("/v1/models reports basalt")

@@ -90,6 +90,11 @@
   // whole number of KiB, which is NVML's PCIe throughput counter (KB/s) over 1024, and the disk
   // figures are fractions of a byte (7798.601 B, 27970121.031 B), a byte count divided by time.
   var PER_SECOND = "megabytes per second, read from the values; the server does not document the unit";
+  // a rate too small for fmt.speed's one decimal is not shown as zero (the captures hold disk
+  // writes of 0.007 MB/s): "<0.1"; a true zero stays "0.0"
+  function mbps(v) {
+    return withUnit(v != null && isFinite(v) && v > 0 && v < 0.05 ? "<0.1" : fmt.speed(v), "MB/s");
+  }
 
   var TILES = [
     // tier 0: every endpoint
@@ -140,10 +145,10 @@
       } },
     { tier: 3, key: "gpu_pcie_rx_mb", label: "PCIe rx", series: "gpu_pcie_rx_mb", hint: PER_SECOND,
       now: function (ep, hw) { return hw ? hw.gpu_pcie_rx_mb : null; },
-      show: function (v) { return withUnit(fmt.speed(v), "MB/s"); } },
+      show: mbps },
     { tier: 3, key: "gpu_pcie_tx_mb", label: "PCIe tx", series: "gpu_pcie_tx_mb", hint: PER_SECOND,
       now: function (ep, hw) { return hw ? hw.gpu_pcie_tx_mb : null; },
-      show: function (v) { return withUnit(fmt.speed(v), "MB/s"); } },
+      show: mbps },
     { tier: 3, key: "cpu", label: "CPU", series: "cpu",
       now: function (ep, hw) { return hw ? hw.cpu : null; },
       show: function (v) { return fmt.pct(v); } },
@@ -152,10 +157,10 @@
       show: function (v, ep, hw) { return gibOf(v, hw ? hw.ram_total : null); } },
     { tier: 3, key: "disk_read_mb", label: "disk read", series: "disk_read_mb", hint: PER_SECOND,
       now: function (ep, hw) { return hw ? hw.disk_read_mb : null; },
-      show: function (v) { return withUnit(fmt.speed(v), "MB/s"); } },
+      show: mbps },
     { tier: 3, key: "disk_write_mb", label: "disk write", series: "disk_write_mb", hint: PER_SECOND,
       now: function (ep, hw) { return hw ? hw.disk_write_mb : null; },
-      show: function (v) { return withUnit(fmt.speed(v), "MB/s"); } },
+      show: mbps },
   ];
 
   function newest(ts, ys) {

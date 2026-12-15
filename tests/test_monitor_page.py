@@ -606,7 +606,9 @@ def test_endpoint_js_reads_the_mb_fields_as_megabytes_per_second():
     figures are fractions of a byte (a count divided by time). The tiles read ``MB/s`` and each
     title says the unit is inferred. The DOM is the browser smoke's; this pins the definitions."""
     js = _endpoint_js()
-    assert js.count('"MB/s"') == 4 and 'withUnit(fmt.speed(v), "MB")' not in js
+    assert js.count('"MB/s"') == 1 and js.count("show: mbps }") == 4 and 'withUnit(fmt.speed(v), "MB")' not in js
+    # review of e4ed0d7 (Hy4-Flash): a captured disk write of 0.007 MB/s read "0.0 MB/s"
+    assert 'v > 0 && v < 0.05 ? "<0.1" : fmt.speed(v), "MB/s")' in js
     assert 'var PER_SECOND = "megabytes per second, read from the values; the server does not document the unit";' in js
     mb = re.findall(r'series: "([a-z_]+_mb)", hint: PER_SECOND,', js)
     assert sorted(mb) == ["disk_read_mb", "disk_write_mb", "gpu_pcie_rx_mb", "gpu_pcie_tx_mb"]

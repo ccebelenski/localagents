@@ -2,6 +2,39 @@
 
 Resume note for the next session. Rewritten at every session close; history is in git.
 
+**2026-12-14/15: `backend: basalt` and `backend: maya`; `backend_sampling` in list_models; the
+monitor's PCIe and disk tiles read MB/s.** Eight commits, coordinator-built, 4cb0b81..e4ed0d7
+(spec and plan under docs/superpowers/, with a same-day addendum in the spec). Main at the commit
+this note rides on, suite 1721 passed, 1 skipped, nothing pushed. Both kinds are declared, like
+the others: Basalt answers llama.cpp's `/props` and `/slots` and a JSON `/metrics` with its own
+counter names and one hardware entry per GPU, which is folded into the existing GPU columns
+(sums for memory, power and PCIe; the highest of utilisation and temperature; no schema change);
+Maya answers in Strata's shapes and is read by Strata's parsers. registry.JSON_METRICS owns which
+kind reads which parser. A declared strata, basalt or maya is no longer read as vLLM when
+`/v1/models` carries `max_model_len` (ai1 was: one slot assumed where it has four).
+`backend_sampling` is the server's own sampler defaults from `/props`, beside `sampling`
+(set_sampling's). Measured live and recorded in the spec: Strata 0.1.70, Basalt 0.7.3 and Maya
+1.2.9 all sample at those defaults when a request sends none, so the 2026-11-23 line below
+("Strata greedy-decodes") describes an older Strata; on `/v1/messages` Basalt and Maya read only
+`output_config.effort`, which the shim now writes there. The `_mb` unit is read from the values
+(whole KiB for PCIe, fractional bytes for disk) and replaces ruling F of 3.2a on the operator's
+word. Reviews: DeepSeek-V4.1-Flash over the basalt build (job ab4d03e8, six defects, folded in
+2a35c17); Qwen3.8-Flash-Next over 489d61f..2a35c17 (job 2fadbe41, one defect, one possible and two
+noticed, folded in d69b022);
+Hy4-Flash over d69b022..e4ed0d7 (job 08313c5c; its probes are kept in the job's log directory
+under review-t/): the non-finite guard covered two of vLLM's five gauges and not the
+collector's own reading, a window or slot count could be `True` or 10**400, the reordered
+overflow patterns let a maya-worded sentence take another server's numbers, and a captured
+0.007 MB/s read "0.0 MB/s"; folded in the commit this note rides on (`parse_metrics` drops a
+non-finite sample where the text is read, `registry._count` is the one rule for a count, the
+earliest wording in a refusal is the one read, the tiles show "<0.1"). That fold's own review
+is the next step before a push. The 2026-11-23 fold d20e869 was read whole by the coordinator and has no review
+of its own on record. Not done: the monitor page has not been opened in a browser since the
+tile change; Maya has no router prior of its own (it falls back as Strata does); whether
+OpenCode retries on a Basalt or Maya overflow refusal is unmeasured. The operator's models.yaml
+declares ai9 `basalt` and ai2 `maya`: the monitor starts fresh history rows for both at the next
+MCP reconnect, and ai1 reports four slots from then.
+
 **2026-11-23: reasoning effort and sampling parameters exposed; run_agent's argument text moved
 into its input schema.** Two commits, coordinator-built (no local lanes): the change and its
 review fold. `run_agent`/`local_complete` take `effort` (low | medium | high; the router 9d lever,

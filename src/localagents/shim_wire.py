@@ -32,7 +32,9 @@ _CTX_PATTERNS = (
     # maya (1.2.9, captured 2026-12-14, tests/fixtures/opencode/wire/maya-overflow-400.txt):
     # "maximum context length is 262144 tokens; prompt (380180 tokens) + max tokens (16) exceeds
     # the context; requests are never truncated". Before vLLM's two, which open with the same
-    # words and would take a later "requested N tokens" in a maya message for the prompt count.
+    # words and would take a later "requested N tokens" in a maya message for the prompt count
+    # (context_overflow takes the earliest-starting, then earliest-ending, match; so this order
+    # no longer decides it and is kept for reading).
     re.compile(r"maximum context length is (?P<limit>\d+) tokens; prompt \((?P<actual>\d+) tokens\)", re.I),
     # vLLM (Anthropic endpoint, seen as HTTP 500): "This model's maximum context length is 937472 tokens. However,
     # you requested 16 output tokens and your prompt contains at least 937457 input tokens, for a total of at least 937473 tokens."
@@ -73,9 +75,12 @@ def context_overflow(status: int, data: bytes) -> tuple[str, int | None, int | N
     actual, limit = err.get("n_prompt_tokens"), err.get("n_ctx")  # llama.cpp includes these
     if not (isinstance(actual, int) and isinstance(limit, int)):
         actual = limit = None
-        for pat in _CTX_PATTERNS:
-            m = pat.search(msg)
-            if m:
-                actual, limit = int(m.group("actual")), int(m.group("limit"))
-                break
+        # the wording that starts earliest in the message is the server's own; a phrase of
+        # another server's further on (quoted, appended) does not take the numbers. The tuple's
+        # Two that start at the same word (maya's and vLLM's do): the one that ends first, which
+        # read the fewest words past the opening; then the tuple's order.
+        found = [m for m in (pat.search(msg) for pat in _CTX_PATTERNS) if m]
+        if found:
+            m = min(found, key=lambda m: m.span())
+            actual, limit = int(m.group("actual")), int(m.group("limit"))
     return msg, actual, limit
