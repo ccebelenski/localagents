@@ -156,7 +156,9 @@ job's harness speaks: Anthropic's `/v1/messages` for Claude Code jobs, OpenAI's
 `/v1/chat/completions` for OpenCode jobs. llama.cpp, Strata, Basalt, Maya and vLLM serve both. Beyond that, what localagents can see depends on the backend and
 on how you start it. The `backend:` key in `models.yaml` picks the probe, and it is taken at its word: an entry
 marked `strata`, `basalt` or `maya` that is really a vLLM server still runs jobs but
-reports no context window until the entry is corrected.
+reports no context window until the entry is corrected. For a machine whose server you
+change by hand, `backend: detect` reads the kind from the server instead
+([Detect](#detect)).
 
 | localagents reads | llama.cpp | Strata | vLLM |
 |---|---|---|---|
@@ -270,6 +272,23 @@ The Anthropic `/v1/messages` endpoint and the Prometheus `/metrics` endpoint nee
 flag. Sessions are started with `CLAUDE_CODE_ATTRIBUTION_HEADER=0` on every backend,
 because on vLLM the per-request attribution hash defeats prefix caching.
 
+### Detect
+
+`backend: detect` is for a machine that runs llama.cpp one day and another server the
+next. On every probe localagents asks the server what it is and then reads it as that
+kind, as if the entry named it. Only the server's own name is used: the `service` in
+Strata's and Basalt's `/health`, the `owned_by` of llama.cpp's, vLLM's and Basalt's
+`/v1/models` entries, and the `engine.maya_version` in Maya's `/metrics`. A server that
+gives none of these is read as `other`, and `list_models` says so in a `hint`.
+
+`list_models` shows the kind in `backend` and where the name came from in `detected`.
+While the server is down the entry shows `detect`, or the last kind it gave if the
+monitor saw it up. Jobs, calibrations and the monitor's history are kept per kind, as
+they are when you edit the entry, so a swap starts that server's history where it last
+left off. Detection costs one more request per probe, and two for a server that
+`/health` and `/v1/models` do not name. An entry that names its kind is not detected;
+write the kind for a server that always runs the same thing.
+
 ### Other
 
 `backend: other` probes `/v1/models` and, if it answers, `/props` for a window.
@@ -350,7 +369,8 @@ the sampler defaults' `sampling:` ([docs/using.md](docs/using.md#sampling)), the
 `pools:` ([docs/router.md](docs/router.md)) and the monitor's `monitor:`; which
 model a server is serving is found by probing it. Order is priority: with no model
 named, the first endpoint that is up and serving something wins. `backend`
-(`llama.cpp`, `vllm`, `strata`, `other`) selects the probe; `host` groups endpoints
+(`llama.cpp`, `vllm`, `strata`, `basalt`, `maya`, `other`, or `detect` to read it from the
+server) selects the probe; `host` groups endpoints
 under one card in the monitor; `env` adds environment variables to Claude Code sessions
 that run against that endpoint. `api_key` is sent on every call to that endpoint (as both
 `x-api-key` and `Authorization: Bearer`). It stays in the MCP server: the delegated

@@ -2,6 +2,28 @@
 
 Resume note for the next session. Rewritten at every session close; history is in git.
 
+**2026-12-21: `backend: detect`.** Coordinator-built on the operator's go ("I switch ai2 around
+between a few different backends and editing the models.yaml file just seems unnecessary busy
+work"); it replaces the 2026-10-16 position that the kind is never detected, as an opt-in: an
+entry that names its kind is read as before. Measured first: `check --url`'s reading matched the
+declared kind on all four live endpoints (vLLM, Strata, Basalt, llama.cpp) and named Maya 1.2.35
+on ai2 while the file still said llama.cpp (that entry was losing slot occupancy and queue depth
+with no hint). The design: `registry.detect_backend` is the one reading of a server's own name
+(`/health` service, `/v1/models` owned_by, `/metrics` engine.maya_version; never a shape), called
+by `Registry.probe` for a detect entry and by `install_check.identify`. The probe writes the kind
+into `Endpoint.backend` (`Endpoint.detect` keeps the declaration), so every reader after a probe
+sees what the hand-edited entry would say: the job record, the store's endpoints row (one row per
+engine, which keeps a box's llama.cpp calibration and history apart from its Maya ones and
+reuses the rows the hand-edited entry made) and the monitor, whose tick now takes its row after
+the probe for such an entry. A server that names nothing is `other` with a hint; a down entry
+stays `detect`, or the last kind named in a process that saw it up. tests/test_detect.py pins
+each engine's captured answers against the declared entry's probe. Known and left: a reader that
+never probes sees an unresolved entry, which today is only `localagents monitor --no-collect`
+(it looks for the row keyed `detect`, so a detected box reads as never seen there); a server
+behind a proxy that rewrites `owned_by` or hides `/health` is read as `other`. ai2's entry in the
+operator's models.yaml is `detect` since this date. The running MCP servers and monitor carry the
+old package until restarted, and read a `detect` entry as `other` meanwhile.
+
 **2026-12-14/15: `backend: basalt` and `backend: maya`; `backend_sampling` in list_models; the
 monitor's PCIe and disk tiles read MB/s.** Eight commits, coordinator-built, 4cb0b81..e4ed0d7
 (spec and plan under docs/superpowers/, with a same-day addendum in the spec). Main at the commit

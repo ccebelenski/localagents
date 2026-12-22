@@ -108,6 +108,8 @@ generic when the address is an IP, so use the user's. Every server not on this m
 for a machine with one server). Without one, the monitor and the status line show it as this
 machine. A server that is down: write its
 entry by hand, with `backend:` as the user tells you (`llama.cpp`, `vllm`, `strata`, `basalt` or `maya`).
+If the user says they run different servers at one address, write `backend: detect` for it:
+the kind is then read from the server on every probe.
 
 Start the file from the example's `defaults:` block, then the entries:
 

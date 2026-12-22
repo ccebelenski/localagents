@@ -157,6 +157,9 @@ async def list_models() -> dict[str, Any]:
     with `pool_sessions` (`cap`, `used`) when it is in one, and `sampling` (served id: the
     sampler defaults a job there gets, set_sampling) when any apply; `backend_sampling` is the
     server's own, used for any key `sampling` leaves out (llama.cpp, strata, basalt and maya report them).
+    An entry declared `backend: detect` shows the kind its server named in `backend`, with
+    `detected` (`backend`, and `by`: where the name was read, null when the server named
+    nothing and is read as `other`); while it is down `backend` is `detect`.
     A `router` entry serves only its own name: it carries `router: True` and the fleet's
     `context_range` — the smallest and largest real windows probed right now — instead of a
     window of its own, plus `calibrated_rows` (endpoint x served id with a complete core
@@ -225,7 +228,8 @@ async def register_endpoint(
     `base_url` is the server root that exposes `/v1/messages`, e.g. `http://127.0.0.1:8080`.
     `backend` is one of llama.cpp | vllm | strata | basalt | maya | ollama | other; it selects
     how the context window and occupancy are probed (strata, basalt and maya are
-    llama.cpp-compatible but advertise nothing).
+    llama.cpp-compatible but advertise nothing). `detect` reads the kind from the server's own
+    name on every probe, for an address whose server is swapped by hand.
     """
     reg = _reg()
     reg.local.setdefault("endpoints", {})[name] = {

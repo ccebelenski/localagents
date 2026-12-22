@@ -47,6 +47,10 @@ endpoints:
     backend: basalt
     host: basalt-box
     # api_key: sk-...                      # for a server started with --api-key; sent on every call, never shown to the agent
+  swap-box:
+    base_url: http://swap-box.lan:8080     # a box whose server you change by hand: the kind is read from the server on every probe
+    backend: detect
+    host: swap-box
 
 # Sampler defaults, by endpoint (or "*": every endpoint) and served model (an exact id, a glob,
 # or "*"). The one place a model is named here, and only as a pattern: whichever model matches

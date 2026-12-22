@@ -55,7 +55,11 @@ class _Dumper(yaml.SafeDumper):
 
 
 def backend_kind(backend: str) -> str:
-    """Normalise the config's ``backend`` string: llamacpp | vllm | strata | basalt | maya | ollama | router | other."""
+    """Normalise the config's ``backend`` string: llamacpp | vllm | strata | basalt | maya | ollama | router | other.
+
+    ``detect`` is no kind: an entry declaring it carries the engine's own kind once a probe has
+    read the server's name (``Endpoint.detect``, ``detect_backend``), and until then reads as
+    ``other`` here, so no engine's reading is chosen on no evidence."""
     b = backend.replace(".", "").replace("-", "").replace("_", "").lower()
     if b in ("llamacpp", "llama"):
         return "llamacpp"
@@ -143,7 +147,9 @@ def classify_connect_failure(exc: BaseException, url: str) -> dict[str, Any]:
 class Endpoint:
     name: str
     base_url: str
-    backend: str = "other"  # llama.cpp | vllm | strata | basalt | maya | ollama | router | other
+    # llama.cpp | vllm | strata | basalt | maya | ollama | router | other, or detect: the kind
+    # is then read from the server's own name on every probe, which writes it here
+    backend: str = "other"
     host: str = "local"
     notes: str = ""
     env: dict[str, str] = field(default_factory=dict)  # extra env for claude sessions
@@ -170,6 +176,14 @@ class Endpoint:
     # on every call, so one bad entry is marked (load prints it) rather than raising into every
     # running job; a marked entry probes down, is never a resolution candidate, and is not real.
     invalid: str | None = None
+    # the entry declared ``backend: detect``. Read from ``backend`` once, at construction, and
+    # kept apart from it: a probe that names the engine overwrites ``backend`` with the kind, so
+    # every reader of an endpoint's kind (the job record, the store's endpoints row, the monitor)
+    # sees what the hand-edited entry would have said. Not a config key (``init=False``).
+    detect: bool = field(default=False, init=False)
+
+    def __post_init__(self) -> None:
+        self.detect = isinstance(self.backend, str) and self.backend.strip().lower() == "detect"
 
     @property
     def is_router(self) -> bool:
@@ -338,7 +352,7 @@ class Registry:
         the file mid-session (§12's upgrade order). ``base_url`` defaults to ``""`` here so a
         missing one reaches ``validate()`` (which marks it invalid) instead of the
         constructor's ``TypeError``; the field itself stays required for direct construction."""
-        known = {f.name for f in fields(Endpoint)}
+        known = {f.name for f in fields(Endpoint) if f.init}
         kwargs: dict = {}
         for k, v in cfg.items():
             if k in known:
@@ -406,8 +420,22 @@ class Registry:
                 data = r.json()
                 entries = [m for m in data.get("data", []) if isinstance(m, dict) and m.get("id")]
                 ids = [m["id"] for m in entries]
+                detected: dict[str, Any] | None = None
+                if ep.detect:
+                    # before anything reads the kind: the entry carries the engine's own name
+                    # from here on, exactly as if the file said it
+                    kind, by = await detect_backend(c, ep.url, [m for m in data.get("data", []) if isinstance(m, dict)])
+                    ep.backend = kind
+                    detected = {"backend": kind, "by": by}
                 context, source, extra = await self._probe_context(c, ep, entries)
             out: dict[str, Any] = {"up": True, "host": "up", "models": ids, "latency_ms": int((time.monotonic() - t0) * 1000)}
+            if detected is not None:
+                out["detected"] = detected
+                if detected["by"] is None:
+                    extra.setdefault("hint", (
+                        f"backend: detect: the server at endpoint '{ep.name}' names no engine this "
+                        "package knows (/health service, /v1/models owned_by, /metrics "
+                        "engine.maya_version); read as `other`"))
             if context:
                 out["context"] = context
                 out["context_source"] = source
@@ -536,7 +564,7 @@ class Registry:
                 waiting = _count(JSON_METRICS[kind][0](await _side_json(c, f"{ep.url}/metrics")).get("requests_waiting"))
                 if waiting is not None:
                     extra["load"] = {"requests_waiting": waiting}
-            if "hint" not in extra and is_llama and kind == "llamacpp":
+            if "hint" not in extra and is_llama and kind == "llamacpp" and not ep.detect:
                 # An endpoint configured as llama.cpp that is really strata loses nothing today,
                 # but the strata branch reads its slots and metrics; say so.
                 hint = await _strata_hint(c, ep)
@@ -794,6 +822,40 @@ async def _side_json(c: httpx.AsyncClient, url: str) -> Any:
         return r.json() if r.status_code == 200 else None
     except (httpx.HTTPError, ValueError):
         return None
+
+
+async def detect_backend(c: httpx.AsyncClient, url: str, entries: list[dict[str, Any]]) -> tuple[str, str | None]:
+    """The engine at ``url`` by its own name, as ``(kind, where the name was read)``; the kind is
+    spelled as an entry's ``backend:`` is. ``entries`` are the ``/v1/models`` entries already read.
+
+    The one reading of a server's name: ``backend: detect`` (``Registry.probe``) and
+    ``localagents check --url`` (``install_check.identify``) both call this. Only a name counts,
+    never a response's shape: strata, basalt and maya answer ``/props`` and ``/slots`` as
+    llama.cpp does, and strata carries vLLM's ``max_model_len``. A server that names nothing
+    is ``("other", None)``.
+
+    The order is the names' precedence: ``/health`` ``service`` first (strata and basalt say it
+    there, and a llama.cpp-compatible server may repeat llama.cpp's ``owned_by``), then
+    ``owned_by``, and ``/metrics`` is asked only of a server nothing else has named (maya's
+    name is in its JSON ``/metrics`` alone: ``engine.maya_version``). A side route that fails or
+    answers something else names nothing."""
+    owners = {m.get("owned_by") for m in entries if isinstance(m.get("owned_by"), str)}
+    health = await _side_json(c, f"{url}/health")
+    service = health.get("service") if isinstance(health, dict) else None
+    if service in ("strata", "basalt"):
+        return service, "/health service"
+    if "basalt" in owners:
+        return "basalt", "/v1/models owned_by"
+    if not owners & {"llamacpp", "vllm"}:
+        doc = await _side_json(c, f"{url}/metrics")
+        engine = doc.get("engine") if isinstance(doc, dict) else None
+        if isinstance(engine, dict) and isinstance(engine.get("maya_version"), str):
+            return "maya", "/metrics engine.maya_version"
+    if "llamacpp" in owners:
+        return "llama.cpp", "/v1/models owned_by"
+    if "vllm" in owners:
+        return "vllm", "/v1/models owned_by"
+    return "other", None
 
 
 async def _strata_hint(c: httpx.AsyncClient, ep: Endpoint) -> str | None:

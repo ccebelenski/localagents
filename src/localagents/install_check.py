@@ -30,7 +30,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from .registry import Defaults, Endpoint, Registry, config_path
+from .registry import Defaults, Endpoint, Registry, config_path, detect_backend
 
 AUTO_BACKGROUND = "CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS"
 AUTO_BACKGROUND_MAX_MS = 30_000  # the README's "ten seconds is about right"; two minutes is the default
@@ -452,42 +452,13 @@ async def identify(url: str, api_key: str | None = None, timeout_s: float = 5.0)
             except ValueError:
                 return {"url": url, "up": True, "error": "/v1/models answered, but not with a model list: not an "
                         "OpenAI-compatible server, or not its root address", "notes": notes}
-            entries = [m for m in data if isinstance(m, dict)]
-            owners = {m.get("owned_by") for m in entries}
-            health: dict[str, Any] = {}
-            try:
-                h = await c.get(f"{url}/health")
-                health = h.json() if h.status_code == 200 else {}
-            except (httpx.HTTPError, ValueError):
-                pass
-            # maya names itself only in its JSON /metrics (engine.maya_version); asked for when
-            # nothing else has named the server
-            maya = False
-            if not (isinstance(health, dict) and health.get("service") in ("strata", "basalt")) \
-                    and not owners & {"llamacpp", "vllm", "basalt"}:
-                try:
-                    m = await c.get(f"{url}/metrics")
-                    doc = m.json() if m.status_code == 200 else None
-                    engine = doc.get("engine") if isinstance(doc, dict) else None
-                    maya = isinstance(engine, dict) and isinstance(engine.get("maya_version"), str)
-                except (httpx.HTTPError, ValueError):
-                    pass
+            # the server's own name, by the reading `backend: detect` uses on every probe
+            kind, _by = await detect_backend(c, url, [m for m in data if isinstance(m, dict)])
     except Exception as e:  # noqa: BLE001
         from .registry import classify_connect_failure
 
         return {"url": url, "up": False, **classify_connect_failure(e, url)}
-    if isinstance(health, dict) and health.get("service") in ("strata", "basalt"):
-        kind = health["service"]  # both name themselves in /health; the entry declares what it says
-    elif "basalt" in owners:
-        kind = "basalt"  # and basalt in /v1/models too (the probe's hint reads the same field)
-    elif maya:
-        kind = "maya"
-    elif "llamacpp" in owners:
-        kind = "llama.cpp"
-    elif "vllm" in owners:
-        kind = "vllm"
-    else:
-        kind = "other"
+    if kind == "other":
         notes.append("not llama.cpp, vLLM, Strata, Basalt or Maya by its answers: no window, occupancy or metrics are read")
     probe_ep.backend = kind
     reg = Registry(path=Path("-"), endpoints={}, defaults=Defaults(probe_timeout_s=timeout_s), raw={}, local={})

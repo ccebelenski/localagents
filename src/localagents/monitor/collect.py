@@ -57,8 +57,15 @@ def _event(conn: sqlite3.Connection, t: float, endpoint_id: int, kind: str, deta
                  (t, endpoint_id, kind, detail))
 
 
-async def tick(reg: Any, conn: sqlite3.Connection, ep: Endpoint, endpoint_id: int, now: float, backend: str) -> int:
+async def tick(reg: Any, conn: sqlite3.Connection, ep: Endpoint, eid: int | None, now: float,
+               backend: str | None) -> int:
     """Probe ``ep`` once, write its rows, record events; returns the probe id.
+
+    ``eid`` and ``backend`` are the entry's endpoints row and kind. For a ``backend: detect``
+    entry both are read after the probe, whatever was passed: the probe names the engine, and
+    the rows belong under the engine that answered (``endpoint_id`` keys the row by the kind, as
+    a job's is). A swap of engines is then a new row's first probe, with no event and no rate
+    across two engines' counters; a down probe is filed under the engine last named.
 
     ``/metrics`` is fetched only when the probe is up (a down endpoint would time out a second
     time). Events, compared with the endpoint's previous rows: up -> down writes ``down`` with
@@ -82,20 +89,22 @@ async def tick(reg: Any, conn: sqlite3.Connection, ep: Endpoint, endpoint_id: in
     counters/hardware rows, and no event is stored for a tick whose rows did not commit."""
     router = ep.is_router
     probe = await reg.probe(ep)
+    if ep.detect:
+        eid, backend = endpoint_id(conn, ep), backend_kind(ep.backend)
     up = bool(probe.get("up"))
     doc = await fetch_metrics_doc(ep, reg.defaults.probe_timeout_s) if up and not router else None
     models = probe.get("models") or []
     with db.immediate(conn):
         model_id = (db.lookup_id(conn, "models", served_id=models[0])
                     if up and models and not router else None)
-        r = rows.probe_to_rows(endpoint_id, model_id, probe, doc, now, router=router)
-        last = conn.execute(_PREVIOUS_PROBE, (endpoint_id,)).fetchone()
-        prev = conn.execute(_PREVIOUS_COUNTERS, (endpoint_id,)).fetchone()
+        r = rows.probe_to_rows(eid, model_id, probe, doc, now, router=router)
+        last = conn.execute(_PREVIOUS_PROBE, (eid,)).fetchone()
+        prev = conn.execute(_PREVIOUS_COUNTERS, (eid,)).fetchone()
         probe_id = rows.insert(conn, r)
         if last is not None and bool(last["up"]) != up:
-            _event(conn, now, endpoint_id, "up" if up else "down", None if up else r.probe["error"])
+            _event(conn, now, eid, "up" if up else "down", None if up else r.probe["error"])
         if prev is not None and r.counters is not None:
-            down = conn.execute(_DOWN_PROBES, (endpoint_id, prev["t"], now)).fetchone()[0]
+            down = conn.execute(_DOWN_PROBES, (eid, prev["t"], now)).fetchone()[0]
             if down:
                 # A rate spanning an outage reads as a cliff: the interval has no rate. But
                 # the counters themselves may say the engine restarted across the gap (an
@@ -105,7 +114,7 @@ async def tick(reg: Any, conn: sqlite3.Connection, ep: Endpoint, endpoint_id: in
                 prev_counters = {k: prev[k] for k in rows.COUNTER_COLUMNS}
                 reset = rates.reset_reason(prev_counters, r.counters, prev["since"], r.probe["since"])
                 if reset is not None:
-                    _event(conn, now, endpoint_id, "restarted", reset + " (during a gap)")
+                    _event(conn, now, eid, "restarted", reset + " (during a gap)")
                 rt = rates.Rates(None, None, None, None, reset=False,
                                  reason=f"gap: {down} down probe(s) in the interval")
             else:
@@ -113,13 +122,13 @@ async def tick(reg: Any, conn: sqlite3.Connection, ep: Endpoint, endpoint_id: in
                 rt = rates.rates(prev_counters, r.counters, now - prev["t"], backend,
                                  prev["since"], r.probe["since"])
             if rt.reset:
-                _event(conn, now, endpoint_id, "restarted", rt.reason)
+                _event(conn, now, eid, "restarted", rt.reason)
             elif (rt.gen_tps or 0) > 0 or (rt.prompt_tps or 0) > 0:
                 # story 3.7-fold-2 (D5): store the witness at the tick that advanced, so
                 # read._last_active reads one value instead of walking the retained history per
                 # snapshot. A gap interval (rt built above with every rate None) and a reset
                 # never write; the probe's own t is the witness, in this same transaction
-                conn.execute("UPDATE endpoints SET last_active = ? WHERE id = ?", (now, endpoint_id))
+                conn.execute("UPDATE endpoints SET last_active = ? WHERE id = ?", (now, eid))
     return probe_id
 
 
@@ -258,9 +267,12 @@ async def run(
         while not stop.is_set():
             seconds = state.DORMANT_S  # what any error sleeps before the next attempt
             try:
-                if eid is None:
+                if eid is None and not ep.detect:
                     eid = endpoint_id(conn, ep)
                 probe_id = await tick(reg, conn, ep, eid, now(), kind)
+                if ep.detect:
+                    # the row the tick wrote: the engine the probe named (tick's own reading)
+                    eid = endpoint_id(conn, ep)
                 if on_tick is not None:
                     try:
                         on_tick()

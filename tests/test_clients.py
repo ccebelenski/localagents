@@ -63,6 +63,15 @@ CHANGED_SINCE: list[tuple[str, str, str]] = [
     # `backend: basalt` and `backend: maya`: register_endpoint names the kinds
     ("basalt", "    `backend` is one of llama.cpp | vllm | strata | ollama | other; it selects how the context\n    window and occupancy are probed (strata is llama.cpp-compatible but advertises nothing).\n",
      "    `backend` is one of llama.cpp | vllm | strata | basalt | maya | ollama | other; it selects\n    how the context window and occupancy are probed (strata, basalt and maya are\n    llama.cpp-compatible but advertise nothing).\n"),
+    # `backend: detect`: list_models names what it shows for such an entry, register_endpoint the kind
+    ("detect", "    server's own, used for any key `sampling` leaves out (llama.cpp, strata, basalt and maya report them).\n",
+     "    server's own, used for any key `sampling` leaves out (llama.cpp, strata, basalt and maya report them).\n"
+     "    An entry declared `backend: detect` shows the kind its server named in `backend`, with\n"
+     "    `detected` (`backend`, and `by`: where the name was read, null when the server named\n"
+     "    nothing and is read as `other`); while it is down `backend` is `detect`.\n"),
+    ("detect", "    llama.cpp-compatible but advertise nothing).\n",
+     "    llama.cpp-compatible but advertise nothing). `detect` reads the kind from the server's own\n"
+     "    name on every probe, for an address whose server is swapped by hand.\n"),
 ]
 # tools added since the snapshot, with the story that added each: their text is their own
 ADDED_SINCE = {"set_sampling": "sampling"}
