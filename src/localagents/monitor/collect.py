@@ -65,7 +65,9 @@ async def tick(reg: Any, conn: sqlite3.Connection, ep: Endpoint, eid: int | None
     entry both are read after the probe, whatever was passed: the probe names the engine, and
     the rows belong under the engine that answered (``endpoint_id`` keys the row by the kind, as
     a job's is). A swap of engines is then a new row's first probe, with no event and no rate
-    across two engines' counters; a down probe is filed under the engine last named.
+    across two engines' counters; a down probe is filed under the engine last named (by this
+    object's probes, or by the store's newest probe at the address when the object has named
+    none yet).
 
     ``/metrics`` is fetched only when the probe is up (a down endpoint would time out a second
     time). Events, compared with the endpoint's previous rows: up -> down writes ``down`` with
@@ -90,6 +92,13 @@ async def tick(reg: Any, conn: sqlite3.Connection, ep: Endpoint, eid: int | None
     router = ep.is_router
     probe = await reg.probe(ep)
     if ep.detect:
+        if ep.unresolved:
+            # no probe of this object has named an engine yet (it is down, or a fresh object
+            # while the box is down): file it on the row the store last saw the box on;
+            # a later up probe re-detects and overwrites ep.backend
+            named = db.last_named_backend(conn, ep.name, ep.url, ep.host)
+            if named is not None:
+                ep.backend = named
         eid, backend = endpoint_id(conn, ep), backend_kind(ep.backend)
     up = bool(probe.get("up"))
     doc = await fetch_metrics_doc(ep, reg.defaults.probe_timeout_s) if up and not router else None

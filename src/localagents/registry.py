@@ -143,6 +143,13 @@ def classify_connect_failure(exc: BaseException, url: str) -> dict[str, Any]:
     return {"host": "unknown", "error": f"{type(exc).__name__}: {exc}"}
 
 
+def _spells_detect(backend: object) -> bool:
+    """The one spelling test of the ``backend: detect`` declaration: ``__post_init__`` reads
+    the declaration through it, and ``Endpoint.unresolved`` reads whether ``backend`` still
+    spells it (no probe of this Endpoint has named an engine yet)."""
+    return isinstance(backend, str) and backend.strip().lower() == "detect"
+
+
 @dataclass
 class Endpoint:
     name: str
@@ -183,7 +190,13 @@ class Endpoint:
     detect: bool = field(default=False, init=False)
 
     def __post_init__(self) -> None:
-        self.detect = isinstance(self.backend, str) and self.backend.strip().lower() == "detect"
+        self.detect = _spells_detect(self.backend)
+
+    @property
+    def unresolved(self) -> bool:
+        """A detect entry that no probe of this Endpoint has named yet: the entry declares
+        detect and ``backend`` still spells detect (the store may still name its kind)."""
+        return self.detect and _spells_detect(self.backend)
 
     @property
     def is_router(self) -> bool:
@@ -494,10 +507,11 @@ class Registry:
         ctx = {m["id"]: n for m in entries if (n := _count(m.get("max_model_len")))}
         kind = backend_kind(ep.backend)
         extra: dict[str, Any] = {}
-        if kind != "basalt" and any(m.get("owned_by") == "basalt" for m in entries):
+        if not ep.detect and kind != "basalt" and any(m.get("owned_by") == "basalt" for m in entries):
             # basalt names itself in /v1/models (already read: no further request). Declared
             # llama.cpp it shows no occupancy or metrics; declared strata, slots but no
             # totals (basalt names them differently). Text only: the backend stays declared.
+            # A detect entry declares no kind to correct, so it gets no such hint.
             # Worked out before either reading below, so both report it.
             extra["hint"] = (f"/v1/models reports basalt; set `backend: basalt` for endpoint "
                              f"'{ep.name}' to read its slots and metrics")

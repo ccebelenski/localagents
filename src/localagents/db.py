@@ -883,6 +883,35 @@ def lookup_id(conn: sqlite3.Connection, table: str, now: float | None = None, **
     return row[0]
 
 
+# The kind a `backend: detect` entry last named, by the store: the `backend` of the
+# `endpoints` row with the same name, base_url and host, not itself keyed `detect`, that holds
+# the newest probe. Each candidate row's newest probe is one backwards walk of
+# probes_endpoint_t (LIMIT 1), so the statement never scans probes
+# (tests/test_query_plans.py pins the plan). `lower(trim(e.backend)) <> 'detect'` is the SQL
+# form of registry._spells_detect: a row keyed with another spelling of detect is residue too.
+_LAST_NAMED_BACKEND_SQL = (
+    "SELECT e.backend FROM endpoints e"
+    " WHERE e.name = ? AND e.base_url = ? AND e.host = ?"
+    " AND lower(trim(e.backend)) <> 'detect'"
+    # a row no probe was ever filed on names nothing here (a job makes its endpoints row too):
+    # without this it sorted last but was still the answer when it was the only candidate
+    " AND EXISTS (SELECT 1 FROM probes p WHERE p.endpoint_id = e.id)"
+    " ORDER BY (SELECT p.t FROM probes p WHERE p.endpoint_id = e.id"
+    " ORDER BY p.t DESC, p.id DESC LIMIT 1) DESC,"
+    " (SELECT p.id FROM probes p WHERE p.endpoint_id = e.id"
+    " ORDER BY p.t DESC, p.id DESC LIMIT 1) DESC"
+    " LIMIT 1"
+)
+
+
+def last_named_backend(conn: sqlite3.Connection, name: str, base_url: str, host: str) -> str | None:
+    """The kind a ``backend: detect`` entry last named, by the store: the ``backend`` of the
+    ``endpoints`` row with this name, base_url and host, not itself keyed ``detect``, that holds
+    the newest probe; None when no such row holds a probe. Read-only."""
+    row = conn.execute(_LAST_NAMED_BACKEND_SQL, (name, base_url, host)).fetchone()
+    return row[0] if row is not None else None
+
+
 def pid_alive(pid: int, strict: bool = False) -> bool:
     """Is this pid still running? The liveness second check (spec Liveness: heartbeat first,
     pid second, because pids are reused). Lives here because both ``status`` (the status line)

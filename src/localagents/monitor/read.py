@@ -139,13 +139,27 @@ def _last_active(conn: sqlite3.Connection, endpoint_id: int | None, kind: str) -
 # --- shared helpers --------------------------------------------------------------------------
 
 
+def entry_backend(conn: sqlite3.Connection, ep: Endpoint) -> str:
+    """The kind a configured entry reads as: its own ``backend`` unless it declares detect;
+    for a detect entry the store's last named kind at the entry's address
+    (``db.last_named_backend``), else the entry's own ``backend``. Read-only and never assigns
+    to ``ep.backend``: the collector's tick reads ``ep.backend`` between its probe and its
+    row, and a writer here could file a new engine's probe on the old engine's row. A declared
+    entry costs no statement."""
+    if not ep.detect:
+        return ep.backend
+    named = db.last_named_backend(conn, ep.name, ep.url, ep.host)
+    return named if named is not None else ep.backend
+
+
 def endpoint_row_id(conn: sqlite3.Connection, ep: Endpoint) -> int | None:
     """The ``endpoints`` row of a configured endpoint, keyed exactly as ``collect.endpoint_id``
-    and ``JobStore.new`` key it (name, ``ep.url``, backend as configured, host); None when the
-    endpoint was never probed nor ran a job. Read-only: never inserts."""
+    and ``JobStore.new`` key it (name, ``ep.url``, the kind the entry reads as
+    (``entry_backend``), host); None when the endpoint was never probed nor ran a job.
+    Read-only: never inserts."""
     row = conn.execute(
         "SELECT id FROM endpoints WHERE name = ? AND base_url = ? AND backend = ? AND host = ?",
-        (ep.name, ep.url, ep.backend, ep.host),
+        (ep.name, ep.url, entry_backend(conn, ep), ep.host),
     ).fetchone()
     return row[0] if row is not None else None
 
@@ -352,16 +366,17 @@ def _endpoint(conn: sqlite3.Connection, ep: Endpoint, eid: int | None, now: floa
                 dropped_id = job["id"]
     known = last_up_row is not None and st in ("down", "dormant")
     up = bool(last["up"]) if last is not None else False
+    kind = entry_backend(conn, ep)
     entry = {
         "name": ep.name,
-        "backend": ep.backend,
+        "backend": kind,
         "base_url": ep.url,
         "host": ep.host,  # row 3: which card this endpoint sits under, for a page that re-sorts
         "state": st,
         "last_seen": last_up,
         # story 3.7s: when the engine itself last did work (its own counters), not when we
         # last saw it; null when the retained history holds no advancing interval
-        "last_active": _last_active(conn, eid, backend_kind(ep.backend)),
+        "last_active": _last_active(conn, eid, backend_kind(kind)),
         "model": last["model_served"] if last is not None else None,
         "context": last["context"] if last is not None else None,
         "probe_state": last["state"] if last is not None else None,  # row 3: idle/busy, null on a down probe
@@ -377,7 +392,7 @@ def _endpoint(conn: sqlite3.Connection, ep: Endpoint, eid: int | None, now: floa
         "since": last["since"] if last is not None else None,
         "error": last["error"] if last is not None and not up else None,
         "dropped_job_id": dropped_id,
-        "rates": _pair_rates(prev, last, backend_kind(ep.backend)),
+        "rates": _pair_rates(prev, last, backend_kind(kind)),
         "gen_tps_live": last["gen_tps"] if last is not None else None,
         "hardware": ({k: last[k] for k in HARDWARE_COLUMNS}
                      if last is not None and last["has_hardware"] is not None else None),

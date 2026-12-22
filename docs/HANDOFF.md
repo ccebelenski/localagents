@@ -17,10 +17,23 @@ engine, which keeps a box's llama.cpp calibration and history apart from its May
 reuses the rows the hand-edited entry made) and the monitor, whose tick now takes its row after
 the probe for such an entry. A server that names nothing is `other` with a hint; a down entry
 stays `detect`, or the last kind named in a process that saw it up. tests/test_detect.py pins
-each engine's captured answers against the declared entry's probe. Known and left: a reader that
-never probes sees an unresolved entry, which today is only `localagents monitor --no-collect`
-(it looks for the row keyed `detect`, so a detected box reads as never seen there); a server
-behind a proxy that rewrites `owned_by` or hides `/health` is read as `other`. ai2's entry in the
+each engine's captured answers against the declared entry's probe. Reviews: DeepSeek-V4.1-Flash over b7c05b7 (job 500f4362, 81 constructed servers; two defects,
+both for an entry no probe of the object had named: a monitor restarted while the box was down
+filed its probes on a row keyed `detect`, and a reader that never probes, `monitor --no-collect`,
+looked for that row and showed the box as never seen); folded by the same model (job 6d4e54ee) in
+the commit this note rides on: `db.last_named_backend` is the one reading of the kind the store
+last saw at an address (the engine row holding the newest probe; a row with no probe names
+nothing, which the coordinator found at acceptance and pinned), `Endpoint.unresolved` the one
+test of "not named yet"; the collector's tick files an unresolved entry's probe there and the
+monitor's readers take a detect entry's kind from it on every read (`read.entry_backend`),
+never writing the entry. Qwen4-35B-A3B over the fold (job 7d991a2d, probes under the review
+worktree's t/review2/): no defect, the chain is closed. Left as they are, by ruling or as noted:
+a box the store has never seen up under any engine keeps a `detect` row for its down probes;
+between a swap's probe and its row a reader shows the previous engine for one tick; a detect
+entry's history shows the current engine's era only, as a hand-edited entry's does; two
+collectors on one store can disagree about a down box's row until the next up probe; a server
+behind a proxy that rewrites `owned_by` or hides `/health` is read as `other`; a non-string
+`backend:` in the file raises out of `Registry.load` (older than this work). ai2's entry in the
 operator's models.yaml is `detect` since this date. The running MCP servers and monitor carry the
 old package until restarted, and read a `detect` entry as `other` meanwhile.
 

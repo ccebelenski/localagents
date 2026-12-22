@@ -65,18 +65,20 @@ def _configured_endpoint_rows(
     conn: sqlite3.Connection, reg: Any
 ) -> tuple[dict[str, int], dict[int, float | None]]:
     """The configured endpoints' ``endpoints`` row ids, and each id's newest probe ``t``, in
-    two statements however many endpoints there are (story 3.7p's history cache keys on the
-    newest ``t``): one read of the small ``endpoints`` table, matched to the config by the same
-    composite key ``read.endpoint_row_id`` uses (name, base_url, backend, host), and one
-    grouped ``MAX(t)`` over the configured ids. An endpoint never probed has no entry in the
-    second map (and may have no id in the first)."""
+    two statements however many endpoints there are when no entry declares ``backend: detect``
+    (story 3.7p's history cache keys on the newest ``t``): one read of the small ``endpoints``
+    table, matched to the config by the same composite key ``read.endpoint_row_id`` uses (name,
+    base_url, the kind the entry reads as, host), and one grouped ``MAX(t)`` over the
+    configured ids. Each detect entry adds one statement for its kind (``read.entry_backend``,
+    read once per entry here). An endpoint never probed has no entry in the second map (and
+    may have no id in the first)."""
     by_key = {
         (r["name"], r["base_url"], r["backend"], r["host"]): r["id"]
         for r in conn.execute("SELECT id, name, base_url, backend, host FROM endpoints")
     }
-    ids = {ep.name: by_key[(ep.name, ep.url, ep.backend, ep.host)]
-           for ep in reg.endpoints.values()
-           if (ep.name, ep.url, ep.backend, ep.host) in by_key}
+    keys = {ep.name: (ep.name, ep.url, read.entry_backend(conn, ep), ep.host)
+            for ep in reg.endpoints.values()}
+    ids = {name: by_key[key] for name, key in keys.items() if key in by_key}
     newest: dict[int, float | None] = {}
     if ids:
         marks = ", ".join("?" * len(ids))

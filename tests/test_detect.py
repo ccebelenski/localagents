@@ -8,7 +8,9 @@ in the file. Only a server's own name counts (`/health` `service`, `/v1/models` 
 nearest shape. The answers are the captures under tests/fixtures/monitor/.
 """
 import asyncio
+import json
 
+import httpx
 import pytest
 
 from localagents import db
@@ -17,7 +19,7 @@ from localagents import registry
 from localagents.monitor import collect
 from localagents.registry import Defaults, Endpoint, Registry, backend_kind
 
-from monitor_fixtures import BASALT_AI9, LLAMACPP, MAYA_AI2, STRATA_AI2, VLLM_DGX1A, serve
+from monitor_fixtures import BASALT_AI9, LLAMACPP, MAYA_AI2, STRATA_AI2, VLLM_DGX1A, raw, serve
 
 URL = "http://10.0.0.60:8080"
 ENGINES = [
@@ -192,3 +194,230 @@ def test_a_declared_entry_ticks_on_the_row_it_was_given(monkeypatch, conn):
     serve(monkeypatch, URL, MAYA_AI2)
     asyncio.run(collect.tick(_reg(), conn, ep, eid, 1000.0, "maya"))
     assert _rows(conn) == [("maya", 1)]
+
+
+def test_unresolved_is_a_detect_entry_that_has_not_named_an_engine(monkeypatch):
+    ep = _ep()
+    assert ep.unresolved and ep.detect
+    for s in ("Detect", "  detect  "):
+        assert Endpoint(name="x", base_url=URL, backend=s).unresolved
+    assert not _ep("maya").unresolved
+    # a probe that names the engine resolves it, while the entry still declares detect
+    serve(monkeypatch, URL, MAYA_AI2)
+    assert asyncio.run(_reg().probe(ep))["detected"]["backend"] == "maya"
+    assert ep.backend == "maya" and ep.detect and not ep.unresolved
+    # a down probe names no engine: the entry stays unresolved
+    down = _ep()
+    serve(monkeypatch, URL, {"/v1/models": None})
+    assert not asyncio.run(_reg().probe(down))["up"]
+    assert down.detect and down.unresolved
+
+
+def test_last_named_backend_is_the_newest_probed_non_detect_row(conn):
+    def row(backend, name="ai2", base_url=URL, host="ai2"):
+        return db.lookup_id(conn, "endpoints", name=name, base_url=base_url, backend=backend, host=host)
+
+    def probe(eid, t, up=1):
+        conn.execute("INSERT INTO probes (t, endpoint_id, up) VALUES (?, ?, ?)", (t, eid, up))
+
+    detect = row("detect")
+    maya = row("maya")
+    row("vllm")  # a non-detect row that holds no probe is never chosen
+    probe(detect, 5000.0, up=0)  # a detect row's probe names no kind
+    probe(maya, 1000.0)
+    probe(row("llama.cpp"), 1010.0)
+    probe(row("basalt", name="ai9"), 6000.0)  # another name
+    probe(row("strata", host="ai3"), 6000.0)  # another host
+    probe(row("strata", base_url="http://10.0.0.61:8080"), 6000.0)  # another address
+    assert db.last_named_backend(conn, "ai2", URL, "ai2") == "llama.cpp"
+    probe(maya, 1020.0)
+    assert db.last_named_backend(conn, "ai2", URL, "ai2") == "maya"
+    # a row keyed with another spelling of detect is residue too, not a named kind
+    probe(row("  Detect  "), 7000.0, up=0)
+    assert db.last_named_backend(conn, "ai2", URL, "ai2") == "maya"
+    assert db.last_named_backend(conn, "nobody", URL, "ai2") is None
+    assert db.last_named_backend(conn, "ai2", URL, "h9") is None
+
+
+def test_last_named_backend_is_none_when_no_row_holds_a_named_probe(tmp_path):
+    c = db.open_db(tmp_path / "empty.db")
+    try:
+        eid = db.lookup_id(c, "endpoints", name="ai2", base_url=URL, backend="detect", host="ai2")
+        c.execute("INSERT INTO probes (t, endpoint_id, up) VALUES (1000.0, ?, 0)", (eid,))
+        assert db.last_named_backend(c, "ai2", URL, "ai2") is None
+        # an engine row a job made, with no probe on it, names nothing either (found at
+        # acceptance: it was the answer whenever it was the only candidate)
+        db.lookup_id(c, "endpoints", name="ai2", base_url=URL, backend="maya", host="ai2")
+        assert db.last_named_backend(c, "ai2", URL, "ai2") is None
+        mid = db.lookup_id(c, "endpoints", name="ai2", base_url=URL, backend="llama.cpp", host="ai2")
+        c.execute("INSERT INTO probes (t, endpoint_id, up) VALUES (900.0, ?, 1)", (mid,))
+        assert db.last_named_backend(c, "ai2", URL, "ai2") == "llama.cpp"
+    finally:
+        c.close()
+
+
+def _summary(conn):
+    return {
+        "endpoints": [tuple(r) for r in conn.execute(
+            "SELECT name, base_url, backend, host, last_active FROM endpoints ORDER BY id")],
+        "probes": [tuple(r) for r in conn.execute(
+            "SELECT t, endpoint_id, up, error FROM probes ORDER BY id")],
+        "events": [tuple(r) for r in conn.execute(
+            "SELECT t, endpoint_id, kind, detail FROM endpoint_events ORDER BY id")],
+    }
+
+
+def test_a_fresh_detect_entry_while_down_files_on_the_store_last_named_row(monkeypatch, tmp_path):
+    """F1: a fresh detect Endpoint, down then up as the same engine the store last saw the box
+    as, must read exactly as the declared entry does: one engine row holding all probes and
+    the down and up events on it."""
+    dbs = []
+
+    def build():
+        c = db.open_db(tmp_path / f"arm{len(dbs)}.db")
+        dbs.append(c)
+        declared = _ep("maya")
+        serve(monkeypatch, URL, MAYA_AI2)
+        asyncio.run(collect.tick(_reg(), c, declared, collect.endpoint_id(c, declared), 1000.0, "maya"))
+        asyncio.run(collect.tick(_reg(), c, declared, collect.endpoint_id(c, declared), 1005.0, "maya"))
+        return c
+
+    try:
+        c_detect, c_declared = build(), build()
+        detect_ep, declared_ep = _ep(), _ep("maya")
+        serve(monkeypatch, URL, {"/v1/models": None})
+        asyncio.run(collect.tick(_reg(), c_detect, detect_ep, None, 1010.0, None))
+        asyncio.run(collect.tick(_reg(), c_declared, declared_ep,
+                                 collect.endpoint_id(c_declared, declared_ep), 1010.0, "maya"))
+        serve(monkeypatch, URL, MAYA_AI2)
+        asyncio.run(collect.tick(_reg(), c_detect, detect_ep, None, 1015.0, None))
+        asyncio.run(collect.tick(_reg(), c_declared, declared_ep,
+                                 collect.endpoint_id(c_declared, declared_ep), 1015.0, "maya"))
+        assert _summary(c_detect) == _summary(c_declared)
+        assert _rows(c_detect) == [("maya", 4)]
+        assert [tuple(r) for r in c_detect.execute(
+            "SELECT kind FROM endpoint_events ORDER BY id")] == [("down",), ("up",)]
+    finally:
+        for c in dbs:
+            c.close()
+
+
+def test_a_detected_entry_down_then_up_with_no_store_history_keeps_the_detect_row(monkeypatch, conn):
+    """F2: a box the store has never seen up under any engine keeps the detect row for the down
+    probe; the up probe naming an engine lands on that engine's own row (the accepted
+    residue, not moved between rows)."""
+    ep = _ep()
+    serve(monkeypatch, URL, {"/v1/models": None})
+    asyncio.run(collect.tick(_reg(), conn, ep, None, 1000.0, None))
+    assert ep.unresolved and _rows(conn) == [("detect", 1)]
+    serve(monkeypatch, URL, LLAMACPP)
+    asyncio.run(collect.tick(_reg(), conn, ep, None, 1005.0, None))
+    assert ep.backend == "llama.cpp" and _rows(conn) == [("detect", 1), ("llama.cpp", 1)]
+    assert conn.execute("SELECT COUNT(*) FROM endpoint_events").fetchone()[0] == 0
+
+
+def _reg_with(*eps):
+    return Registry(path=None, endpoints={ep.name: ep for ep in eps}, defaults=Defaults(), raw={}, local={})
+
+
+def test_fresh_readers_read_a_detect_entry_as_the_declared_one(monkeypatch, conn):
+    """F3: a fresh Registry/Endpoint declaring detect over a store the collector filled reads
+    the same as the same store read with the kind declared: endpoint_row_id, the overview
+    entry and _configured_endpoint_rows."""
+    from localagents.monitor import read
+    from localagents.monitor.app import _configured_endpoint_rows
+
+    ep = _ep()
+    serve(monkeypatch, URL, MAYA_AI2)
+    asyncio.run(collect.tick(_reg(), conn, ep, None, 1000.0, None))
+    serve(monkeypatch, URL, {"/v1/models": None})
+    asyncio.run(collect.tick(_reg(), conn, ep, None, 1005.0, None))
+    assert _rows(conn) == [("maya", 2)]
+    fresh_detect, declared = _ep(), _ep("maya")
+    reg_detect, reg_declared = _reg_with(fresh_detect), _reg_with(declared)
+    assert read.endpoint_row_id(conn, fresh_detect) == read.endpoint_row_id(conn, declared) == 1
+    entry_detect = read.overview(conn, reg_detect, 1010.0, 3600.0)["hosts"][0]["endpoints"][0]
+    entry_declared = read.overview(conn, reg_declared, 1010.0, 3600.0)["hosts"][0]["endpoints"][0]
+    assert entry_detect == entry_declared
+    assert entry_detect["backend"] == "maya" and entry_detect["state"] == "down"
+    assert _configured_endpoint_rows(conn, reg_detect) == _configured_endpoint_rows(conn, reg_declared)
+    assert _configured_endpoint_rows(conn, reg_detect)[0] == {"ai2": 1}
+
+
+def test_a_reader_never_writes_the_endpoints_kind(monkeypatch, conn):
+    """F3: readers take a detect entry's kind from the store on every read and never assign to
+    ep.backend (the collector's tick reads ep.backend between its probe and its row)."""
+    from localagents.monitor import read
+    from localagents.monitor.app import _configured_endpoint_rows
+
+    ep = _ep()
+    serve(monkeypatch, URL, MAYA_AI2)
+    asyncio.run(collect.tick(_reg(), conn, ep, None, 1000.0, None))
+    fresh = _ep()
+    reg = _reg_with(fresh)
+    assert read.endpoint_row_id(conn, fresh) == 1
+    read.overview(conn, reg, 1005.0, 3600.0)
+    read.fleet_history(conn, reg, 0.0, 1005.0)
+    _configured_endpoint_rows(conn, reg)
+    assert fresh.backend == "detect" and fresh.detect and fresh.unresolved
+
+
+def test_a_declared_entry_costs_no_statement_for_its_kind(conn):
+    """F4: an entry that names its kind issues no extra statement: _configured_endpoint_rows
+    stays two statements over declared entries and one over endpoint_row_id; a detect entry
+    adds one lookup of the store."""
+    from localagents.monitor import read
+    from localagents.monitor.app import _configured_endpoint_rows
+
+    def statements(fn):
+        seen = []
+        conn.set_trace_callback(seen.append)
+        try:
+            fn()
+        finally:
+            conn.set_trace_callback(None)
+        return seen
+
+    a = Endpoint(name="a", base_url="http://a:8080", backend="maya")
+    b = Endpoint(name="b", base_url="http://b:8080", backend="llama.cpp")
+    d = Endpoint(name="d", base_url="http://d:8080", backend="detect")
+    for ep in (a, b, d):
+        collect.endpoint_id(conn, ep)
+    reg_declared, reg_detect = _reg_with(a, b), _reg_with(d)
+    assert len(statements(lambda: _configured_endpoint_rows(conn, reg_declared))) == 2
+    assert len(statements(lambda: read.endpoint_row_id(conn, a))) == 1
+    assert len(statements(lambda: read.endpoint_row_id(conn, d))) == 2
+    assert len(statements(lambda: _configured_endpoint_rows(conn, reg_detect))) == 3
+
+
+def _serve_strata_with_basalt_models(monkeypatch):
+    """STRATA_AI2's captures with every /v1/models entry's owned_by set to 'basalt'."""
+    models = json.loads(raw(STRATA_AI2["/v1/models"]))
+    for m in models["data"]:
+        m["owned_by"] = "basalt"
+
+    async def get(self, url, **kw):
+        req = httpx.Request("GET", url)
+        path = url[len(URL):]
+        if path == "/v1/models":
+            return httpx.Response(200, json=models, request=req)
+        if path not in STRATA_AI2:
+            return httpx.Response(404, json={"error": "not found"}, request=req)
+        return httpx.Response(200, content=raw(STRATA_AI2[path]), request=req)
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", get)
+
+
+def test_a_detect_entry_gets_no_set_backend_hint(monkeypatch):
+    """A detect entry declares no kind to correct: /health naming strata with `owned_by:
+    basalt` in /v1/models reads as strata and carries no "set `backend: basalt`" hint; a
+    declared strata entry still gets that hint, as before (F4)."""
+    _serve_strata_with_basalt_models(monkeypatch)
+    ep = _ep()
+    got = asyncio.run(_reg().probe(ep))
+    assert got["detected"] == {"backend": "strata", "by": "/health service"}
+    assert ep.backend == "strata" and "hint" not in got
+    declared = _ep("strata")
+    got_declared = asyncio.run(_reg().probe(declared))
+    assert declared.backend == "strata" and "detected" not in got_declared
+    assert "set `backend: basalt`" in got_declared["hint"]
