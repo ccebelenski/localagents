@@ -3461,8 +3461,8 @@ spec's 7.1 and 7.2 are built as one story (the same module and the same four fil
 | Story | Built by | Reviewed by | Landed |
 | --- | --- | --- | --- |
 | 7.0: the spec, the boundary test with today's 26 job-side imports listed, the empty hub package | coordinator | the design review below | 2ebf25c, c48f0ed |
-| design review of the spec before any act is built | | DeepSeek/dgx1-a | |
-| 7.1 (+7.2): one owner for a session's liveness, an endpoint's occupancy and its waiting entries (`hub/live.py`) | Qwen/ai1 | | |
+| design review of the spec before any act is built | | DeepSeek/dgx1-a: 8 defects, 11 possibles filed over parts 1 to 3; the coordinator checked the cited lines and folded nine points into the spec (two filed defects were misreadings of who owns the log directory) | 14ec336 |
+| 7.1 (+7.2): one owner for a session's liveness, an endpoint's occupancy and its waiting entries (`hub/live.py`) | Qwen/ai1, job 91b43502, 86 turns, 16 min | Qwen4/ai9, job 318e1e6f: the 48-row truth table of the three rules against c48f0ed, no differing row; then TIMEOUT at 3600 s building the statement probe (394k output tokens, 111 turns). The coordinator compared every changed statement's text with the old one: same terms, same parameter order | 9c52f8f, 1762 passed |
 
 ## Epic 4: operations (V2, not scheduled)
 
