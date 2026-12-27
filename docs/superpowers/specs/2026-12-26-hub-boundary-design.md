@@ -97,7 +97,9 @@ Rules for every act:
 4. A store failure in an act that answers is the `database_error` reply of today. A store
    failure in `report` or `finish` never fails the job (today's rule, `jobs.py:331`: "the
    database observes the job; a locked or broken db must never fail the job itself").
-5. Request-and-answer acts are `async`. `report` is a plain call that returns at once.
+5. Request-and-answer acts are `async`. `report` and the three session acts are plain calls:
+   a session opens at process start, learns its client from a handshake callback and closes
+   from `atexit`, where there may be no running loop.
 
 ### Session (the coordinator's MCP server process, as the hub sees it)
 
@@ -236,6 +238,14 @@ against the lines it cites and changes or sharpens the tables above.
     (`runner.py:395-427`). So there is one builder, `derive.summary_from_row`, fed either by a
     stored row or by the live job's own mapping of the same columns (`Job.row_mapping`), and
     the same mapping writes the row.
+12. **Session acts, as built in 7.5.** `open_session(facts)` takes config, transport and
+    client, and may be called again to add a fact (the client is known only at the
+    handshake). The row's birth facts (pid, owner pid, cwd, build stamp) are still read from
+    the process by the store, because in step 1 the hub and the session are one process;
+    they move into `facts` in step 2. `beat` writes the heartbeat and makes sure the hub's
+    own tick is running: the load sample, the stall scan and the repair of settled drops.
+    The lost-job sweep is not part of the tick today (it runs at startup and inside a wait
+    on another process's job), and that does not change.
 
 ## Single owners
 
