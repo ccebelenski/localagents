@@ -264,6 +264,20 @@ against the lines it cites and changes or sharpens the tables above.
     an exclusive lock on a file beside the sidecar, a fresh load inside it, the edit, and a
     save through a temporary file and a rename, so a reader never sees half a file. This is
     the story's one behaviour change.
+14. **`submit`, as 7.7a builds it.** Story 7.7 is three stories (the table below). `submit`
+    is `start_job`'s whole body, its argument checks included: an act a remote caller can
+    reach checks what it is given. The request carries the brief as the front resolved it
+    (the text, or the reason a pointer brief's file could not be read; the hub refuses on that
+    reason only when it routes, as today). For a resume the front supplies one fact, whether
+    the earlier job's run directory is gone, and the hub makes every refusal in today's
+    order. The reply is `{"id", "admitted", "run"}` or a refusal (a reply with no `id`):
+    `run` is the session's settings as the front must hand them to `run_job` until 7.7c puts
+    them in the grant. The tool's reply is still `job_record`, so no caller sees the
+    difference. The lost-race drop of `admit="now"` stays as it is inside the act: from
+    outside, the check and the claim are already one call, and making them one transaction is
+    a change to the queue that this epic does not need. The relay is started by the act
+    through a third transitional callable; recording its port stays where it is until 7.7c.
+    The guidance text moves to a module both sides import, because refusals carry it.
 
 ## Single owners
 
@@ -332,7 +346,9 @@ and "the test's list may only shrink".
 | 7.4b | `wait`: the two wait tools, `run_agent`'s wait and `cancel_job`'s settle hold become fronts | large; waits are race-shaped, so the review constructs them |
 | 7.5 | Session acts and the hub's own tick: `open_session`, `beat`, `close_session`; the sampler, stall scan, repair and lost sweep move behind them | medium |
 | 7.6 | Fleet and config acts: `fleet_view`, `register_endpoint`, `set_sampling` with the file lock, `complete` | medium |
-| 7.7 | `submit`, `wait_turn`, `cancel`: the decision, the record, the admission and the queue's wake loop behind three acts; the front resolves the brief text | large; admission is race-shaped |
+| 7.7a | `submit`: `start_job`'s decision, record and first admission behind one act, resume included; the front resolves the brief text; the transitional accessor arrives, counted by the boundary test | large |
+| 7.7b | `wait_turn` and `cancel`: the queue's wake loop behind an act, the turn in the live record (design review, 3), the one settle (4) | large; admission and cancel are race-shaped, so the review constructs them |
+| 7.7c | The grant: `submit` resolves the session's settings against the config and `wait_turn` hands them over as data (design review, 1); `run_job` and the harnesses stop reading the config and the resolution | medium |
 | 7.8 | `report`: the job side's session state apart from the hub's live record; state, tool and log events; the relay's request observer (OpenCode's compaction counter, `harnesses/opencode.py:205`) on the hub side | large |
 | 7.9 | `finish`: the diff facts read on the job side, the gates, metrics, speed sample and transcript row written by the hub in one act | medium |
 | 7.10 | The remaining fronts: the status line through `status_view`; the router's MCP tools, calibration and the monitor's smoke through the interface. Opens with a reviewed design note that cuts the router's acts (design review, 8) | medium, two lanes |
