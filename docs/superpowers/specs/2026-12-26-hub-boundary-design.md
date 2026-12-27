@@ -250,6 +250,15 @@ against the lines it cites and changes or sharpens the tables above.
     own tick is running: the load sample, the stall scan and the repair of settled drops.
     The lost-job sweep is not part of the tick today (it runs at startup and inside a wait
     on another process's job), and that does not change.
+13. **Fleet and config acts, as 7.6 builds them.** `fleet_view` leaves out `server_cwd` and
+    also `guidance`: the guidance text is the MCP front's own prose, like a tool description.
+    A tool's argument checks stay in the front when they need no config (`local_complete`'s
+    effort, sampler shape and temperature checks) and move into the act when they do
+    (`set_sampling`'s endpoint checks, kept together with its other two so one tool's checks
+    have one place). The config write is one function in `registry.py` that both acts call:
+    an exclusive lock on a file beside the sidecar, a fresh load inside it, the edit, and a
+    save through a temporary file and a rename, so a reader never sees half a file. This is
+    the story's one behaviour change.
 
 ## Single owners
 
