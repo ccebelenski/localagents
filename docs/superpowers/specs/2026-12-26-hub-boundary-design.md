@@ -263,7 +263,15 @@ against the lines it cites and changes or sharpens the tables above.
     have one place). The config write is one function in `registry.py` that both acts call:
     an exclusive lock on a file beside the sidecar, a fresh load inside it, the edit, and a
     save through a temporary file and a rename, so a reader never sees half a file. This is
-    the story's one behaviour change.
+    the story's one behaviour change. Its review settled three things about that save. An
+    existing sidecar keeps its permission bits and a new one gets the umask's, as before. A
+    sidecar that is a symlink is written through, with the temporary file made beside the
+    link's target. A config directory that cannot be written refuses a config write even
+    when the sidecar itself is writable, because the lock file and the rename both need the
+    directory; the old tree wrote in that case. `set_sampling` still checks its endpoint
+    before taking the lock, so an endpoint removed by another session in between leaves a
+    sampling entry for a name the config no longer has (the entry applies if the name comes
+    back).
 14. **`submit`, as 7.7a builds it.** Story 7.7 is three stories (the table below). `submit`
     is `start_job`'s whole body, its argument checks included: an act a remote caller can
     reach checks what it is given. The request carries the brief as the front resolved it
