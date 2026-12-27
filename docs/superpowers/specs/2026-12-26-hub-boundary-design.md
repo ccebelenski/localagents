@@ -286,47 +286,65 @@ against the lines it cites and changes or sharpens the tables above.
     a change to the queue that this epic does not need. The relay is started by the act
     through a third transitional callable; recording its port stays where it is until 7.7c.
     The guidance text moves to a module both sides import, because refusals carry it.
-15. **`wait_turn` and `cancel`, as 7.7b builds them.** Design, written before the build.
-    - *The turn.* The live record gains `_turn`: `pending` from `submit`, `waiting` while a
-      `wait_turn` call is inside its loop, `granted` when that call hands the session over,
-      `ended` when the job left without one. `jobs.in_queue` reads the turn where it read the
-      front's task (`queued`, not admitted, turn `pending` or `waiting`), and
-      `wait_through_queue` waits on the admission and the settle alone. `Job._task` goes: the
-      front keeps its tasks in a table of its own, keyed by job id.
-    - *`wait_turn(job_id)`*, async, answers `{"turn": "granted"}` or `{"turn": "ended"}`. A
-      job `submit` admitted is granted at once, without a suspension. Otherwise the call is
-      today's `admit_or_wait` loop, moved whole. A second call for a job whose turn is not
+15. **`wait_turn` and `cancel`, as 7.7b builds them.** Design, written before the build and
+    corrected by its design review (DeepSeek, job ed9dd8ed, which constructed today's cancel
+    and queue cases against the real code).
+    - *The turn describes the queue handover and nothing else.* The live record gains
+      `_turn`: `pending` from `submit` (whether or not `submit` admitted the job), `waiting`
+      while a `wait_turn` call is inside its loop, `granted` when that call hands the session
+      over, `ended` when the job left without one. `wait_turn` is the only writer of
+      `waiting` and `granted`, and the one settle the only writer of `ended`. `jobs.in_queue`
+      reads the turn where it read the front's task (`queued`, not admitted, turn `pending`
+      or `waiting`), and `wait_through_queue` waits on the admission and the settle alone.
+      `Job._task` goes: the front keeps its tasks in a table of its own, keyed by job id.
+    - *Whether a job has a session is read from its status, as today.* `run_job` sets
+      `running` before its first suspension (`runner.py:345-348`), so `queued` means no line
+      of `run_job` has run and `running` means a session the front can stop. The first draft
+      read this from the turn, and the review reproduced two states where that is wrong: a
+      job admitted by `submit` whose task has not taken its first step, and a job that is
+      done while its `finally` still finishes the worktree.
+    - *`wait_turn(job_id)`*, async, answers `{"turn": "granted"}` or `{"turn": "ended"}`. For
+      a job `submit` admitted it answers `granted` without a suspension. Otherwise the call
+      is today's `admit_or_wait` loop, moved whole. A call for a job whose turn is not
       `pending` is refused. The resolution a wake diverted to is kept on the live record,
       where the front reads it until 7.7c makes it the grant. A cancelled call ends the turn
       as today: `cancelled while queued` in the row when a cancel was asked, and otherwise
       the in-memory `server exited while queued` with the row left for the stale-owner rule.
-    - *`cancel(job_id)`*, async with no suspension before its writes, answers
-      `{"session": <bool>}` or today's unknown and foreign replies. It marks the cancel as
-      asked; a job whose turn is not `granted` has no session, so it is dropped there and
-      then (this covers both of `cancel_job`'s drops today, the queued job and the admitted
-      job whose task never took its first step). `session` tells the front whether it has a
-      session to stop. The front then cancels its own task and waits for the outcome with
-      `wait` in its one-job form, which holds for the settle as `cancel_job` does today; the
-      `note` about a job that had not settled is the front's, from that entry. Two calls for
-      one tool, because in step 2 they are two different things: asking the hub to cancel,
-      and the runner stopping its session.
-    - *`turn_over(job_id)`*, a plain call the front makes from its task's done callback, for
-      every job. It wakes the queue (today's `dispatch.notify()` in the task's `finally`;
-      7.9's `finish` takes that over). And it is the net under "the front owes every pending
-      job a `wait_turn` or a `cancel`": a turn still `pending` or `waiting` when the front's
-      task is gone ends as a cancelled `wait_turn` would. Deliberate change: a task cancelled
-      before its first step by anything but `cancel_job` (the loop closing) settles the job
-      in memory as `server exited while queued`, where today it stayed `queued` with a dead
-      task. Step 2 replaces the callback with the hub noticing that the runner's session is
-      gone.
+      The front goes from the answer into `run_job` with no suspension between.
+    - *`cancel(job_id)`*, async with no suspension anywhere in it, answers `{"session":
+      <bool>}` or today's unknown and foreign replies. It marks the cancel as asked. A job
+      still `queued` and not settled is dropped there and then, through the one settle (this
+      is both of `cancel_job`'s drops today). `session` is true only for a job whose status
+      is `running`: a done job in its teardown answers false, and its task is left alone.
+      The tool stays one coroutine: `cancel`, then with no suspension between the front
+      cancels its own task when `session` is true, then `wait` in its one-job form with a
+      cap of 0 and the settle hold, as `cancel_job` waits today; the `note` about a job that
+      had not settled is the front's, from that entry. Two acts because in step 2 they are
+      two things, asking the hub and stopping the session. Step 2 opens a window between
+      them that step 1 does not have (a tool call lost after the first leaves the cancel
+      marked and the session running); that is step 2's to close, by the hub telling the
+      runner.
+    - *`turn_over(job_id)`*, a plain call that never raises, made by the front from its
+      task's done callback for every job. It wakes the queue (today's `dispatch.notify()` in
+      the task's `finally`; 7.9's `finish` takes that over). And it is the net for a task
+      that is gone while its job is still `queued` and not settled, whatever the turn says:
+      the job ends as a cancelled `wait_turn` would. A callback and not a `finally`, because
+      a task cancelled before its first step runs no line of its coroutine. Deliberate
+      changes: such a task, cancelled by anything but `cancel_job` (the loop closing),
+      settles its job in memory as `server exited while queued` where today the job stayed
+      `queued` with a dead task; and the queue wakes for it, where today nothing did. Step 2
+      replaces the callback with the hub noticing that the runner's session is gone.
     - *One settle.* A function in `hub/settle.py` is the one place a queue-side path marks
-      the live record over: it writes the transcript row where today's path does, ends a
-      turn that was not granted, and sets the event the waits hold on. `end_queued`,
-      `_settle_from_row`, the cancelled `wait_turn`, and `submit`'s lost-race drop call it.
-      Which of them write a transcript row does not change (today two do and two do not);
-      the session's own settle joins in 7.9.
+      the live record over: it ends a turn that was not granted and sets the event the waits
+      hold on, and it writes the transcript row when its caller says so (today
+      `end_queued` and `_settle_from_row` write one; the cancelled wait and `submit`'s
+      lost-race drop do not, and that does not change). Every queue-side path reaches it:
+      `end_queued` (so also `cancel`'s drop and `turn_over`'s), `_settle_from_row`, the
+      cancelled `wait_turn`, the lost-race drop. The session's own settle in `run_job` joins
+      in 7.9.
     - *Left for 7.10.* Calibration still waits through `server._wait_admitted` and
-      `store.wait`; its acts are cut by 7.10's design note.
+      `store.wait`. It reaches the task only through `in_queue`, and one of its tests builds
+      a job with a task by hand; that pin moves to the turn.
     - *An error inside `wait_turn`'s loop* outside the wake it already retries drops the job
       with the error's words, where today it would have ended the task and left the job
       `queued`.
