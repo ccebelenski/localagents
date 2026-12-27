@@ -363,6 +363,28 @@ against the lines it cites and changes or sharpens the tables above.
     - *An error inside `wait_turn`'s loop* outside the wake it already retries drops the job
       with the error's words, where today it would have ended the task and left the job
       `queued`.
+    - *Settled by the build and its reviews (2026-12-27).* `cancel` also stops the waiting
+      `wait_turn` call where it stands, through a handle the hub keeps on the live record:
+      without it a wake suspended in a probe went on to admit the job just dropped. In one
+      process that call is the front's task; in step 2 it is the hub's own. A wake checks
+      for a settled job after each of its own suspensions and stops there, and `wait_turn`
+      answers `ended` for a settled job whatever its wake returned, so a stop that is
+      swallowed (a probe deadline expiring in the same loop turn as the cancel) still ends
+      without a session. The admitted event is set after the ticket's write commits, never
+      before: `wait_turn` grants on the event with no wake, and the loop's wake is what
+      repeats a mark that failed. That repair wake asks the admission again under its lock,
+      because the entry it read is older than its probes.
+      Named consequences, the same before this story unless said: a mark that fails at
+      `submit` costs the job up to one queue poll (30 s) before it runs; with `admit="now"`
+      it drops a job that had won its session, in the words of a race that did not happen;
+      a job dropped during its repair wake is told so one poll later; a job settled by
+      `turn_over`'s net keeps its `queued` row and entry until the tick repairs them
+      (10 s); a queued job with no task holds a wait that counts from admission open (only
+      hand-built test jobs have that shape, and this one is new). Writing the ticket's
+      `admitted` inside the admission's own transaction would remove the first three, and
+      is 7.7c's to weigh. `queue.py` reads "the job is live" from the row's status in two
+      statements beside the terminal tuple in `jobs.py`; they agree, and 7.11 gives the
+      fact one owner or says why not.
 
 ## Single owners
 
