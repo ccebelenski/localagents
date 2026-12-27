@@ -219,6 +219,23 @@ against the lines it cites and changes or sharpens the tables above.
    The relay's port (`server.py:983`) is the hub's own fact, not one of `open_session`'s. The
    size limit of a diff is set in 7.9 and reported. Calibration's run lock has a third pid
    reading (`calibrate.py:714`); it guards a lock file, not a session, and stays.
+10. **Until 7.8 the hub's live record is the `Job` object.** The review's strongest argument
+    against the design: the live job is one mutable object that the session writes
+    (`harnesses/claude_code.py:154`, `runner.py:346-348`) and every wait, cancel and admission
+    rule reads (`jobs.py:117-118`, `:161-166`), so an act that returns only data has nothing to
+    hand `run_job` (`runner.py:322` takes a `Job`) before `report` exists. That is true, and it
+    is why the stories run as a strangler and not a cut. From 7.4 to 7.7 each act's arguments
+    and returns are data, the hub keeps the `Job` as its own live record, and the job side
+    reaches that object through ONE named transitional accessor on the hub. The boundary test
+    lists every use of the accessor beside the imports; 7.8 and 7.9 remove the uses and 7.9
+    deletes the accessor. The data-only wrapper (boundary test, part 3) wraps the acts from the
+    story that adds each one; the accessor is the one thing it does not wrap.
+11. **The record builder reads the live record for a live job.** Story 7.3 found that a row
+    cannot stand in for memory: a failed row write is swallowed (`jobs.py`, `_row_update`), and
+    in `run_job`'s finally the status is terminal in memory before the row says so
+    (`runner.py:395-427`). So there is one builder, `derive.summary_from_row`, fed either by a
+    stored row or by the live job's own mapping of the same columns (`Job.row_mapping`), and
+    the same mapping writes the row.
 
 ## Single owners
 
@@ -227,7 +244,7 @@ against the lines it cites and changes or sharpens the tables above.
 | a session's liveness, and the 60-second window | three rules (`status.py:269-274`, `jobs.py:695-698`, `queue.py:49`) and four copies of the number (`jobs.py:103`, `status.py:29` and literals at `:272`, `:327`, `monitor/read.py:26`) | one small module the status line can import; the two pid readings (lenient and strict) stay as named functions there until step 2 removes pids |
 | an endpoint's occupancy and its waiting entries | `queue.py:65-70`, `:172-198`; restated at `status.py:211-233` and `dispatch.py:241-262` | the same module's SQL fragments, imported by all three |
 | a job's elapsed time | seven copies (`server.py:304`, `:412`, `:593`, `:1283`; `jobs.py:459`; `derive.py:815`; `status.py:403`) | one function |
-| the job record | `Job.summary` and `derive.summary_from_row`, held equal by `tests/test_summary_db.py:196` | one builder, from the row |
+| the job record | `Job.summary` and `derive.summary_from_row`, held equal by `tests/test_summary_db.py:196` | one builder, fed by the row or by the live record's mapping of the same columns (design review, 11) |
 | a job's log directory | made at `jobs.py:589`, re-derived at `derive.py:791` and `server.py:1460` | the hub's path helper; the record still shows it |
 
 ## Deliberate changes
