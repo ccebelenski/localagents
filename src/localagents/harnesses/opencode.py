@@ -35,7 +35,6 @@ from typing import Any
 
 from ..derive import activity_line
 from ..jobs import Job, state_dir
-from ..registry import Resolution
 from . import SessionSpec, opencode_policy, policy
 from .opencode_tools import VOCABULARY
 
@@ -64,12 +63,12 @@ def data_dirs() -> tuple[Path, Path]:
     return data, state
 
 
-def config(job: Job, res: Resolution, spec: SessionSpec, pol: policy.Policy, t: opencode_policy.Translation,
+def config(job: Job, spec: SessionSpec, pol: policy.Policy, t: opencode_policy.Translation,
            instructions: list[str]) -> dict[str, Any]:
-    """The job's whole OpenCode configuration: the provider at the shim, the model's window, the
+    """The job's whole OpenCode configuration: the provider at the relay, the model's window, the
     translated policy (opencode_policy.py: permissions, plugins switched off, MCP servers) and
-    the instruction files."""
-    context = res.context or DEFAULT_CONTEXT
+    the instruction files. Window and served id come from the job's spec (the grant, 7.7c)."""
+    context = spec.context or DEFAULT_CONTEXT
     output = max(8192, min(32768, context // 8))
     cfg: dict[str, Any] = {
         "$schema": "https://opencode.ai/config.json",
@@ -80,9 +79,9 @@ def config(job: Job, res: Resolution, spec: SessionSpec, pol: policy.Policy, t: 
             "name": "localagents",
             "package": "@opencode/ai/providers/openai-compatible",
             # the shim's OpenAI version; the real api_key is swapped in there, never handed here
-            "settings": {"baseURL": spec.shim_base_url + "/v1", "apiKey": "local", "headerTimeout": 900000},
+            "settings": {"baseURL": spec.relay_url + "/v1", "apiKey": "local", "headerTimeout": 900000},
             "models": {MODEL_KEY: {
-                "modelID": res.served_model,
+                "modelID": spec.served_model,
                 "capabilities": {"tools": True, "input": ["text"], "output": ["text"]},
                 "limit": {"context": context, "output": output},
             }},
@@ -240,13 +239,13 @@ async def _kill(proc: asyncio.subprocess.Process) -> None:
         await proc.wait()
 
 
-async def run(job: Job, res: Resolution, spec: SessionSpec) -> None:
+async def run(job: Job, spec: SessionSpec) -> None:
     """Run the job's OpenCode session to its end; the caller (runner.run_job) owns the clock, the
     status and the finish. A cancel (a timeout, cancel_job) ends the process group."""
     exe = shutil.which("opencode")
     if exe is None:
         raise RuntimeError("opencode is not on PATH")
-    pol = policy.resolve(spec)
+    pol = spec.policy  # resolved at submit (hub/grant.py); the refusal check ran there too
     t = opencode_policy.translate(pol, job.run_cwd)
     if t.refused:  # start_job refuses these before the job exists; a guard, never reached
         raise RuntimeError("the opencode harness cannot honour: " + "; ".join(t.refused))
@@ -260,7 +259,7 @@ async def run(job: Job, res: Resolution, spec: SessionSpec) -> None:
         f.write_text(appended + "\n")
         instructions.append(str(f))
     steps = pol.max_turns
-    (home / "opencode" / "opencode.json").write_text(json.dumps(config(job, res, spec, pol, t, instructions), indent=1))
+    (home / "opencode" / "opencode.json").write_text(json.dumps(config(job, spec, pol, t, instructions), indent=1))
     argv = [exe, "run", "--standalone", "--format", "json", "--auto", "--archived",
             "--model", f"{PROVIDER}/{MODEL_KEY}", "--agent", "job", "--title", f"localagents {job.id[:8]}"]
     if spec.resume_session:

@@ -145,23 +145,33 @@ def _res(env=None):
     return Resolution.make(ep, "served-model", {"up": True, "models": ["served-model"]})
 
 
+def _spec(defaults, env=None, background=False):
+    """The spec build_env takes since 7.7c: the grant built through the hub's own builders
+    (tests/grants.py), then read the way run_job reads it."""
+    from localagents.harnesses import SessionSpec
+    from grants import make_grant
+
+    return SessionSpec.from_grant(make_grant(
+        defaults, _res(env), background_tasks=background, relay_url="http://127.0.0.1:1/job/x"))
+
+
 def test_build_env_foreground_by_default():
-    env = claude_code.build_env(_res(), "http://127.0.0.1:1/job/x", Defaults(), False)
+    env = claude_code.build_env(_spec(Defaults()))
     assert env["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"] == "1"
     assert env["BASH_DEFAULT_TIMEOUT_MS"] == "600000" and env["BASH_MAX_TIMEOUT_MS"] == "1800000"
     d = Defaults(bash_timeout_s=30, bash_max_timeout_s=90)
-    env = claude_code.build_env(_res(), "http://127.0.0.1:1/job/x", d, False)
+    env = claude_code.build_env(_spec(d))
     assert env["BASH_DEFAULT_TIMEOUT_MS"] == "30000" and env["BASH_MAX_TIMEOUT_MS"] == "90000"
 
 
 def test_build_env_with_background_tasks_sets_none_of_it():
-    env = claude_code.build_env(_res(), "http://127.0.0.1:1/job/x", Defaults(), True)
+    env = claude_code.build_env(_spec(Defaults(), background=True))
     assert not set(FOREGROUND_ENV) & set(env), env
 
 
 def test_build_env_the_endpoint_env_wins_over_the_foreground_keys():
     over = {"CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "0", "BASH_MAX_TIMEOUT_MS": "5000"}
-    env = claude_code.build_env(_res(over), "http://127.0.0.1:1/job/x", Defaults(), False)
+    env = claude_code.build_env(_spec(Defaults(), env=over))
     assert env["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"] == "0" and env["BASH_MAX_TIMEOUT_MS"] == "5000"
     assert env["BASH_DEFAULT_TIMEOUT_MS"] == "600000"  # what the endpoint did not name stays
 

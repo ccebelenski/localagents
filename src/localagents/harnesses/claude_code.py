@@ -34,8 +34,7 @@ from claude_agent_sdk import (
 from ..derive import activity_line, background_tasks_named, held_open, held_open_line
 from .claude_code_tools import VOCABULARY
 from ..jobs import Job
-from ..registry import Defaults, Resolution
-from . import SessionSpec, policy
+from . import SessionSpec
 
 NAME = "claude-code"
 
@@ -54,13 +53,13 @@ FOREGROUND_NOTE = (
 )
 
 
-def build_env(res: Resolution, base_url: str, defaults: Defaults, background_tasks: bool) -> dict[str, str]:
-    """The session's whole environment. ``background_tasks`` is the job's resolved value
-    (run_job resolves it); false adds the foreground switch and raises the Bash timeouts. The
-    endpoint's own ``env:`` is applied last and wins over all of it."""
-    m = res.served_model
+def build_env(spec: SessionSpec) -> dict[str, str]:
+    """The session's whole environment, read from the job's spec (the grant, 7.7c): false
+    ``policy.background`` adds the foreground switch and raises the Bash timeouts. The
+    endpoint's own ``env:`` map is applied last and wins over all of it."""
+    m = spec.served_model
     env = {
-        "ANTHROPIC_BASE_URL": base_url,
+        "ANTHROPIC_BASE_URL": spec.relay_url,
         "ANTHROPIC_AUTH_TOKEN": "local",
         "ANTHROPIC_API_KEY": "local",
         "ANTHROPIC_MODEL": m,
@@ -75,35 +74,35 @@ def build_env(res: Resolution, base_url: str, defaults: Defaults, background_tas
         "DISABLE_AUTOUPDATER": "1",
         "DISABLE_ERROR_REPORTING": "1",
     }
-    if res.context:
+    if spec.context:
         # Claude Code assumes a 200k window for models it does not recognise; tell it the real one
         # so usage-driven auto-compact fires before the backend rejects the prompt. Its compact
         # threshold is window - max_output_tokens (32k default), so shrink the output budget on
         # small windows or the threshold would sit at ~0. Floor of 8k: the compact summary itself
         # runs ~7k output tokens. Below ~100k the session still thrashes (20k fixed prompt +
         # summary + re-attached files refill the window) — that is a model-hosting limit.
-        env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] = str(res.context)
-        if res.context < 128000:
-            env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = str(max(8192, res.context // 8))
-    if not background_tasks:
+        env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] = str(spec.context)
+        if spec.context < 128000:
+            env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = str(max(8192, spec.context // 8))
+    if not spec.policy.background:
         # documented: removes run_in_background from Bash/PowerShell/subagents and stops the
         # automatic backgrounding of timed-out shell commands; a foreground command is then
         # killed at its timeout, so the default and the ceiling a model may ask for are raised
         env["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"] = "1"
-        env["BASH_DEFAULT_TIMEOUT_MS"] = str(defaults.bash_timeout_s * 1000)
-        env["BASH_MAX_TIMEOUT_MS"] = str(defaults.bash_max_timeout_s * 1000)
-    env.update(res.endpoint.env)  # last: the endpoint's own env wins
+        env["BASH_DEFAULT_TIMEOUT_MS"] = str(spec.bash_timeout_s * 1000)
+        env["BASH_MAX_TIMEOUT_MS"] = str(spec.bash_max_timeout_s * 1000)
+    env.update(spec.env)  # last: the endpoint's own env wins
     return env
 
 
-async def run(job: Job, res: Resolution, spec: SessionSpec) -> None:
+async def run(job: Job, spec: SessionSpec) -> None:
     """Run the job's session to its end: the SDK's ``query`` with the options below, every
     message applied to the job as it arrives. The caller (runner.run_job) owns the clock, the
     status and the finish; this raises what the SDK raises."""
-    # Epic 6.8: the settings read once (harnesses/policy.py) in the vocabulary Claude Code takes
-    # as it is; this module adds only what is its own (the foreground rule, the env, the preset)
-    pol = policy.resolve(spec)
-    d = spec.defaults
+    # Epic 6.8: the settings, read once at submit (hub/grant.py over harnesses/policy.py) in the
+    # vocabulary Claude Code takes as it is (6.8); this module adds only what is its own (the
+    # foreground rule, the env, the preset)
+    pol = spec.policy
     foreground = () if pol.background else (FOREGROUND_NOTE,)
     append = "\n\n".join(s for s in (pol.config_append, *foreground, pol.caller_append) if s)
     disallowed = list(pol.disallowed_tools)
@@ -117,8 +116,8 @@ async def run(job: Job, res: Resolution, spec: SessionSpec) -> None:
     if pol.effort is not None:
         levers["effort"] = pol.effort
     opts = ClaudeAgentOptions(
-        model=res.served_model,
-        env=build_env(res, spec.shim_base_url, d, pol.background),
+        model=spec.served_model,
+        env=build_env(spec),
         cwd=job.run_cwd,
         permission_mode=pol.permission_mode,  # type: ignore[arg-type]
         allowed_tools=list(pol.allowed_tools),

@@ -22,6 +22,7 @@ from localagents.registry import Defaults, Endpoint, Registry, Resolution
 from localagents.router import definitions, feedback, scorecard
 from localagents.router.decision import BriefScores
 from localagents.harnesses import claude_code
+from grants import make_grant
 
 
 # --- helpers ---------------------------------------------------------------------------------
@@ -359,16 +360,14 @@ def test_on_finish_failure_never_fails_the_job(conn, tmp_path, monkeypatch):
     monkeypatch.setattr(claude_code, "query", fake_query)
     monkeypatch.setattr(feedback, "_on_finish", boom)
     ep = Endpoint(name="e", base_url="http://e:8080", backend="llama.cpp")
-    reg = Registry(path=None, endpoints={"e": ep}, defaults=Defaults(job_retention_days=0),
-                   raw={}, local={})
+    res = Resolution(ep, "served-model")
     store = JobStore()
     sj = store.new(task="t", model="served-model", endpoint="e", base_url="http://e:8080",
                    cwd=str(tmp_path), run_cwd=str(tmp_path), isolation="none",
                    backend="llama.cpp", host="e")
     asyncio.run(runner.run_job(
-        sj, reg, Resolution(ep, "served-model"), permission_mode=None, max_turns=None,
-        allowed_tools=None, system_prompt_append=None, resume_session=None, timeout_s=10,
-        shim_base_url="http://127.0.0.1:1/job/x"))
+        sj, make_grant(Defaults(job_retention_days=0), res, timeout_s=10,
+                       relay_url="http://127.0.0.1:1/job/x"), res=res))
     assert sj.status == "failed" and sj.error == "session ended without a result message"
     row = store.conn.execute("SELECT status, error FROM jobs WHERE id = ?", (sj.id,)).fetchone()
     assert (row["status"], row["error"]) == ("failed", "session ended without a result message")

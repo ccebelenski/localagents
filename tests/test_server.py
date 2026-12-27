@@ -9,6 +9,7 @@ import pytest
 from localagents import jobs, server
 from localagents.registry import Defaults, Endpoint, Registry
 from localagents.harnesses import claude_code
+from localagents.hub import submit as hub_submit  # 7.7c: the relay port's record lives here now
 from localagents.hub import tick as hub_tick, waits  # story 7.4b: the wait machinery moved
 # behind the hub; story 7.5: one tick of the sampler's work did too (t/PINS-7.5.md)
 
@@ -436,10 +437,10 @@ def test_shim_port_write_failure_cannot_orphan_a_queued_job(reg, monkeypatch):
     assert out["error"] is None and out["status"] == "queued"  # a job record, not a refusal
     job = server.store.get(out["id"])
     assert server._tasks[job.id] is not None and started == [job.id]
-    assert server._shim_port_recorded is False  # not recorded: the next call tries again
+    assert hub_submit._shim_port_recorded is False  # not recorded: the next call tries again
     monkeypatch.setattr(server.store, "describe_server", real)
     asyncio.run(go())
-    assert server._shim_port_recorded is True
+    assert hub_submit._shim_port_recorded is True
     row = server.store.conn.execute("SELECT shim_port FROM mcp_servers WHERE id = ?", (server.store.server_id,)).fetchone()
     assert row["shim_port"] == 4242
 
@@ -479,7 +480,7 @@ def test_nothing_between_new_and_the_task_can_orphan_a_job(reg, monkeypatch, cap
     assert out["status"] == "queued"
     job = server.store.get(out["id"])
     assert server._tasks[job.id] is not None and started == [job.id]
-    assert server._shim_port_recorded is False
+    assert hub_submit._shim_port_recorded is False
     assert "shim_port" in capsys.readouterr().err
 
 

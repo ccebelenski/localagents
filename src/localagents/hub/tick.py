@@ -11,12 +11,13 @@ through the hub (the boundary test, 1)."""
 
 from __future__ import annotations
 
+import asyncio
 import sqlite3
 import sys
 import time
 
 from .. import db, status
-from ..jobs import JobStore
+from ..jobs import JobStore, prune
 from ..registry import Registry
 from ..router import dispatch
 from ..router import queue as router_queue
@@ -25,6 +26,10 @@ from ..router.capacity import from_probe, prior_curve
 # the tick's period, moved with it from server.py (server's beat loop imports the name, and
 # the smoke suite patches it on the server module for the smoke's own heartbeat loop)
 LOAD_SAMPLE_S = 10.0
+# Retention is counted in days, so the sweep of the job directories runs on the first tick and
+# then once in this many seconds, never on every tick: it lists and stats every job directory.
+PRUNE_EVERY_S = 3600.0
+_pruned_at: float | None = None  # time.monotonic() of the last sweep that was started
 
 
 async def tick_once(store: JobStore, reg: Registry) -> None:
@@ -59,6 +64,25 @@ async def tick_once(store: JobStore, reg: Registry) -> None:
         store.record_endpoint_load(loads)
     await dispatch.stall_scan(store, store.conn, reg, time.time())
     _repair_settled_drops(store)
+    await _prune_if_due(reg)
+
+
+async def _prune_if_due(reg: Registry) -> None:
+    """Retention (spec design review 5): the job-directory prune came here in 7.7c, where
+    run_job's finally did it after every job (it read the config, which the job side may no
+    longer). The same tolerance as at startup: directories that cannot be read cost the
+    prune, never the tick (and the loop swallows whatever else a prune may raise). The time
+    is taken before the sweep, so a sweep that fails is tried again in an hour, not at
+    every tick."""
+    global _pruned_at
+    now = time.monotonic()
+    if _pruned_at is not None and now - _pruned_at < PRUNE_EVERY_S:
+        return
+    _pruned_at = now
+    try:
+        await asyncio.to_thread(prune, reg.defaults.job_retention_days)
+    except OSError:
+        pass
 
 
 def _load_sample(store: JobStore, ep, probe: dict, served_ids: list[str], endpoint_id: int | None) -> str:

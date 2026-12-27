@@ -36,9 +36,11 @@ FORBIDDEN = ("sqlite3", "localagents.db", "localagents.derive", "localagents.job
 
 # Today's violations, by file. Delete an entry when its import goes; never add one.
 KNOWN: dict[str, set[str]] = {
-    "harnesses/__init__.py": {"localagents.registry"},
-    "harnesses/claude_code.py": {"localagents.derive", "localagents.jobs", "localagents.registry"},
-    "harnesses/opencode.py": {"localagents.derive", "localagents.jobs", "localagents.registry"},
+    # story 7.7c: the grant reached the harnesses (SessionSpec.from_grant), so their imports of
+    # the config went: harnesses/__init__.py violates nothing now and left the list, and
+    # claude_code.py and opencode.py keep only what the session itself still reads
+    "harnesses/claude_code.py": {"localagents.derive", "localagents.jobs"},
+    "harnesses/opencode.py": {"localagents.derive", "localagents.jobs"},
     "runner.py": {"localagents.derive", "localagents.jobs", "localagents.registry",
                   "localagents.router.feedback"},
     # story 7.7b: the queue handover moved behind the hub (wait_turn, cancel, turn_over), so

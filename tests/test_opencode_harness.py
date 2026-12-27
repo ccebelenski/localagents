@@ -129,13 +129,15 @@ def test_the_generated_config_and_environment(tmp_path, monkeypatch):
     monkeypatch.setenv("OPENCODE_SESSION_ID", "ses_parent")
     ep = Endpoint(name="e", base_url="http://e:8080", backend="llama.cpp")
     res = Resolution(endpoint=ep, served_model="org/model:Q4", context=212992)
-    spec = SessionSpec(defaults=Defaults(max_turns=60), shim_base_url="http://127.0.0.1:9/job/j", background=True)
+    from grants import make_grant
+    spec = SessionSpec.from_grant(make_grant(Defaults(max_turns=60), res, background_tasks=True,
+                                             relay_url="http://127.0.0.1:9/job/j"))
     job = jobs.Job(id="j", task="t", model="m", endpoint="e", base_url="b", cwd=str(tmp_path), run_cwd=str(tmp_path),
                    isolation="none", log_dir=str(tmp_path))
-    from localagents.harnesses import opencode_policy, policy
+    from localagents.harnesses import opencode_policy
 
-    pol = policy.resolve(spec)
-    cfg = oc.config(job, res, spec, pol, opencode_policy.translate(pol), ["/x/CLAUDE.md"])
+    pol = spec.policy
+    cfg = oc.config(job, spec, pol, opencode_policy.translate(pol), ["/x/CLAUDE.md"])
     prov = cfg["providers"]["localagents"]
     assert prov["settings"]["baseURL"] == "http://127.0.0.1:9/job/j/v1" and prov["settings"]["apiKey"] == "local"
     model = prov["models"]["job"]

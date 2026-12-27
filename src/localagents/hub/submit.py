@@ -9,15 +9,17 @@ freely; the job side reaches it only through the hub (the boundary test, 1).
 
 A refusal is the exact dict ``JobRefused`` carried before this moved; ``server.start_job``
 re-raises the act's reply as one, so its callers (``run_agent``, calibration) see the same
-exception and the same reply dicts. A start answers ``{"id", "admitted", "run"}`` — ``run``
-is the keyword set ``_queue_then_run`` hands ``run_job``, as data and without the relay URL,
-which the front adds. Story 7.7a step 3 adds the resume preamble here; until then the four
-resume carriers arrive as request keys the front resolved.
+exception and the same reply dicts. A start answers ``{"id", "admitted"}`` since 7.7c — the
+session's settings are no longer the front's to carry: they are resolved here once (hub/grant.py)
+onto the live record, and ``wait_turn`` hands the front the grant built on them. The resume
+preamble arrived here in 7.7a step 3.
 
 The rule from ``start_job``'s comments survives the move in one piece: nothing between the
 job's record and its task may raise — a job without its task stays ``queued`` for good (review
-of 1.7, finding 4). Everything that can raise runs before ``new_job``; everything after it is
-guarded here (first admission, lost-race drop) or in the front (the relay port's record)."""
+of 1.7, finding 4). The relay port's record came here in 7.7c because it is a step of that
+window that can fail: guarded here the same way it was guarded there — a line, never a lost
+task. Everything that can raise runs before ``new_job``; everything after it is guarded here
+(first admission, lost-race drop, the relay port's record)."""
 
 from __future__ import annotations
 
@@ -39,8 +41,14 @@ from ..registry import ModelUnavailable, Registry
 from ..router import dispatch
 from ..router import queue as router_queue
 from ..router.decision import BriefUnresolved, DecisionUnavailable
+from . import grant
 from .core import _database_error, foreign_or_unknown
 from .settle import settle
+
+# 7.7c: the relay port's record moved here with the act (from server.start_job). The port is the
+# process's, not the job's, so the flag is the module's — same lifecycle as the global it
+# replaced — and conftest resets it per test the way it reset the front's.
+_shim_port_recorded = False
 
 
 class _Refused(Exception):
@@ -122,6 +130,17 @@ async def _submit(store: JobStore, reg_of: Callable[[], Registry],
         # callable cannot start jobs (only the read acts make sense for one)
         raise RuntimeError("this Hub was given no shim_of; the relay lives in server.py")
 
+    # One config load per act (7.7c): the resume's router-name rule and the decision below read
+    # the same object. A load that raises is not remembered: the resume site still leaves
+    # `named = None` there, and the decision site loads again and raises what it raises today,
+    # at the same point in the order of refusals.
+    loaded: list[Registry] = []
+
+    def reg_once() -> Registry:
+        if not loaded:
+            loaded.append(reg_of())
+        return loaded[0]
+
     task = request["task"]
     brief = request.get("brief")
     model = request.get("model")
@@ -179,8 +198,9 @@ async def _submit(store: JobStore, reg_of: Callable[[], Registry],
             raise _Refused({"error": "bad_argument", "message": f"job {resume_job} has no session to resume"})
         resume_session = prev.session_id
         # the resumed session runs as its first run did unless the call says otherwise (None:
-        # the first run never reached run_job, which resolves it: the config's then). These
-        # three ride no column (spec design review, 2): the live record is their one owner.
+        # the earlier record predates 7.7c's resolving at submit and had no resolved value to
+        # carry: the config's then). These three ride no column (spec design review, 2): the
+        # live record is their one owner.
         if background_tasks is None:
             background_tasks = prev._background_tasks
         if effort is None:
@@ -208,8 +228,8 @@ async def _submit(store: JobStore, reg_of: Callable[[], Registry],
         # design §4: the session's prefix cache lives on the row that ran it, so a router name
         # passed as model is ignored and the job resumes on that row, its ticket copied
         try:
-            named = reg_of().endpoints.get(model) if model else None
-        except Exception:  # noqa: BLE001 -- a config start_job will read again and answer
+            named = reg_once().endpoints.get(model) if model else None
+        except Exception:  # noqa: BLE001 -- a config the decision below will read again and answer
             named = None
         if named is not None and named.is_router:
             model = None
@@ -231,28 +251,37 @@ async def _submit(store: JobStore, reg_of: Callable[[], Registry],
     if sampling is not None and (bad_sampling := sampler.check(sampling, allow_none=True)):
         raise _bad("; ".join(bad_sampling))
 
-    reg = reg_of()
+    reg = reg_once()
     defaults = reg.defaults  # the 6.8 review: the check and the job read one config, not two
+    # Story 7.7c: the session's settings resolved once, here — after the argument checks, before
+    # the job exists — for every harness, through the one resolver (hub/grant.py over
+    # harnesses/policy.py). The result rides the live record and wait_turn hands it to the front
+    # as the grant; run_job and the harnesses read nothing of the config. A mcp_servers argument
+    # that is no mapping is refused here in words, where it used to fail the job inside its
+    # session (dict() in the resolver would raise): the job is never recorded.
+    if mcp_servers is not None and not isinstance(mcp_servers, dict):
+        raise _bad("mcp_servers must be a mapping of server name to its configuration")
+    session = grant.session_settings(
+        defaults, background_tasks=background_tasks, timeout_s=timeout_s,
+        resume_session=resume_session, permission_mode=permission_mode, max_turns=max_turns,
+        allowed_tools=allowed_tools, system_prompt_append=system_prompt_append,
+        mcp_servers=mcp_servers, thinking=thinking, effort=effort,
+        strict_mcp_config=strict_mcp_config, setting_sources=setting_sources)
     if (harness or defaults.harness) == "opencode":
         # Epic 6.8: the job's policy in OpenCode's terms; a setting with no equivalent is refused
-        # here, before the job exists, never dropped (harnesses/opencode_policy.py). The refusing
-        # part is pure — checked in 7.7a: policy.resolve reads only the config object it was
-        # given, and translate(run_cwd=None) skips instruction_files, the one reader of the file
-        # system and git (opencode_policy.py:129).
-        from ..harnesses import SessionSpec, opencode_policy, policy
+        # here, before the job exists, never dropped (harnesses/opencode_policy.py). Since 7.7c
+        # the check reads the SAME resolved policy the job runs on (the data form of the session
+        # settings above, policy.from_data). The refusing part is pure — checked in 7.7a:
+        # translate(run_cwd=None) skips instruction_files, the one reader of the file system and
+        # git (opencode_policy.py:129).
+        from ..harnesses import opencode_policy, policy
 
-        def spec(**caller: Any) -> SessionSpec:
-            return SessionSpec(defaults=defaults, shim_base_url="", background=(
-                defaults.background_tasks if background_tasks is None else background_tasks), **caller)
-
-        refused = opencode_policy.translate(policy.resolve(spec(
-            permission_mode=permission_mode, max_turns=max_turns, allowed_tools=allowed_tools,
-            system_prompt_append=system_prompt_append, mcp_servers=mcp_servers, thinking=thinking,
-            effort=effort, strict_mcp_config=strict_mcp_config, setting_sources=setting_sources))).refused
+        refused = opencode_policy.translate(policy.from_data(session["policy"])).refused
         if refused:
             # a refusal the config's defaults alone produce says so (the 6.8 review: an
             # untranslatable value in models.yaml refused every job with no hint it was the config)
-            from_config = set(opencode_policy.translate(policy.resolve(spec())).refused)
+            from_config = set(opencode_policy.translate(policy.resolve(
+                defaults, background=session["policy"]["background"])).refused)
             raise _bad("the opencode harness cannot honour: " + "; ".join(
                 r + (" (from the config's defaults in models.yaml)" if r in from_config else "") for r in refused))
     avoided = None
@@ -381,6 +410,12 @@ async def _submit(store: JobStore, reg_of: Callable[[], Registry],
     job._route = routed
     job._resolution = res
     job._registry = reg
+    # story 7.7c: the session's resolved settings (the grant's submit-time part) and the
+    # resolved background ride the live record from here — where run_job set the latter as its
+    # first act until this story. A resume of this job inherits the mode its caller asked for
+    # even if it never reaches a session.
+    job._session = session
+    job._background_tasks = session["policy"]["background"]
     # Nothing between new() and create_task may raise: each step below is guarded, and a failed
     # first admission leaves the job to its task's loop, never without a task.
     admitted = admit == "force"
@@ -418,17 +453,21 @@ async def _submit(store: JobStore, reg_of: Callable[[], Registry],
     if levers:
         job.levers = levers
     job._sampling_call = sampling
-    return {"id": job.id, "admitted": admitted, "run": {
-        "permission_mode": permission_mode,
-        "max_turns": max_turns,
-        "allowed_tools": allowed_tools,
-        "system_prompt_append": system_prompt_append,
-        "resume_session": resume_session,
-        "timeout_s": timeout_s,
-        "mcp_servers": mcp_servers or {},
-        "thinking": thinking,
-        "effort": effort,
-        "strict_mcp_config": strict_mcp_config,
-        "setting_sources": setting_sources,
-        "background_tasks": background_tasks,
-    }}
+    # the relay's port, once per process (7.7c: moved from server.start_job with the same guard
+    # and the same line on failure — the port is the process's, not the job's). It lands here,
+    # after the job exists and after the lost-race drop: a refused call records no port, exactly
+    # as a refused reply used to reach start_job's JobRefused before its port block. The flag is
+    # set only on success: a dropped write is retried by the next job.
+    global _shim_port_recorded
+    relay = shim_of()
+    if not _shim_port_recorded and relay.port:
+        # the write may fail (a locked database) and so may the line about it (a full disk, a
+        # read-only state directory — _log_safe falls back to stderr): neither may orphan the
+        # job, which is why this whole step sits inside the act, before its reply (DeepSeek
+        # review of 6005f94).
+        try:
+            store.describe_server(shim_port=relay.port)  # once: the port is the process's, not the job's
+            _shim_port_recorded = True  # only on success: a dropped write is retried by the next job
+        except Exception as e:  # noqa: BLE001
+            job._log_safe(f"[db-error] shim_port: {type(e).__name__}: {e}")
+    return {"id": job.id, "admitted": admitted}

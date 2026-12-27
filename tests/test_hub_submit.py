@@ -37,6 +37,7 @@ class FakeReg:
             dump_requests=False, log_events=False, harness="claude-code", background_tasks=True,
             model=None, permission_mode="acceptEdits", allowed_tools=[], disallowed_tools=[],
             max_turns=60, system_prompt_append=None, setting_sources=["user", "project"],
+            timeout_s=1800, bash_timeout_s=600, bash_max_timeout_s=1800,
             probe_timeout_s=1.0, job_retention_days=0)
         self.pools: dict = {}
         self.sampling: dict = {}
@@ -59,14 +60,20 @@ class FakeReg:
 
 class FakeShim:
     """The relay as the act knows it: startable, never bound. It counts starts — the act's
-    place in the order (started before the record, so a refusal after it names it) is pinned."""
+    place in the order (started before the record, so a refusal after it names it) is pinned.
+    Port 0 keeps the port's record (7.7c, the act's own since then) out of every test that
+    does not want it; the port test below raises it."""
 
     def __init__(self):
         self.starts = 0
+        self.port = 0
 
     async def start(self):
         self.starts += 1
         return 0
+
+    def base_url_for(self, job_id):
+        return f"http://relay.test/job/{job_id}"
 
 
 def _req(**kw):
@@ -116,31 +123,31 @@ def _settled(env, **kw):  # a live, settled, session-carrying job the resume pre
 # --- the reply and the admission answers -------------------------------------------------------
 
 
-def test_named_job_is_admitted_at_once_and_run_carries_the_callers_values(env):
+def test_named_job_is_admitted_at_once_and_the_session_carries_the_callers_values(env):
     reply = asyncio.run(env.hub.submit(_req(
         brief={"text": "the brief"}, endpoint="e", permission_mode="plan", max_turns=7,
         allowed_tools=["Read"], timeout_s=90, thinking=True,
         mcp_servers={"tools": {"type": "stdio", "command": "x"}})))
 
     assert reply["id"] in env.store.jobs and reply["admitted"] is True
-    assert list(reply) == ["id", "admitted", "run"]
-    # the run set: today's _queue_then_run keywords without shim_base_url, in today's order
-    assert list(reply["run"]) == [
-        "permission_mode", "max_turns", "allowed_tools", "system_prompt_append",
-        "resume_session", "timeout_s", "mcp_servers", "thinking", "effort",
-        "strict_mcp_config", "setting_sources", "background_tasks"]
-    run = reply["run"]
-    assert run["permission_mode"] == "plan" and run["max_turns"] == 7 and run["timeout_s"] == 90
-    assert run["allowed_tools"] == ["Read"] and run["thinking"] is True
-    assert run["mcp_servers"] == {"tools": {"type": "stdio", "command": "x"}}
-    assert run["resume_session"] is None  # not a resume
+    # 7.7c: the reply is the id and the admission only — the run set became the session
+    # resolved here and handed to the front as the grant at wait_turn
+    assert list(reply) == ["id", "admitted"]
+
+    job = env.store.get(reply["id"])
+    session = job._session
+    assert session["timeout_s"] == 90 and session["resume_session"] is None  # not a resume
+    pol = session["policy"]
+    assert pol["permission_mode"] == "plan" and pol["max_turns"] == 7
+    assert pol["allowed_tools"] == ["Read"] and pol["thinking"] is True
+    assert pol["mcp_servers"] == {"tools": {"type": "stdio", "command": "x"}}
+    assert job._background_tasks == pol["background"]
 
     row = env.store.conn.execute("SELECT status FROM jobs WHERE id = ?", (reply["id"],)).fetchone()
     assert row is not None and row["status"] == "queued"  # recorded; its task is the front's
     entry = _entry(env.store, reply["id"])
     assert entry["admitted"] is not None and entry["forced"] == 0  # its entry, admitted
 
-    job = env.store.get(reply["id"])
     assert job._resolution is not None  # the hub keeps the resolution on the live record
     assert job._route is None  # a named job routes nothing
     assert env.relay.starts == 1  # the relay starts where start_job started it
@@ -184,6 +191,8 @@ def test_admit_force_writes_an_admitted_forced_entry(env):
     ("tolerance", -1.0, "tolerance must be a number of 0 or more"),
     ("tolerance", True, "tolerance must be a number of 0 or more"),
     ("tolerance", float("nan"), "tolerance must be a number of 0 or more"),
+    ("mcp_servers", ["not", "a", "mapping"],
+     "mcp_servers must be a mapping of server name to its configuration"),
 ])
 def test_argument_refusals_answer_the_same_dicts_as_start_job_raised(env, key, value, message):
     out = asyncio.run(env.hub.submit(_req(**{key: value})))
@@ -307,7 +316,7 @@ def test_resume_refusals_in_todays_order(env):
     # the flag false means the front saw a directory: the resume goes on (next test)
 
 
-def test_resume_inherits_background_tasks_effort_sampling_into_the_run(env):
+def test_resume_inherits_background_tasks_effort_sampling_into_the_session(env):
     prev = _settled(env)
     prev._background_tasks = False  # what run_job resolved the first run; no column holds it
     prev.levers = {"effort": "high"}
@@ -315,12 +324,14 @@ def test_resume_inherits_background_tasks_effort_sampling_into_the_run(env):
     reply = asyncio.run(env.hub.submit(_req(resume_job=prev.id)))
 
     assert reply["admitted"] is True
-    run = reply["run"]
-    assert run["resume_session"] == "sess-1"
-    assert run["background_tasks"] is False  # the earlier job's, not the config's (True)
-    assert run["effort"] == "high"
-    # the record continues where the session was: the earlier job's row values
+    # 7.7c: the inherited values land in the session resolved at submit, not in a reply key
     new = env.store.get(reply["id"])
+    session = new._session
+    assert session["resume_session"] == "sess-1"
+    assert session["policy"]["background"] is False  # the earlier job's, not the config's (True)
+    assert session["policy"]["effort"] == "high"
+    assert new._background_tasks is False
+    # the record continues where the session was: the earlier job's row values
     assert new.cwd == "/tmp" and new.harness == "claude-code" and new.isolation == "none"
     assert new.model == prev.model  # inherited: the row that ran the session
     assert new._sampling_call == {"temperature": 0.2}
@@ -328,8 +339,99 @@ def test_resume_inherits_background_tasks_effort_sampling_into_the_run(env):
     # a call that says its own keeps its own: the inherit only fills None
     reply = asyncio.run(env.hub.submit(_req(resume_job=prev.id, effort="low",
                                             background_tasks=True, sampling={"temperature": 0.9})))
-    assert reply["run"]["effort"] == "low" and reply["run"]["background_tasks"] is True
+    own = env.store.get(reply["id"])._session
+    assert own["policy"]["effort"] == "low" and own["policy"]["background"] is True
     assert env.store.get(reply["id"])._sampling_call == {"temperature": 0.9}
+
+
+# --- the relay port's record and the one config load (7.7c) --------------------------------------
+
+
+def test_the_relay_port_is_recorded_once_and_a_failed_write_is_retried(env):
+    """7.7c, finding 4 of 1.7 moved with the block: the port is the process's, so the act
+    records it once; a locked write is a line on the job and the next job tries again; after a
+    success nothing further writes it."""
+    import sqlite3
+
+    from localagents.hub import submit as submit_mod
+
+    env.relay.port = 4242
+    real_write = env.store.describe_server
+
+    def locked(**cols):
+        raise sqlite3.OperationalError("database is locked")
+
+    env.monkeypatch.setattr(env.store, "describe_server", locked)
+    first = asyncio.run(env.hub.submit(_req()))
+    assert "id" in first and first["admitted"] is True  # the job is never lost over the port
+    assert submit_mod._shim_port_recorded is False  # set only on success: the next job retries
+    assert "[db-error] shim_port:" in env.store.get(first["id"]).transcript_tail(0)
+
+    env.monkeypatch.setattr(env.store, "describe_server", real_write)
+    second = asyncio.run(env.hub.submit(_req()))
+    assert "id" in second
+    assert submit_mod._shim_port_recorded is True
+    row = env.store.conn.execute("SELECT shim_port FROM mcp_servers WHERE id = ?",
+                                 (env.store.server_id,)).fetchone()
+    assert row["shim_port"] == 4242
+
+    calls = []
+
+    def counting(**cols):
+        calls.append(cols)
+        return real_write(**cols)
+
+    env.monkeypatch.setattr(env.store, "describe_server", counting)
+    assert "id" in asyncio.run(env.hub.submit(_req()))
+    assert calls == []  # once means once
+
+
+def test_a_resume_loads_the_config_once(env):
+    """7.7c: the resume's router-name rule and the decision read ONE config object (the rule
+    loaded a second config after the decision's, every resume, before this story)."""
+    prev = _settled(env)
+    calls = []
+
+    def counting_reg_of():
+        calls.append(1)
+        return env.reg
+
+    hub = Hub(lambda: env.store, counting_reg_of, lambda: env.relay)
+    out = asyncio.run(hub.submit(_req(resume_job=prev.id, model="served-model")))
+    assert "id" in out
+    assert len(calls) == 1
+
+
+def test_a_failed_config_load_is_not_remembered_and_raises_in_todays_place(env):
+    """The memo remembers a load only when it succeeded: the router-name rule keeps its own
+    swallow (``named = None``), the decision site loads again, and a config still broken there
+    raises from the decision — after the argument checks, the order of refusals unchanged (an
+    invalid priority still refuses without reaching the config a second time)."""
+    prev = _settled(env)
+    calls = []
+
+    def flaky():
+        calls.append(1)
+        if len(calls) == 1:
+            raise RuntimeError("models.yaml unreadable")
+        return env.reg
+
+    hub = Hub(lambda: env.store, flaky, lambda: env.relay)
+    out = asyncio.run(hub.submit(_req(resume_job=prev.id, model="served-model")))
+    assert "id" in out and len(calls) == 2  # the rule gave up, the decision loaded and sailed
+
+    calls.clear()
+    out = asyncio.run(hub.submit(_req(resume_job=prev.id, model="served-model", priority="later")))
+    assert out == {"error": "bad_argument", "message": "priority must be 'urgent', 'normal' or 'background'"}
+    assert len(calls) == 1  # the refusal stands before the decision's load, as today
+
+    def broken():
+        calls.append(1)
+        raise RuntimeError("models.yaml unreadable")
+
+    hub2 = Hub(lambda: env.store, broken, lambda: env.relay)
+    with pytest.raises(RuntimeError, match="unreadable"):
+        asyncio.run(hub2.submit(_req(resume_job=prev.id, model="served-model")))
 
 
 # --- the data check ------------------------------------------------------------------------------

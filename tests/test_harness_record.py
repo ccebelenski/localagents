@@ -143,6 +143,7 @@ def test_a_job_naming_an_unknown_harness_fails_and_settles(monkeypatch, tmp_path
 
     from localagents.jobs import Job
     from localagents.registry import Resolution
+    from grants import make_grant
 
     async def nothing(*a, **kw):
         return None
@@ -156,9 +157,9 @@ def test_a_job_naming_an_unknown_harness_fails_and_settles(monkeypatch, tmp_path
     Path(job.log_dir).mkdir()
     monkeypatch.setattr(job, "record_transcript", lambda: None)
     monkeypatch.setattr(job, "changed", lambda: None)
-    aio.run(runner.run_job(job, _reg(), Resolution(endpoint=ep, served_model="m"), permission_mode=None,
-                           max_turns=None, allowed_tools=None, system_prompt_append=None,
-                           resume_session=None, timeout_s=5, shim_base_url="http://shim"))
+    res = Resolution(endpoint=ep, served_model="m")
+    aio.run(runner.run_job(job, make_grant(_reg().defaults, res, timeout_s=5,
+                                           relay_url="http://shim"), res=res))
     assert job.status == "failed", job.status
     assert "not-installed" in (job.error or "")
     assert job.done and job.finished_at is not None

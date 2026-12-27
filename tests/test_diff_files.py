@@ -269,7 +269,8 @@ def test_run_job_hands_back_the_list_through_every_reader(repo, monkeypatch):
     import asyncio
 
     from localagents import runner, server
-    from localagents.registry import Defaults, Endpoint, Registry, Resolution
+    from localagents.registry import Defaults, Endpoint, Resolution
+    from grants import make_grant
 
     async def no_metrics(*a, **kw):
         return None
@@ -285,7 +286,7 @@ def test_run_job_hands_back_the_list_through_every_reader(repo, monkeypatch):
     monkeypatch.setattr(runner, "fetch_metrics", no_metrics)
     monkeypatch.setattr(claude_code, "query", writing_query)
     ep = Endpoint(name="e", base_url="http://e:8080", backend="llama.cpp")
-    reg = Registry(path=None, endpoints={"e": ep}, defaults=Defaults(job_retention_days=0), raw={}, local={})
+    res = Resolution(ep, "served-model")
     store = JobStore()
     monkeypatch.setattr(server, "store", store)
     j = store.new(task="t", model="served-model", endpoint="e", base_url="http://e:8080", cwd=str(repo),
@@ -293,9 +294,8 @@ def test_run_job_hands_back_the_list_through_every_reader(repo, monkeypatch):
 
     async def go():
         task = asyncio.create_task(runner.run_job(
-            j, reg, Resolution(ep, "served-model"), permission_mode=None, max_turns=None,
-            allowed_tools=None, system_prompt_append=None, resume_session=None, timeout_s=10,
-            shim_base_url="http://127.0.0.1:1/job/x"))
+            j, make_grant(Defaults(job_retention_days=0), res, timeout_s=10,
+                          relay_url="http://127.0.0.1:1/job/x"), res=res))
         got = await store.wait(j.id, 30)
         await task
         return got.summary(), await server.job_status(j.id)

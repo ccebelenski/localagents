@@ -28,6 +28,11 @@ def fresh_server_store(request, monkeypatch, tmp_path):
     import localagents.hub.core as hub_core
 
     monkeypatch.setattr(hub_core, "CHECK_DATA", True)
+    # story 7.7c: the relay port's once-flag is the submit act's module's now (it was the
+    # front's); it is the process's, so every test starts it as a fresh process would.
+    import localagents.hub.submit as hub_submit
+
+    hub_submit._shim_port_recorded = False
     server = sys.modules.get("localagents.server")
     if server is None:
         yield
@@ -35,5 +40,4 @@ def fresh_server_store(request, monkeypatch, tmp_path):
     from localagents import jobs
 
     server.store = jobs.JobStore()
-    server._shim_port_recorded = False
     yield

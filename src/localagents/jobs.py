@@ -245,13 +245,17 @@ class Job:
     # wake suspended in a probe goes no further for a job that was just dropped
     _turn_call: asyncio.Task | None = field(default=None, repr=False)
     _route: Any = field(default=None, repr=False)
-    # story 7.7a: the resolution the job was recorded against, set by the hub's submit act;
-    # the front's task hands it to run_job beside the queue answer. Story 7.7c replaces it
-    # with the grant (the admission carries what the session runs on).
+    # story 7.7a: the resolution the job was recorded against, set by the hub's submit act and
+    # updated by wait_turn to the one its wake admitted (7.7b). Since 7.7c the session's settings
+    # travel as the grant; this stays for the two reads 7.9 moves to the hub (the metrics probe
+    # and feedback.on_finish).
     _resolution: Any = field(default=None, repr=False)
-    # the config the job was decided on, beside it: the front's task runs on this one object
-    # and never loads a second (a load between the record and the task could raise, and a job
-    # without its task stays queued for good). Goes with the grant in 7.7c.
+    # story 7.7c: the part of the grant known at submit (hub.grant.session_settings: the resolved
+    # policy, the timeouts, the resume id); wait_turn hands the front the grant built on it.
+    _session: dict | None = field(default=None, repr=False)
+    # the config the job was decided on, beside it: the turn loop's admission reads this one
+    # object and loads no second (a load between the record and the task could raise, and a job
+    # without its task stays queued for good). 7.9 moves its last readers onto the hub side.
     _registry: Any = field(default=None, repr=False)
     _queue_estimate: float | None = field(default=None, repr=False)
     _stall_seen: float | None = field(default=None, repr=False)
@@ -273,8 +277,8 @@ class Job:
     _tasks: dict[str, str] = field(default_factory=dict, repr=False)
     _after_result: bool = field(default=False, repr=False)
     _result_at: float | None = field(default=None, repr=False)
-    # the job's resolved background_tasks (run_job resolves the run_agent value against the
-    # config's default; None until then). Runtime only: no column holds it, so neither summary
+    # the job's resolved background_tasks (since 7.7c submit resolves the run_agent value against
+    # the config's default, where run_job did before). Runtime only: no column holds it, so neither summary
     # shows it (the two summaries agree); the transcript's [start] line names it, and a
     # resume_job of this job runs with it unless the call passes its own
     _background_tasks: bool | None = field(default=None, repr=False)

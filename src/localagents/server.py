@@ -165,7 +165,7 @@ def _progress_sink(ctx: Context | None):
 
 
 _sampler: asyncio.Task | None = None  # the beat loop's task (story 7.5: the tick is the hub's)
-_shim_port_recorded = False  # shim.port is the process's: describe_server(shim_port=...) runs once
+# (story 7.7c: the relay port's once-flag went with its record into the submit act)
 
 
 async def _beat_loop() -> None:
@@ -220,19 +220,23 @@ class JobRefused(Exception):
 _tasks: dict[str, asyncio.Task] = {}
 
 
-async def _queue_then_run(job: Job, run_kw: dict[str, Any]) -> None:
+async def _queue_then_run(job: Job) -> None:
     """The job's task: the queue first (design §7: admission sits before the session, so the
     runner's ``timeout_s`` wraps the session only), then run_job. The handover is the hub's
     act ``wait_turn``: a job that leaves the queue without a session never reaches run_job
     (the turn answers ``ended`` and the settle has settled it), and nothing may suspend
-    between the answer and run_job's first line. Every exit of this task — the end without
-    a session, the finished session, and a cancel before the first step that runs no line of
-    this coroutine — is the done callback's (start_job attaches ``hub.turn_over``): it wakes
-    this process's queued jobs, which is what this task's ``finally`` used to do."""
+    between the answer and run_job's first line — the granted answer carries the grant
+    itself (7.7c: the session's settings as data, the resolution facts of the admission the
+    front's job runs on), so there is nothing to load and no keyword set to assemble.
+    ``res`` is the live record's resolution, for the two reads 7.9 moves to the hub. Every
+    exit of this task — the end without a session, the finished session, and a cancel before
+    the first step that runs no line of this coroutine — is the done callback's (start_job
+    attaches ``hub.turn_over``): it wakes this process's queued jobs, which is what this
+    task's ``finally`` used to do."""
     turn = await hub.wait_turn(job.id)
     if turn.get("turn") != "granted":
         return
-    await run_job(job, job._registry, job._resolution, **run_kw)
+    await run_job(job, turn["grant"], res=job._resolution)
 
 
 async def start_job(
@@ -271,9 +275,11 @@ async def start_job(
     the OpenCode policy refusal, the router guards and the routing or the named resolution,
     the admission facts, the record with its queue entry and ticket, the first admission and
     the ``admit='now'`` lost-race drop answer there as data, in the same order as they were
-    decided here. This front keeps what is the process's: the cwd resolution and the brief's
-    pointer read (the pointer file is read with the job's directory, which the hub never
-    touches), the relay port's one-time record on the server row, and the job's task.
+    decided here. Since 7.7c the act also resolves the session's settings onto the live record
+    and records the relay's port; the job's task hands them to ``run_job`` as the grant of
+    ``hub.wait_turn``. This front keeps what is the process's: the cwd resolution and the
+    brief's pointer read (the pointer file is read with the job's directory, which the hub
+    never touches), and the job's task.
 
     A caller that cannot start a job gets ``JobRefused`` carrying the dict run_agent returns
     for the same refusal — the act's reply has no ``id`` exactly when the refusal does, and
@@ -287,8 +293,8 @@ async def start_job(
     entry and skips the wait (§7). ``avoid_job`` filters that job's served id from the routed
     choice and refuses a named model serving it (§7 "Decided"). ``priority`` and
     ``calibration`` are the caller's (§4, §10); ``mcp_servers``, ``thinking``, ``effort``,
-    ``strict_mcp_config``, ``setting_sources`` and ``background_tasks`` are handed to run_job
-    (which resolves a None against the config). ``resume_job`` names the job to continue: the
+    ``strict_mcp_config``, ``setting_sources`` and ``background_tasks`` are resolved by the act
+    against the config (7.7c) and reach the session as the grant. ``resume_job`` names the job to continue: the
     act reads its live record and does the whole resume preamble there (7.7a) — the refusals,
     the inherited values, the router-name rule, the ticket copy;
     ``resume_run_cwd_missing`` is the one fact of it the front alone can tell (the earlier job's
@@ -325,25 +331,17 @@ async def start_job(
         # dropped job in the message only): the absence IS the refusal, as today
         raise JobRefused(reply)
     job = hub.live(reply["id"])
-    global _shim_port_recorded
-    if not _shim_port_recorded and shim.port:
-        # Nothing between new() and create_task may raise: a job without its task stays `queued`
-        # for good. So any failure here is a line, and the line itself may fail (a full disk, a
-        # read-only state directory): stderr then (DeepSeek review of 6005f94).
-        try:
-            store.describe_server(shim_port=shim.port)  # once: the port is the process's, not the job's
-            _shim_port_recorded = True  # only on success: a dropped write is retried by the next job
-        except Exception as e:  # noqa: BLE001
-            job._log_safe(f"[db-error] shim_port: {type(e).__name__}: {e}")
+    # The act resolved the session's settings and recorded the relay's port (7.7c): between the
+    # reply and this task the front loads no config, adds no relay URL and writes no row — the
+    # granted wait_turn brings the grant, and the resolution the session runs on rides the live
+    # record (job._resolution, 7.7a; a granted wait_turn replaces it with the one its loop's
+    # wake diverted to, 7.7b).
+    # Nothing between new() and create_task may raise (that is why the port's failure-prone
+    # record is the act's, which guards it); nothing after create_task may raise either: the
+    # done callback is what nets the job if the task dies before its session, so it is
+    # attached here, at the task's birth, and nowhere else.
     _ensure_sampler()
-    # the resolution the job runs on is the hub's live record's (job._resolution, 7.7a; a
-    # granted wait_turn replaces it with the one its loop's wake diverted to, 7.7b); the
-    # relay URL is this process's fact, added to the act's run set here and nowhere else.
-    # Nothing between new() and create_task may raise (the comment above); nothing after
-    # create_task may raise either: the done callback is what nets the job if the task dies
-    # before its session, so it is attached here, at the task's birth, and nowhere else.
-    task = asyncio.create_task(_queue_then_run(
-        job, {**reply["run"], "shim_base_url": shim.base_url_for(job.id)}))
+    task = asyncio.create_task(_queue_then_run(job))
     _tasks[job.id] = task
     task.add_done_callback(lambda _t, jid=job.id: hub.turn_over(jid))
     return job

@@ -5,15 +5,17 @@ The operator (2026-11-18): "we should do 6.8 next" — after the coordinator's s
 refusals of 6.7 were a stopgap and 6.8 makes the same call mean the same thing in either harness.
 """
 
-from localagents.harnesses import SessionSpec, opencode_policy as op, policy
+from localagents.harnesses import opencode_policy as op, policy
 from localagents.registry import Defaults
 
 EVERY = set(op.TOOL_PLUGINS)
 
 
 def _pol(**kw):
+    # 7.7c: resolve takes the Defaults and the caller's values directly (submit is its only
+    # src caller; the SessionSpec it used to read is grant data now)
     d = kw.pop("defaults", Defaults())
-    return policy.resolve(SessionSpec(defaults=d, shim_base_url="", background=kw.pop("background", True), **kw))
+    return policy.resolve(d, background=kw.pop("background", True), **kw)
 
 
 def _denied(t):

@@ -31,6 +31,7 @@ class FakeReg:
             dump_requests=False, log_events=False, harness="claude-code", background_tasks=True,
             model=None, permission_mode="acceptEdits", allowed_tools=[], disallowed_tools=[],
             max_turns=60, system_prompt_append=None, setting_sources=["user", "project"],
+            timeout_s=1800, bash_timeout_s=600, bash_max_timeout_s=1800,
             probe_timeout_s=1.0, job_retention_days=0)
         self.pools: dict = {}
         self.sampling: dict = {}
@@ -48,14 +49,19 @@ class FakeReg:
 
 
 class FakeShim:
-    """The relay as the acts know it: startable, never bound."""
+    """The relay as the acts know it: startable, never bound. Port 0 keeps submit's port record
+    out of these tests; base_url_for is what wait_turn puts in the grant's relay_url."""
 
     def __init__(self):
         self.starts = 0
+        self.port = 0
 
     async def start(self):
         self.starts += 1
         return 0
+
+    def base_url_for(self, job_id):
+        return f"http://relay.test/job/{job_id}"
 
 
 def _req(**kw):
@@ -171,10 +177,12 @@ def test_the_admit_now_lost_race_drop_ends_the_turn_with_no_transcript_row(env):
 # --- wait_turn -----------------------------------------------------------------------------------
 
 
-def test_wait_turn_grants_an_admitted_job_with_no_suspension(env):
+def test_wait_turn_grants_an_admitted_job_with_no_suspension_and_carries_the_grant(env):
     """A job submit admitted answers granted without a suspension: a task created before the
-    call has not taken its first step when the answer comes back."""
-    reply = asyncio.run(env.hub.submit(_req(admit="force")))  # admitted past the full endpoint
+    call has not taken its first step when the answer comes back — building the grant is part
+    of that same breath (7.7c), and it is the answer's own: policy, timeouts, resolution facts,
+    relay URL."""
+    reply = asyncio.run(env.hub.submit(_req(admit="force", timeout_s=77, permission_mode="plan")))
 
     async def go():
         started = []
@@ -188,8 +196,13 @@ def test_wait_turn_grants_an_admitted_job_with_no_suspension(env):
         return out, started
 
     out, started = asyncio.run(go())
-    assert out == {"turn": "granted"}
     assert started == []
+    assert out["turn"] == "granted"
+    g = out["grant"]
+    assert g["relay_url"] == f"http://relay.test/job/{reply['id']}"
+    assert g["endpoint"] == "e" and g["served_model"] == "served-model"
+    assert g["timeout_s"] == 77 and g["policy"]["permission_mode"] == "plan"
+    assert g["log_dir"] == env.store.get(reply["id"]).log_dir
     job = env.store.get(reply["id"])
     assert job._turn == "granted" and not job.settled
 
@@ -197,7 +210,8 @@ def test_wait_turn_grants_an_admitted_job_with_no_suspension(env):
 def test_wait_turn_waits_and_is_granted_when_the_holder_leaves_and_turn_over_wakes(env):
     """The second job on a one-session endpoint: the call sits in the loop, and when the
     holder's row turns terminal and turn_over wakes the queue, the wake admits and grants.
-    The resolution a wake diverted to rides on the live record."""
+    The resolution a wake diverted to rides on the live record, and the grant built on it
+    carries its facts (7.7c)."""
     h, job = _holder_and_queued(env)
 
     async def go():
@@ -211,16 +225,41 @@ def test_wait_turn_waits_and_is_granted_when_the_holder_leaves_and_turn_over_wak
         return await asyncio.wait_for(task, 2)
 
     out = asyncio.run(go())
-    assert out == {"turn": "granted"}
+    assert out["turn"] == "granted"
     assert job._turn == "granted"
     assert job._resolution is not None  # the wake's Resolution, where the front reads it
+    g = out["grant"]
+    assert g["served_model"] == job._resolution.served_model
+    assert g["endpoint"] == job._resolution.endpoint.name
+    assert g["endpoint_url"] == job._resolution.endpoint.url
+    assert g["relay_url"] == f"http://relay.test/job/{job.id}"
+
+
+def test_a_granted_answer_carries_the_resolution_the_job_was_admitted_on(env):
+    """7.7c, spec design review 1: the grant's facts are the resolution's, not the row's. The
+    wake path sets job._resolution to what it admitted before granting; this pins the same rule
+    on the no-suspension path by moving the live record's resolution the way a wake would
+    (here, to another endpoint of the config) between submit and the turn: the grant answers
+    with that resolution's endpoint, url, env, served model and window."""
+    from localagents.registry import Endpoint, Resolution
+
+    reply = asyncio.run(env.hub.submit(_req(admit="force")))
+    late = Endpoint(name="ai2", base_url="http://ai2:9/", backend="vllm", env={"EXTRA": "1"})
+    env.store.get(reply["id"])._resolution = Resolution(late, "qwen-on-ai2", 262_144, "probe")
+    out = asyncio.run(env.hub.wait_turn(reply["id"]))
+    assert out["turn"] == "granted"
+    g = out["grant"]
+    assert g["endpoint"] == "ai2" and g["endpoint_url"] == "http://ai2:9"
+    assert g["served_model"] == "qwen-on-ai2"
+    assert g["context"] == 262_144 and g["context_source"] == "probe"
+    assert g["env"] == {"EXTRA": "1"}
 
 
 def test_wait_turn_refuses_a_turn_that_is_not_pending(env):
     """The refusal changes nothing (a job dropped between submit and this call is this case:
     the settle wrote `ended` — pinned with cancel below)."""
     reply = asyncio.run(env.hub.submit(_req()))
-    assert asyncio.run(env.hub.wait_turn(reply["id"])) == {"turn": "granted"}
+    assert asyncio.run(env.hub.wait_turn(reply["id"]))["turn"] == "granted"
     out = asyncio.run(env.hub.wait_turn(reply["id"]))
     assert out == {"error": "bad_argument",
                    "message": f"job {reply['id']} has no turn to wait for (its turn is granted)"}
@@ -391,7 +430,7 @@ def test_a_first_admission_whose_mark_fails_is_left_to_the_loop_which_repairs_it
     assert entry["admitted"] is not None  # the admission itself committed
 
     out = asyncio.run(asyncio.wait_for(env.hub.wait_turn(job.id), 2))
-    assert out == {"turn": "granted"}
+    assert out["turn"] == "granted"
     assert calls == [job.id, job.id]  # the wake's repair made the mark the submit lost
     assert job._admitted.is_set()
 

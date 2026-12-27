@@ -12,27 +12,37 @@ from __future__ import annotations
 
 import asyncio
 import sys
-from typing import Any
+from typing import Any, Callable
 
 from ..jobs import JobStore
 from ..router import dispatch
+from . import grant
 from .core import foreign_or_unknown
 
 
-async def wait_turn(store: JobStore, job_id: str) -> dict[str, Any]:
-    """``Hub.wait_turn``: the front's turn at the queue. ``{"turn": "granted"}`` or
+async def wait_turn(store: JobStore, job_id: str, shim_of: Callable[[], Any] | None) -> dict[str, Any]:
+    """``Hub.wait_turn``: the front's turn at the queue. ``{"turn": "granted", "grant": ...}``
+    (the session's settings as plain data — hub/grant.py, spec design review 1) or
     ``{"turn": "ended"}`` (the front treats any answer but ``granted`` as "no session"), or
     today's unknown/foreign refusals.
 
     For a job ``submit`` admitted (``_admitted`` set — there is no second flag) the answer
-    is ``granted`` with no suspension. Otherwise the call is today's ``admit_or_wait`` loop,
-    with the turn marked ``waiting`` around it; the resolution a wake diverted to rides on
-    the live record (``job._resolution``), where the front reads it. A call for a job whose
-    turn is not ``pending`` is refused and changes nothing (a job dropped between ``submit``
-    and this call is that case: the settle wrote ``ended``). A cancelled call ends the turn
-    inside ``admit_or_wait`` as before it did; an error out of the loop outside the wake the
-    loop already retries drops the job with the error's words, where the task would have
-    ended and left the job ``queued``."""
+    is ``granted`` with no suspension — building the grant is a plain sync read of the live
+    record and the relay's URL f-string, so it stays one. Otherwise the call is today's
+    ``admit_or_wait`` loop, with the turn marked ``waiting`` around it; the grant is built from
+    the resolution the wake admitted (``job._resolution``, set just before), so a diverted job
+    gets the grant of the admission its session runs on. On both granted paths the grant is
+    built BEFORE ``_turn = "granted"`` is written: building must not be able to leave a job
+    granted with no answer. A call for a job whose turn is not ``pending`` is refused and
+    changes nothing (a job dropped between ``submit`` and this call is that case: the settle
+    wrote ``ended``). A cancelled call ends the turn inside ``admit_or_wait`` as before it did;
+    an error out of the loop outside the wake the loop already retries drops the job with the
+    error's words, where the task would have ended and left the job ``queued``.
+
+    ``shim_of`` is the relay callable ``submit`` takes: the relay URL is the relay's f-string,
+    ``base_url_for(job_id)``, and the relay is started by the time any job can reach a turn."""
+    if shim_of is None:
+        raise RuntimeError("this Hub was given no shim_of; the relay lives in server.py")
     try:
         job = store.get(job_id)
     except KeyError as e:
@@ -41,8 +51,9 @@ async def wait_turn(store: JobStore, job_id: str) -> dict[str, Any]:
         return {"error": "bad_argument",
                 "message": f"job {job_id} has no turn to wait for (its turn is {job._turn})"}
     if job._admitted.is_set():
+        g = grant.build(job, shim_of().base_url_for(job_id))
         job._turn = "granted"
-        return {"turn": "granted"}
+        return {"turn": "granted", "grant": g}
     job._turn = "waiting"
     job._turn_call = asyncio.current_task()  # cancel's handle on this call, while it waits
     try:
@@ -60,8 +71,9 @@ async def wait_turn(store: JobStore, job_id: str) -> dict[str, Any]:
         # suspensions; this is the last word before a session.
         return {"turn": "ended"}
     job._resolution = res
+    g = grant.build(job, shim_of().base_url_for(job_id))
     job._turn = "granted"
-    return {"turn": "granted"}
+    return {"turn": "granted", "grant": g}
 
 
 async def cancel(store: JobStore, job_id: str) -> dict[str, Any]:

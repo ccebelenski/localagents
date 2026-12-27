@@ -685,12 +685,12 @@ class Hub:
         the front-resolved label and the hub never touches the file system with it); a missing
         key means what that parameter's default meant in ``start_job``.
 
-        The reply is the job's ``{"id", "admitted", "run"}`` — ``run`` the keyword set the
-        job's task hands ``run_job``, after resume's inheritance and without ``shim_base_url``,
-        which the front adds — or, for every refusal, exactly the dict ``JobRefused`` carried
-        today, which has no ``id`` (the lost-race ``would_queue`` names the dropped job in its
-        message only, as today). The body is ``submit.submit``; the module is imported inside
-        because it reads this module's helpers."""
+        The reply is the job's ``{"id", "admitted"}`` since 7.7c — the session's settings are
+        resolved by the act onto the live record and reach the front as the grant of
+        ``wait_turn``, not as a keyword set — or, for every refusal, exactly the dict
+        ``JobRefused`` carried today, which has no ``id`` (the lost-race ``would_queue`` names
+        the dropped job in its message only, as today). The body is ``submit.submit``; the
+        module is imported inside because it reads this module's helpers."""
         from . import submit as _submit  # call time: hub.submit imports _database_error from here
         return await _submit.submit(self._store_of(), self._reg_of, self._shim_of, request)
 
@@ -698,15 +698,18 @@ class Hub:
 
     @data_only
     async def wait_turn(self, job_id: str) -> dict[str, Any]:
-        """The front's turn at the queue (spec point 15): ``{"turn": "granted"}`` when the
+        """The front's turn at the queue (spec point 15, the grant of design review 1):
+        ``{"turn": "granted", "grant": <the session's settings as plain data>}`` when the
         session is the front's to run — at once for a job ``submit`` admitted, with no
         suspension — or ``{"turn": "ended"}`` when the job left without one; a call for a
         turn that is not ``pending`` is refused with ``bad_argument`` and changes nothing.
-        Between lies today's ``admit_or_wait`` loop, whose resolution a wake diverted to is
-        kept on the live record for the front. The body is ``turn.wait_turn``; the module is
+        Between lies today's ``admit_or_wait`` loop, and the grant is built from the
+        resolution the wake admitted, on the live record, before the turn says granted. The
+        grant carries the relay URL (the relay's own ``base_url_for``, 7.7c): ``shim_of`` is
+        passed as ``submit`` passes it. The body is ``turn.wait_turn``; the module is
         imported inside because it reads this one's helpers, as with ``submit``."""
         from . import turn as _turn
-        return await _turn.wait_turn(self._store_of(), job_id)
+        return await _turn.wait_turn(self._store_of(), job_id, self._shim_of)
 
     @data_only
     async def cancel(self, job_id: str) -> dict[str, Any]:

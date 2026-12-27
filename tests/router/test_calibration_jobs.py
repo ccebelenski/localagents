@@ -16,6 +16,7 @@ from localagents import jobs, server
 from localagents.hub import submit as hub_submit
 from localagents.registry import Defaults, Endpoint, Registry
 from localagents.harnesses import claude_code
+from grants import make_grant
 
 SERVING = {"first": ["default-model"], "second": ["big-model"]}
 
@@ -90,12 +91,13 @@ def test_run_agent_still_returns_refusals_as_dicts(monkeypatch):
 
 
 def test_pass_throughs_reach_the_options(reg, monkeypatch):
-    """mcp_servers, thinking and effort are start_job's keyword-only pass-throughs: a fake
-    run_job sees them unchanged (run_job maps thinking onto the SDK's config there)."""
+    """mcp_servers, thinking and effort are start_job's keyword-only pass-throughs: they
+    resolve into the grant at submit and a fake run_job sees them in its policy (the harness
+    maps thinking onto the SDK's config from there)."""
     seen = {}
 
-    async def record_run(job, *a, **kw):
-        seen.update(kw)
+    async def record_run(job, grant, *, res):
+        seen.update(grant["policy"])
 
     monkeypatch.setattr(server, "run_job", record_run)
     mcp = {"tools": {"type": "stdio", "command": "tools"}}
@@ -178,11 +180,11 @@ def test_run_job_maps_the_levers_onto_the_sdk_options(monkeypatch, tmp_path, thi
     monkeypatch.setattr(claude_code, "query", _empty_query)
     monkeypatch.setattr(claude_code, "ClaudeAgentOptions", fake_options)
     ep = Endpoint(name="e", base_url="http://e:8080", backend="llama.cpp")
-    reg = Registry(path=None, endpoints={"e": ep}, defaults=Defaults(job_retention_days=0), raw={}, local={})
+    res = Resolution(ep, "m")
     asyncio.run(runner.run_job(
-        job, reg, Resolution(ep, "m"), permission_mode=None, max_turns=None, allowed_tools=None,
-        system_prompt_append=None, resume_session=None, timeout_s=5,
-        shim_base_url="http://127.0.0.1:1/job/x", thinking=thinking, effort="high",
+        job, make_grant(Defaults(job_retention_days=0), res, timeout_s=5,
+                        relay_url="http://127.0.0.1:1/job/x", thinking=thinking, effort="high"),
+        res=res,
     ))
     assert captured["mcp_servers"] == {}
     if expected is None:  # None leaves the field unset rather than passing None through

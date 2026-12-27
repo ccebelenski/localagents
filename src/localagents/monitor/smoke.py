@@ -26,6 +26,7 @@ import httpx
 
 from .. import db, derive, server
 from ..harnesses import tools as harness_tools
+from ..hub import grant as hub_grant
 from ..jobs import JobStore
 from ..registry import Endpoint, ModelUnavailable, Registry, backend_kind, classify_connect_failure
 from ..runner import run_job
@@ -174,18 +175,17 @@ async def real_job(
             store.heartbeat()
             await asyncio.sleep(server.LOAD_SAMPLE_S)
 
+    # the grant the session runs on (7.7c): run_job takes it as data now, and the smoke
+    # bypasses the submit act — so it is built through the hub's own builders, the same two
+    # calls submit and wait_turn make (nothing here re-derives a session setting)
+    job._session = hub_grant.session_settings(reg.defaults, timeout_s=timeout_s,
+                                              max_turns=4, allowed_tools=["Bash"])
+    job._resolution = res
+    job._background_tasks = job._session["policy"]["background"]
+    grant = hub_grant.build(job, shim.base_url_for(job.id))
     heart = asyncio.create_task(_beat())
     try:
-        await run_job(
-            job, reg, res,
-            permission_mode=None,
-            max_turns=4,
-            allowed_tools=["Bash"],
-            system_prompt_append=None,
-            resume_session=None,
-            timeout_s=timeout_s,
-            shim_base_url=shim.base_url_for(job.id),
-        )
+        await run_job(job, grant, res=res)
     finally:
         heart.cancel()
         with contextlib.suppress(asyncio.CancelledError):

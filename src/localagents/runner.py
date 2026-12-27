@@ -13,10 +13,10 @@ from pathlib import Path
 from typing import Any
 
 from .derive import DIFF_FILES_MAX, background_tasks_named
-from . import harnesses, sampling
+from . import harnesses
 from .harnesses import SessionSpec
-from .jobs import Job, prune, state_dir
-from .registry import Registry, Resolution, backend_kind, fetch_metrics, metrics_delta
+from .jobs import Job, state_dir
+from .registry import Resolution, backend_kind, fetch_metrics, metrics_delta
 from .router import feedback
 
 # ---------------- worktree isolation ----------------
@@ -320,29 +320,22 @@ async def _make_worktree_shielded(job: Job) -> dict[str, Any]:
 
 async def run_job(
     job: Job,
-    reg: Registry,
-    res: Resolution,
+    grant: dict[str, Any],
     *,
-    permission_mode: str | None,
-    max_turns: int | None,
-    allowed_tools: list[str] | None,
-    system_prompt_append: str | None,
-    resume_session: str | None,
-    timeout_s: int | None,
-    shim_base_url: str,
-    mcp_servers: dict[str, Any] | None = None,
-    thinking: bool | None = None,
-    effort: str | None = None,
-    strict_mcp_config: bool | None = None,
-    setting_sources: list[str] | None = None,
-    background_tasks: bool | None = None,
+    # res stays ONLY for the two things story 7.9 moves to the hub: the metrics probes
+    # (fetch_metrics here and in _finish) and the feedback (feedback.on_finish in _finish).
+    # Everything else reads the grant — the session settings the hub resolved at submit and
+    # the facts of the resolution the job was admitted on (hub/grant.py, spec design
+    # review 1); nothing in here reads the config.
+    res: Resolution,
 ) -> None:
-    d = reg.defaults
-    # background_tasks and timeout_s resolve here against the config's defaults (None is the
-    # config's; the session's other settings resolve once in harnesses/policy.py, Epic 6.8). The
-    # resolved background value is the job's own, kept for a resume_job of it
-    background = d.background_tasks if background_tasks is None else background_tasks
-    job._background_tasks = background
+    spec = SessionSpec.from_grant(grant)
+    background = grant["policy"]["background"]
+    # the session's wall clock and the metrics probe timeout, both resolved at submit (the
+    # background value rode to submit with them; run_job resolved them against the config and
+    # set job._background_tasks here until 7.7c)
+    session_timeout = grant["timeout_s"]
+    probe_timeout_s = grant["probe_timeout_s"]
     job.status = "running"
     job.started_at = time.time()
     job.changed()
@@ -356,7 +349,7 @@ async def run_job(
         # Epic 6.4: the job's own harness, recorded at its creation. Inside the try (the 6.3+6.4
         # review): a row naming a harness this install lacks fails here and still settles
         harness = harnesses.get(job.harness)
-        metrics_before = await fetch_metrics(res.endpoint, d.probe_timeout_s)
+        metrics_before = await fetch_metrics(res.endpoint, probe_timeout_s)
         if job.isolation == "worktree":
             # to_thread: these are blocking git calls (story 1.7 item 7). subprocess.run would
             # stall the event loop that carries this server's heartbeat and the shim's serving;
@@ -369,37 +362,31 @@ async def run_job(
                 + (" (recreated at base; the previous tree had been removed)" if job.worktree.get("recreated") else "")
             )
 
+        # the [start] line, from the grant's facts (7.7c): same text as the resolution and the
+        # run set used to print — endpoint, url, relay, model, window and its source, the
+        # background the job runs with, the caller's effort, the sampler label submit computed
         job.log_text(
-            f"[start] endpoint={res.endpoint.name} ({res.endpoint.url}) via shim {shim_base_url} "
-            f"model={res.served_model} context={res.context or '?'} ({res.context_source or 'unknown'}) cwd={job.run_cwd}"
+            f"[start] endpoint={grant['endpoint']} ({grant['endpoint_url']}) via shim {grant['relay_url']} "
+            f"model={grant['served_model']} context={grant['context'] or '?'} ({grant['context_source'] or 'unknown'}) cwd={job.run_cwd}"
             f" background_tasks={'on' if background else 'off'}"
-            + (f" effort={effort}" if effort is not None else "")
-            + (f" sampling={sampling.describe(job.levers['sampling'])}"
-               if job.levers and job.levers.get("sampling") else "")
+            + (f" effort={grant['policy']['effort']}" if grant["policy"]["effort"] is not None else "")
+            + (f" sampling={grant['sampling_label']}" if grant["sampling_label"] else "")
         )
-        spec = SessionSpec(
-            defaults=d, shim_base_url=shim_base_url, background=background,
-            permission_mode=permission_mode, max_turns=max_turns, allowed_tools=allowed_tools,
-            system_prompt_append=system_prompt_append, resume_session=resume_session,
-            mcp_servers=mcp_servers, thinking=thinking, effort=effort,
-            strict_mcp_config=strict_mcp_config, setting_sources=setting_sources,
-        )
-        session_timeout = timeout_s or d.timeout_s
         # the session's own clock, for the blocking waits' cap rule (jobs.held_at_cap): armed
         # here, after the preamble, so it starts later than a run_agent wait's clock does
         job._session_timeout_s = float(session_timeout)
         job._session_deadline = time.monotonic() + session_timeout
         # Epic 6.3: the session itself is the harness's (harnesses/); everything around it
         # (the worktree, the clock, the status, the finish) is every harness's
-        await asyncio.wait_for(harness.run(job, res, spec), timeout=session_timeout)
+        await asyncio.wait_for(harness.run(job, spec), timeout=session_timeout)
         job.status = "failed" if job.error else "succeeded"
         if job.status == "succeeded" and job.result is None:
             job.error = "session ended without a result message"
             job.status = "failed"
     except asyncio.TimeoutError:
         job.status = "timeout"
-        job.error = (_ended_after_result(job, f"the timeout of {timeout_s or d.timeout_s} s")
-                     or f"exceeded timeout of {timeout_s or d.timeout_s}s")
+        job.error = (_ended_after_result(job, f"the timeout of {session_timeout} s")
+                     or f"exceeded timeout of {session_timeout}s")
     except asyncio.CancelledError:
         job.status = "cancelled"
         job.error = _ended_after_result(job, "a cancel") or "cancelled"
@@ -415,7 +402,7 @@ async def run_job(
         # either cancel is processed — DeepSeek review of 6005f94), and an exception from them
         # is a transcript line, never propagated past the tail.
         job.finished_at = time.time()
-        await _to_the_end(job, _finish(job, res, metrics_before, d.probe_timeout_s, sessions_at_start), "finish")
+        await _to_the_end(job, _finish(job, res, metrics_before, probe_timeout_s, sessions_at_start), "finish")
         # story 1.12: the transcript row is written here — after _finish, so the [metrics] and
         # [worktree]/[worktree-error] lines (and any [cancel] line the finish step absorbed) are
         # in it, and before _done.set()/changed(). A terminal row has its transcript row whenever
@@ -425,8 +412,8 @@ async def run_job(
         job.record_transcript()
         job._done.set()
         job.changed()
-        # retention: this job's own directory is new, so only older ones can go
-        await _to_the_end(job, asyncio.to_thread(prune, d.job_retention_days), "prune")
+        # retention prune: moved out of run_job with 7.7c (it read the config, which the job
+        # side may not); the hub's tick does it now (hub/tick.py, spec design review 5)
 
 
 async def _to_the_end(job: Job, aw: Any, what: str) -> None:

@@ -53,11 +53,11 @@ def test_the_harness_module_owns_its_session():
 
 
 def test_run_job_hands_the_session_to_the_harness(monkeypatch, tmp_path):
-    """The core calls ``harness.run(job, res, spec)`` once, inside its clock, with the job's
+    """The core calls ``harness.run(job, spec)`` once, inside its clock, with the grant's
     resolved settings; the status follows what the harness left on the job."""
     calls = []
 
-    async def fake_run(job, res, spec):
+    async def fake_run(job, spec):
         calls.append(spec)
         job.result = "ok"
 
@@ -75,21 +75,22 @@ def test_run_job_hands_the_session_to_the_harness(monkeypatch, tmp_path):
     from localagents.jobs import Job
 
     ep = Endpoint(name="e", base_url="http://e:8080", backend="llama.cpp")
-    reg = Registry(path=None, endpoints={"e": ep}, defaults=Defaults(job_retention_days=0, background_tasks=False),
-                   raw={}, local={})
+    defaults = Defaults(job_retention_days=0, background_tasks=False)
     res = Resolution(endpoint=ep, served_model="m")
     job = Job(id="j", task="t", model="m", endpoint="e", base_url=ep.url, cwd=str(tmp_path), run_cwd=str(tmp_path),
               isolation="none", log_dir=str(tmp_path / "log"))
     Path(job.log_dir).mkdir()
     monkeypatch.setattr(job, "record_transcript", lambda: None)
     monkeypatch.setattr(job, "changed", lambda: None)
-    asyncio.run(runner.run_job(job, reg, res, permission_mode="plan", max_turns=7, allowed_tools=None,
-                               system_prompt_append="x", resume_session=None, timeout_s=5,
-                               shim_base_url="http://shim"))
+    from grants import make_grant
+    asyncio.run(runner.run_job(
+        job, make_grant(defaults, res, permission_mode="plan", max_turns=7, allowed_tools=None,
+                        system_prompt_append="x", resume_session=None, timeout_s=5,
+                        relay_url="http://shim"), res=res))
     assert job.status == "succeeded" and job.result == "ok"
     assert len(calls) == 1
     spec = calls[0]
     assert isinstance(spec, SessionSpec)
-    assert (spec.permission_mode, spec.max_turns, spec.system_prompt_append, spec.background,
-            spec.shim_base_url) == ("plan", 7, "x", False, "http://shim")
-    assert spec.defaults is reg.defaults
+    assert (spec.policy.permission_mode, spec.policy.max_turns, spec.policy.caller_append,
+            spec.policy.background, spec.relay_url) == ("plan", 7, "x", False, "http://shim")
+    assert not hasattr(spec, "defaults")  # 7.7c: the spec is grant data, not the config object

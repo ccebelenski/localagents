@@ -40,10 +40,12 @@ def srv(tmp_path, monkeypatch):
     cfg.write_text("")
     monkeypatch.setenv("LOCALAGENTS_CONFIG", str(cfg))
     from localagents import jobs, server
+    from localagents.hub import submit as hub_submit
 
     store = jobs.JobStore()
     monkeypatch.setattr(server, "store", store)
-    monkeypatch.setattr(server, "_shim_port_recorded", True)  # no shim in these tests
+    # 7.7c: the relay port's once-flag is hub/submit.py's module state, not server's
+    monkeypatch.setattr(hub_submit, "_shim_port_recorded", True)  # no shim in these tests
     monkeypatch.setattr(server, "_ensure_sampler", lambda: None)  # no heartbeat task to cancel
     return SimpleNamespace(server=server, jobs=jobs, store=store, monkeypatch=monkeypatch)
 
@@ -78,12 +80,14 @@ def test_wait_job_answers_database_error_when_its_summary_cannot_be_read(srv):
 def test_run_agent_answers_database_error_when_its_final_summary_cannot_be_read(srv):
     """run_agent(wait_s>0) waits, the job settles, and the final job.summary() raised."""
     server = srv.server
-    from localagents.registry import Endpoint, Resolution
+    from localagents.registry import Defaults, Endpoint, Resolution
 
     ep = Endpoint(name="e", base_url="http://e:8080", backend="llama.cpp")
 
     class FakeReg:
-        defaults = SimpleNamespace(dump_requests=False, log_events=False, probe_timeout_s=1.0, harness="claude-code")
+        # 7.7c: submit resolves the session from these, so it is a real Defaults, not a
+        # stand-in for the four keys the old path happened to read
+        defaults = Defaults(dump_requests=False, log_events=False, probe_timeout_s=1.0, harness="claude-code")
         endpoints = {"e": ep}
         pools: dict = {}  # router 12 (pin moved): admission reads the facts and the pool
         sampling: dict = {}  # sampling (pin moved): start_job reads the sampler defaults
@@ -199,12 +203,14 @@ def test_run_agent_builds_its_final_record_once(srv):
     """Review of 7.4b (probe 3b): run_agent(wait_s>0) built the settled record inside the wait,
     ignored it and built it again. Same RULE as above."""
     server = srv.server
-    from localagents.registry import Endpoint, Resolution
+    from localagents.registry import Defaults, Endpoint, Resolution
 
     ep = Endpoint(name="e", base_url="http://e:8080", backend="llama.cpp")
 
     class FakeReg:
-        defaults = SimpleNamespace(dump_requests=False, log_events=False, probe_timeout_s=1.0, harness="claude-code")
+        # 7.7c: submit resolves the session from these, so it is a real Defaults, not a
+        # stand-in for the four keys the old path happened to read
+        defaults = Defaults(dump_requests=False, log_events=False, probe_timeout_s=1.0, harness="claude-code")
         endpoints = {"e": ep}
         pools: dict = {}
         sampling: dict = {}
@@ -261,12 +267,14 @@ def test_run_agent_answers_database_error_on_a_newer_schema_file(srv):
     fresh = srv.jobs.JobStore()  # a fresh store: the in-process jobs dict is empty, open fails
     srv.monkeypatch.setattr(srv.server, "store", fresh)
 
-    from localagents.registry import Endpoint, Resolution
+    from localagents.registry import Defaults, Endpoint, Resolution
 
     ep = Endpoint(name="e", base_url="http://e:8080", backend="llama.cpp")
 
     class FakeReg:
-        defaults = SimpleNamespace(dump_requests=False, log_events=False, probe_timeout_s=1.0, harness="claude-code")
+        # 7.7c: submit resolves the session from these, so it is a real Defaults, not a
+        # stand-in for the four keys the old path happened to read
+        defaults = Defaults(dump_requests=False, log_events=False, probe_timeout_s=1.0, harness="claude-code")
         endpoints = {}
 
         async def resolve(self, model=None, endpoint=None):
