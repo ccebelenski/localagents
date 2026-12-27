@@ -99,7 +99,9 @@ def _entry(job_id):
 async def _settle_tasks():
     """Cancel every job task this test started, inside its own loop, so loop close never
     reaches a queued job's loop (item 7's rule is tested on its own)."""
-    tasks = [j._task for j in server.store.jobs.values() if j._task is not None and not j._task.done()]
+    # story 7.7b: the tasks live in the front's own table now, keyed by job id
+    tasks = [server._tasks[j.id] for j in server.store.jobs.values()
+             if j.id in server._tasks and not server._tasks[j.id].done()]
     for t in tasks:
         t.cancel()
     await asyncio.gather(*tasks, return_exceptions=True)

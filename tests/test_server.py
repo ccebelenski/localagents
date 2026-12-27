@@ -43,6 +43,12 @@ def _prev_job(**kw):
         backend="llama.cpp", host="local", cwd="/tmp", run_cwd="/tmp", isolation="none", **kw,
     )
     job.session_id = "sess-1"
+    # story 7.7b: these fixtures stand for jobs past the queue handover (resumes, waits at
+    # the cap). A wait on a queued job with an open turn now waits through the queue with no
+    # deadline — the escape the task-less job used to have by in_queue reading its absent
+    # task is gone, because a task from start_job nets its settle through hub.turn_over and
+    # these fixtures have no task to net. Admitted says what they always meant: not queued.
+    job._admitted.set()
     return job
 
 
@@ -178,6 +184,12 @@ def test_progress_line_omits_zero_errors_and_the_tail_until_the_first_tool(reg, 
     monkeypatch.setattr(jobs, "PROGRESS_INTERVAL_S", 0.02)
     ctx = _Ctx()
     quiet, busy = _prev_job(), _prev_job()
+    # story 7.7b: a wait on a truly-queued job now waits through the queue unbounded (in_queue
+    # reads the turn; the end that used to come from a task-less job's absence is its done
+    # callback, which only a task from start_job has). These stand for sessions past admission
+    # with no rows yet — admitted, the state the handover leaves, so the cap is what runs.
+    quiet._admitted.set()
+    busy._admitted.set()
     busy.record_tool_call(time.time(), "Glob", "u1", '{"pattern": "*.py"}')  # result pending: no errors part
 
     async def run():
@@ -423,7 +435,7 @@ def test_shim_port_write_failure_cannot_orphan_a_queued_job(reg, monkeypatch):
     out = asyncio.run(go())
     assert out["error"] is None and out["status"] == "queued"  # a job record, not a refusal
     job = server.store.get(out["id"])
-    assert job._task is not None and started == [job.id]
+    assert server._tasks[job.id] is not None and started == [job.id]
     assert server._shim_port_recorded is False  # not recorded: the next call tries again
     monkeypatch.setattr(server.store, "describe_server", real)
     asyncio.run(go())
@@ -466,7 +478,7 @@ def test_nothing_between_new_and_the_task_can_orphan_a_job(reg, monkeypatch, cap
     out = asyncio.run(go())
     assert out["status"] == "queued"
     job = server.store.get(out["id"])
-    assert job._task is not None and started == [job.id]
+    assert server._tasks[job.id] is not None and started == [job.id]
     assert server._shim_port_recorded is False
     assert "shim_port" in capsys.readouterr().err
 
@@ -898,7 +910,7 @@ def test_run_agent_named_model_queues_when_sessions_are_full_and_force_skips(reg
         forced = await server.run_agent(task="c", model="default-model", cwd=str(tmp_path),
                                         admit="force")
         entries = {r["job_id"]: r for r in server.store.conn.execute("SELECT * FROM queue_entries")}
-        return first, second, forced, entries, server.store.get(second["id"])._task.done()
+        return first, second, forced, entries, server._tasks[second["id"]].done()
 
     first, second, forced, entries, second_done = asyncio.run(go())
     assert entries[first["id"]]["admitted"] is not None and entries[first["id"]]["forced"] == 0
@@ -980,7 +992,7 @@ def test_stalled_session_raises_a_notice_and_is_not_cancelled(reg, tmp_path, mon
     assert "[stalled] stalled: no progress for 16 min, endpoint up" in transcript
     assert transcript.count("[stalled]") == 1   # one notice per stall, not one per wake
     assert job.last_activity == "stalled: no progress for 16 min, endpoint up"
-    assert job.status == "running" and not job._task.cancelled()
+    assert job.status == "running" and not server._tasks[job.id].cancelled()
 
 
 def test_stall_notice_fires_with_an_empty_queue(reg, tmp_path):
@@ -1005,7 +1017,7 @@ def test_stall_notice_fires_with_an_empty_queue(reg, tmp_path):
     transcript = Path(job.log_dir, "transcript.txt").read_text()
     assert "[stalled] stalled: no progress for 16 min, endpoint up" in transcript
     assert transcript.count("[stalled]") == 1
-    assert job.status == "running" and not job._task.cancelled()
+    assert job.status == "running" and not server._tasks[job.id].cancelled()
 
 
 def test_sampler_skips_queued_jobs(reg, tmp_path, monkeypatch):
@@ -1405,6 +1417,17 @@ def test_wait_s_is_armed_at_admission_not_enqueue(reg, tmp_path, monkeypatch):
     monkeypatch.setattr(jobs, "PROGRESS_INTERVAL_S", 0.02)
     ctx = _Ctx()
 
+    # story 7.7b: this test's stub session must move the job to `running` as run_job does
+    # before its first suspension (runner.py:345-348). A task that ends while its job is
+    # still queued is now a settle (hub.turn_over's net, the deliberate change), so the old
+    # do-nothing stub would end its job at the handover instead of leaving it working.
+    async def session_like(job, *a, **kw):
+        job.status, job.started_at = "running", time.time()
+        job.changed()
+        await asyncio.sleep(30)
+
+    monkeypatch.setattr(server, "run_job", session_like)
+
     async def go():
         first = await server.run_agent(task="a", model="default-model", cwd=str(tmp_path))
         call = asyncio.create_task(server.run_agent(task="b", model="default-model",
@@ -1421,7 +1444,7 @@ def test_wait_s_is_armed_at_admission_not_enqueue(reg, tmp_path, monkeypatch):
 
     still, out, after_free = asyncio.run(go())
     assert still is True
-    assert out["status"] == "queued" and out["queue"] is None   # admitted; run_job never ran
+    assert out["status"] == "running" and out["queue"] is None   # admitted; the session works
     assert 0.25 <= after_free < 2.0   # the wait ran its 0.3 s from the admission
     assert any(re.fullmatch(r"queued #1, ~\d+ min", m or "") for _, _, m in ctx.reports), ctx.reports
 

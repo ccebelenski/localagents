@@ -1055,6 +1055,10 @@ def test_calibrate_wait_counts_from_admission(conn, probes, monkeypatch, tmp_pat
     admitted_at_wait: list[bool] = []
 
     async def one(job, settle):
+        keep: list = []  # story 7.7b: Job._task is gone; the queue phase now waits on the
+        # admission and settle events alone, so this task only needs a strong reference of its
+        # own to stay alive (the front's table is server._tasks, not this fake's concern)
+
         async def background():
             await asyncio.sleep(0.05)   # a session ahead of it in the queue
             settled = settle(job)       # the settles are plain or coroutine functions
@@ -1062,9 +1066,8 @@ def test_calibrate_wait_counts_from_admission(conn, probes, monkeypatch, tmp_pat
                 await settled
 
         async def start_job(**kw):
-            # the job's queue task, as start_job's _queue_then_run: the queue phase waits while
-            # it is alive (jobs.in_queue), and it is what admits the job
-            job._task = asyncio.create_task(background())
+            # the job's queue task, as start_job's _queue_then_run: it is what admits the job
+            keep.append(asyncio.create_task(background()))
             return job
 
         class Store:

@@ -270,8 +270,13 @@ def test_every_never_raise_line_goes_through_the_one_log_safe(monkeypatch):
     async def probe(self, e):
         return {"up": True, "models": ["m"]}
 
-    async def no_run(*a, **kw):
-        return None
+    async def no_run(job, *a, **kw):
+        # story 7.7b (pin moved): a stub that returns with its job still queued is a task
+        # gone while queued now, and hub.turn_over nets it — one extra [queue] line this
+        # test's exact heard== would not expect. run_job marks running before its long
+        # haul (runner.py:345-348), so the stub does that and the heard stays the one line.
+        job.status = "running"
+        job.changed()
 
     async def no_start():
         return 0

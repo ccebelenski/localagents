@@ -550,9 +550,12 @@ def test_wait_job_on_a_job_cancelled_while_queued_returns_at_once(live, monkeypa
     assert took < 1, took
 
 
-def test_a_queue_task_that_ends_without_admitting_ends_the_queue_phase(monkeypatch):
-    """jobs.in_queue: a queued job whose queue task ended without admitting or settling it has
-    nothing left that could admit it; the wait's cap runs from there instead of forever."""
+def test_a_queue_task_that_ends_without_admitting_ends_the_queue_phase():
+    """jobs.in_queue, moved to story 7.7b's deliberate change: a queued job whose queue task
+    ended without admitting or settling it no longer leaves the wait to run its cap against a
+    task that can no longer admit — the front's done callback (hub.turn_over, the line
+    start_job attaches) nets the job: dropped, `server exited while queued`, settled, and the
+    queue phase ends there. The row stays queued for the stale-owner rule."""
     job = server.store.new(task="t", model="m", endpoint="e", base_url="http://e:8080", backend="llama.cpp",
                            host="local", cwd="/tmp", run_cwd="/tmp", isolation="none")
 
@@ -561,16 +564,20 @@ def test_a_queue_task_that_ends_without_admitting_ends_the_queue_phase(monkeypat
             await asyncio.sleep(0.1)
             raise RuntimeError("the queue loop died")
 
-        job._task = asyncio.create_task(broken_queue())
+        task = asyncio.create_task(broken_queue())
+        task.add_done_callback(lambda _t, jid=job.id: server.hub.turn_over(jid))  # as start_job's does
         t0 = time.monotonic()
-        got = await server.store.wait(job.id, 0.1, settle=True, from_admission=True)
+        got = await server.store.wait(job.id, 5, settle=True, from_admission=True)
         with pytest.raises(RuntimeError):
-            await job._task
+            await task
         return got, time.monotonic() - t0
 
     got, took = asyncio.run(go())
-    assert got.status == "queued" and not got.settled
-    assert 0.15 <= took < 1, took
+    assert (got.status, got.error) == ("dropped", "server exited while queued")
+    assert got.settled
+    assert 0.09 <= took < 1, took  # the net at the task's end (0.1 s), not the 5 s cap
+    row = server.store.conn.execute("SELECT status FROM jobs WHERE id = ?", (job.id,)).fetchone()
+    assert row["status"] == "queued"  # the row is not this exit's to write
 
 
 def test_cancel_job_reports_progress_while_the_teardown_settles(live, monkeypatch):

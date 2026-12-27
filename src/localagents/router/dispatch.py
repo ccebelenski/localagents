@@ -32,6 +32,7 @@ import httpx
 
 from localagents import db
 from localagents.hub import live
+from localagents.hub import settle as hub_settle
 from localagents.jobs import Job, JobStore
 from localagents.registry import Endpoint, Registry, Resolution, backend_kind
 from localagents.router import definitions, queue, scorecard
@@ -718,10 +719,13 @@ def new_job(store: JobStore, *, priority: str, forced: bool = False, routed: Rou
 
 
 def _mark_admitted(conn: sqlite3.Connection, job: Job, now: float) -> None:
-    job._admitted.set()
-    job._queue_estimate = None
+    """The ticket's ``admitted`` first, the admitted event after its commit: ``wait_turn``
+    grants on the event with no wake, so an event set ahead of a write that then fails (a
+    locked database) would skip the loop whose wake repeats the mark."""
     with db.immediate(conn):
         conn.execute("UPDATE router_tickets SET admitted = ? WHERE job_id = ?", (now, job.id))
+    job._admitted.set()
+    job._queue_estimate = None
 
 
 def try_admit_now(conn: sqlite3.Connection, job: Job, facts: Facts, now: float) -> bool:
@@ -864,8 +868,7 @@ def _settle_from_row(job: Job, row: sqlite3.Row | None) -> None:
     else:
         job.status, job.error, job.finished_at = row["status"], row["error"], row["finished_at"]
     job._log_safe(f"[queue] left the queue: {job.status} ({job.error})")
-    job.record_transcript()
-    job._done.set()
+    hub_settle.settle(job, transcript=True)
 
 
 def end_queued(conn: sqlite3.Connection, job: Job, error: str, now: float | None = None) -> None:
@@ -894,8 +897,23 @@ def end_queued(conn: sqlite3.Connection, job: Job, error: str, now: float | None
     job.status, job.error, job.finished_at = "dropped", error, now
     job._log_safe(f"[queue] dropped: {error}")
     job.changed()  # the in-memory record now agrees with the row; a failure is a logged line
-    job.record_transcript()
-    job._done.set()
+    hub_settle.settle(job, transcript=True)
+
+
+def end_server_exited(job: Job) -> None:
+    """The in-memory end of a queue-side exit no cancel asked for (fix wave 3 N1's other side,
+    and spec point 15's shared owner of these four lines): the ROW stays ``queued`` with its
+    entry, for the stale-owner rule to settle once this server's heartbeat stops, and the live
+    record settles ``dropped`` with ``server exited while queued`` so a caller still waiting
+    on it in this process is told what happened, not left hanging. Two callers:
+    ``admit_or_wait``'s CancelledError branch (the server leaving under the task) and
+    ``Hub.turn_over``'s net for a task that is gone while its job is still ``queued``."""
+    if job.settled:
+        return
+    job.status, job.error, job.finished_at = "dropped", SERVER_EXITED_WHILE_QUEUED, time.time()
+    job._log_safe(f"[queue] {SERVER_EXITED_WHILE_QUEUED}; the row stays queued for the"
+                  " stale-owner rule")
+    hub_settle.settle(job, transcript=False)  # no changed(): the row is not this exit's to write
 
 
 def _row_changed(job: Job, probe: dict) -> str | None:
@@ -1088,8 +1106,18 @@ async def _wake(store: JobStore, conn: sqlite3.Connection, job: Job, reg: Regist
     else:
         facts = await endpoint_facts(reg, conn, ep, job.model, now, endpoint_id=job.endpoint_id)
         why = _row_changed(job, facts.probe)
+    if job.settled:
+        # settled while this wake was suspended above (turn_over's net, or a cancel whose stop
+        # of the waiting call was swallowed): no mark, no divert and no session claim for a
+        # job that gets none
+        return True
     if entry["admitted"] is not None and facts is not None and why is None:
-        _mark_admitted(conn, job, now)   # admitted by an earlier wake whose return was lost
+        # admitted by an earlier attempt whose mark or return was lost. The entry was read
+        # before the suspensions above, so the admission is asked again under its lock
+        # (``queue.try_admit`` answers True for an admitted entry whose job is still live):
+        # an entry dropped meanwhile is not marked, and the next wake settles from the row.
+        if not try_admit_now(conn, job, facts, now):
+            return False
         return Resolution.make(facts.endpoint, job.model, facts.probe)
     if why is not None:
         if queue.position(conn, job.id, time.time()) <= 1:
@@ -1100,6 +1128,8 @@ async def _wake(store: JobStore, conn: sqlite3.Connection, job: Job, reg: Regist
         moved = await _reapply(conn, job, reg, routed, facts, now)
         if moved is not None:
             facts = moved
+        if job.settled:
+            return True   # settled during the re-application's own suspensions: as above
     now = time.time()
     if try_admit_now(conn, job, facts, now):
         job._log_safe(f"[queue] admitted on {job.endpoint} after {now - (job.created_at or now):.0f} s")
@@ -1117,9 +1147,15 @@ async def admit_or_wait(store: JobStore, conn: sqlite3.Connection, job: Job, reg
     raises is logged and retried: an exception never ends the loop or leaves the job queued
     without its task.
 
-    A cancel splits two ways (fix wave 3, N1). ``cancel_job`` sets ``job._cancel_requested``
-    before it cancels the task: the operator asked, so the job is ``dropped``, ``cancelled
-    while queued``, in the row and in memory. Any other CancelledError is the server leaving
+    A cancel splits two ways (fix wave 3, N1). ``cancel_job`` sets ``job._cancel_requested``:
+    the operator asked, so the job is ``dropped``, ``cancelled while queued``, in the row and
+    in memory — since story 7.7b that drop is the ``cancel`` act's own, which then cancels the
+    waiting ``wait_turn`` call (``job._turn_call``) so a wake in flight stops where it stands
+    (a stop swallowed by a deadline expiring in the same loop turn is caught by the settled
+    checks in ``_wake`` and in the loop);
+    the CancelledError that arrives with the mark set is answered the same way, a no-op on a
+    job already settled. Any other
+    CancelledError is the server leaving
     (its loop closing, stdio gone): nobody asked to end the job, so the ROW is left ``queued``
     with its entry, for the stale-owner rule to settle once this server's heartbeat stops (the
     next live server's sweep marks it ``lost`` with its existing words, and its admission skips
@@ -1136,6 +1172,12 @@ async def admit_or_wait(store: JobStore, conn: sqlite3.Connection, job: Job, reg
             except asyncio.TimeoutError:
                 pass
             ev.clear()
+            if job.settled:
+                # settled from outside this loop (turn_over's net, or a cancel whose stop of
+                # this call was swallowed): leave now. A further _wake would write this job's
+                # transcript row a second time when its row has left ``queued``, and could
+                # admit it and hold a session when the row has not (spec point 15).
+                return None
             try:
                 got = await _wake(store, conn, job, reg, routed)
             except Exception as e:  # noqa: BLE001 -- §14: logged, the job stays queued, retried
@@ -1148,11 +1190,8 @@ async def admit_or_wait(store: JobStore, conn: sqlite3.Connection, job: Job, reg
     except asyncio.CancelledError:
         if job._cancel_requested:
             end_queued(conn, job, CANCELLED_WHILE_QUEUED)
-        elif not job.settled:
-            job.status, job.error, job.finished_at = "dropped", SERVER_EXITED_WHILE_QUEUED, time.time()
-            job._log_safe(f"[queue] {SERVER_EXITED_WHILE_QUEUED}; the row stays queued for the"
-                          " stale-owner rule")
-            job._done.set()   # no changed(): the row is not this exit's to write
+        else:
+            end_server_exited(job)  # settled guard inside it, as the old `elif` read
         return None
     finally:
         _WAKERS.discard(ev)

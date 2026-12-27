@@ -121,6 +121,11 @@ def test_wait_jobs_answers_database_error_when_a_done_summary_cannot_be_read(srv
     done._done.set()
     done.changed()
     running = make_job(srv)
+    # story 7.7b: the name is the intent — a session past admission. A hand-built job left
+    # `queued` is now waited on through the queue with no deadline (nothing admits it), and
+    # the wait through that phase would never reach the cap this test waits for.
+    running.status = "running"
+    running.changed()
     break_tool_calls(srv.store)
     out = asyncio.run(server.wait_jobs([done.id, running.id], timeout_s=0.1))
     assert out["error"] == "database_error"

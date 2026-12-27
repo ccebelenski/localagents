@@ -109,31 +109,36 @@ def oldest_first(job: "Job") -> tuple[bool, float]:
 
 
 def in_queue(job: "Job") -> bool:
-    """The job waits in this process's queue: `queued`, not admitted, and its queue task
-    (server._queue_then_run, which start_job always creates) still alive. Without a live task
-    nothing can admit the job (a task that ended without admitting or settling it; a Job built
-    outside start_job), so a blocking wait's queue phase (wait_through_queue) never outlasts
-    the task that would end it."""
+    """The job waits in this process's queue: `queued`, not admitted, and its turn still
+    open (`pending` before the handover, `waiting` while the ``hub.wait_turn`` call is
+    inside its loop). A granted turn means the session was handed over and a settled one
+    means the job left; the turn replaced the front's task as the live signal in story 7.7b
+    (spec point 15): the task lives in the front's own table now, and a task that ends while
+    the job is still queued settles it (``hub.turn_over``'s net), so a blocking wait's queue
+    phase (wait_through_queue) never outlasts the handover that would end it."""
     return (job.status == "queued" and not job._admitted.is_set()
-            and job._task is not None and not job._task.done())
+            and job._turn in ("pending", "waiting"))
 
 
 async def wait_through_queue(job: "Job", progress: Callable[["Job"], Awaitable[None]] | None = None,
                              interval_s: float | None = None) -> None:
     """A blocking wait's queue phase (design §7 "Accepted"): while the job is in_queue, wait with
     no deadline (the caller's own cancel bounds it; admit='now' is the way not to wait),
-    awaiting `progress` every interval (the server's reporter says `queued #n, ~m min`). Returns
-    at the admission, at the settle (dropped, cancelled while queued), or when the job's queue
-    task ended without either. JobStore.wait(from_admission=True) runs it before its cap starts."""
+    awaiting `progress` every interval (the server's reporter says `queued #n, ~m min`). The
+    wait is on the two events alone — the admission and the settle (story 7.7b): it returns at
+    the admission or at the settle (dropped, cancelled while queued, server exited while
+    queued), and a task gone while the job was still queued is a settle too (``hub.turn_over``),
+    which is what the job's queue task used to signal by ending.
+    JobStore.wait(from_admission=True) runs it before its cap starts."""
     if interval_s is None:
         interval_s = PROGRESS_INTERVAL_S  # read at call time so tests can shorten it
     while in_queue(job):
         waits = [asyncio.ensure_future(job._admitted.wait()), asyncio.ensure_future(job._done.wait())]
         try:
-            done, _ = await asyncio.wait([*waits, job._task], timeout=interval_s,
+            done, _ = await asyncio.wait(waits, timeout=interval_s,
                                          return_when=asyncio.FIRST_COMPLETED)
         finally:
-            for f in waits:  # never the job's own task: asyncio.wait does not cancel it
+            for f in waits:  # asyncio.wait does not cancel them; this phase always does
                 f.cancel()
         if not done and progress is not None and in_queue(job):
             await progress(job)
@@ -219,7 +224,9 @@ class Job:
     # router 9d: the caller's thinking/effort levers, read by the shim on every /v1/messages
     # request; not a column (the requests row notes what was applied) and not in summary()
     levers: dict[str, Any] | None = None
-    _task: asyncio.Task | None = field(default=None, repr=False)
+    # the job's asyncio task left the record with story 7.7b (spec point 15): the front
+    # keeps its tasks in server._tasks, keyed by job id, and the queue handover the waits
+    # used to read the task for is the _turn field below
     # Epic 6.6: a harness's view of each request the shim relays for this job, ``(path, body)``
     # after the API version prepared it (6.7: OpenCode's compactions); set by the harness's run
     _on_request: Callable[[str, dict[str, Any]], None] | None = field(default=None, repr=False)
@@ -227,6 +234,16 @@ class Job:
     # there, design §7 "Accepted"); the routing context a queued routed job's wakes re-apply;
     # the latest expected wait a wake computed; the last progress moment a stall notice named
     _admitted: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
+    # story 7.7b (spec point 15): the queue handover. ``pending`` from submit (whether or not
+    # submit admitted the job), ``waiting`` while a wait_turn call is inside its loop,
+    # ``granted`` when that call hands the session over, ``ended`` when the job left without
+    # one. wait_turn is the only writer of waiting and granted, hub.settle.settle the only
+    # writer of ended; jobs.in_queue reads it where it read the front's task
+    _turn: str = field(default="pending", repr=False)
+    # the wait_turn call that is inside its loop for this job, while it is (the hub's handle on
+    # its own waiting call, set and cleared by wait_turn alone): cancel stops it there, so a
+    # wake suspended in a probe goes no further for a job that was just dropped
+    _turn_call: asyncio.Task | None = field(default=None, repr=False)
     _route: Any = field(default=None, repr=False)
     # story 7.7a: the resolution the job was recorded against, set by the hub's submit act;
     # the front's task hands it to run_job beside the queue answer. Story 7.7c replaces it

@@ -21,12 +21,11 @@ from .clients import GUIDANCE  # the text's home is clients/ (story 7.7a); the r
 from . import sampling as sampler
 from .jobs import Job, JobStore, prune, state_dir
 from .registry import Registry, config_path
-from .router import dispatch
 # the brief's pointer read moved to the front in story 7.7a: the hub never touches the file
 # system with a cwd, so resolve_brief (and its refusal dict) are called here, for every job
 from .router.decision import BriefUnresolved, resolve_brief
 from .hub import waits
-from .hub.core import Hub, foreign_or_unknown, is_database_error
+from .hub.core import Hub
 # the tick's period, whose one definition moved to the hub with the tick (story 7.5); this
 # module's beat loop sleeps on it, and monitor/smoke.py reads it here for its own loop
 from .hub.tick import LOAD_SAMPLE_S
@@ -214,20 +213,26 @@ class JobRefused(Exception):
         self.reply = reply
 
 
-async def _queue_then_run(job: Job, reg: Registry, res: Any, admitted: bool,
-                          run_kw: dict[str, Any]) -> None:
+# the front's own table of the job tasks, keyed by job id (story 7.7b: Job._task is gone —
+# the queue handover is the hub's turn, and this table is where the front keeps what it and
+# only it can stop). Entries are not removed: the store keeps every Job for the process's
+# life in the same way, so the table outlives no job and forgets no task.
+_tasks: dict[str, asyncio.Task] = {}
+
+
+async def _queue_then_run(job: Job, run_kw: dict[str, Any]) -> None:
     """The job's task: the queue first (design §7: admission sits before the session, so the
-    runner's ``timeout_s`` wraps the session only), then run_job. A job that leaves the queue
-    without a session never reaches run_job; admit_or_wait has settled it. Every session that
-    ends here wakes this process's queued jobs."""
-    try:
-        if not admitted:
-            res = await dispatch.admit_or_wait(store, store.conn, job, reg)
-            if res is None:
-                return
-        await run_job(job, reg, res, **run_kw)
-    finally:
-        dispatch.notify()
+    runner's ``timeout_s`` wraps the session only), then run_job. The handover is the hub's
+    act ``wait_turn``: a job that leaves the queue without a session never reaches run_job
+    (the turn answers ``ended`` and the settle has settled it), and nothing may suspend
+    between the answer and run_job's first line. Every exit of this task — the end without
+    a session, the finished session, and a cancel before the first step that runs no line of
+    this coroutine — is the done callback's (start_job attaches ``hub.turn_over``): it wakes
+    this process's queued jobs, which is what this task's ``finally`` used to do."""
+    turn = await hub.wait_turn(job.id)
+    if turn.get("turn") != "granted":
+        return
+    await run_job(job, job._registry, job._resolution, **run_kw)
 
 
 async def start_job(
@@ -276,8 +281,8 @@ async def start_job(
     or ``defaults.model``) is routed (design §4): the brief is scored and a REAL row chosen;
     the record names that row's endpoint and served id and carries ``routed_by`` and a ticket. Every
     job, routed or named, gets a queue entry in the transaction that records it, and one
-    admission attempt before its task starts; a job that cannot admit waits in its task
-    (``dispatch.admit_or_wait``) and the runner starts only at admission. ``admit``: ``queue``
+    admission attempt before its task starts; a job that cannot admit waits in its task on
+    the hub's ``wait_turn`` act and the runner starts only at admission. ``admit``: ``queue``
     waits, ``now`` refuses with ``would_queue`` and creates no job, ``force`` writes an admitted
     entry and skips the wait (§7). ``avoid_job`` filters that job's served id from the routed
     choice and refuses a named model serving it (§7 "Decided"). ``priority`` and
@@ -331,11 +336,16 @@ async def start_job(
         except Exception as e:  # noqa: BLE001
             job._log_safe(f"[db-error] shim_port: {type(e).__name__}: {e}")
     _ensure_sampler()
-    # the resolution the job runs on is the hub's live record's (job._resolution, 7.7a); the
-    # relay URL is this process's fact, added to the act's run set here and nowhere else
-    job._task = asyncio.create_task(_queue_then_run(
-        job, job._registry, job._resolution, reply["admitted"],
-        {**reply["run"], "shim_base_url": shim.base_url_for(job.id)}))
+    # the resolution the job runs on is the hub's live record's (job._resolution, 7.7a; a
+    # granted wait_turn replaces it with the one its loop's wake diverted to, 7.7b); the
+    # relay URL is this process's fact, added to the act's run set here and nowhere else.
+    # Nothing between new() and create_task may raise (the comment above); nothing after
+    # create_task may raise either: the done callback is what nets the job if the task dies
+    # before its session, so it is attached here, at the task's birth, and nowhere else.
+    task = asyncio.create_task(_queue_then_run(
+        job, {**reply["run"], "shim_base_url": shim.base_url_for(job.id)}))
+    _tasks[job.id] = task
+    task.add_done_callback(lambda _t, jid=job.id: hub.turn_over(jid))
     return job
 
 
@@ -551,49 +561,39 @@ async def cancel_job(job_id: str, ctx: Context | None = None) -> dict[str, Any]:
     `cancelled while queued`, started_at null.
     Returns the final record once the session's teardown has settled it (seconds, up to
     2 minutes), with progress meanwhile; one not settled by then carries a `note` saying so."""
-    try:
-        job = store.get(job_id)
-    except KeyError as e:
-        # the hub's answer (7.7a): the resume preamble moved there and took this refusal with
-        # it; cancel is its other caller
-        return foreign_or_unknown(store, job_id, e)
-    if not job.done and job._task:
-        # fix wave 3 (N1): this cancel is the operator's, so the queue loop's CancelledError
-        # writes `cancelled while queued`; a cancel without the mark is the server exiting
-        job._cancel_requested = True
-        if job.status == "queued" and not job._admitted.is_set():
-            # router 12: a job waiting in our queue leaves it without a session, here and now
-            # (design §7 "Accepted": dropped, "cancelled while queued"): a task cancelled before
-            # its first step never runs a line of its loop, so the drop cannot be left to it
-            dispatch.end_queued(store.conn, job, dispatch.CANCELLED_WHILE_QUEUED)
-        job._task.cancel()
-        if job.status == "queued":
-            await asyncio.sleep(0)  # let the cancel land
-            if job._task.done() and not job.settled:
-                # admitted, but the task was cancelled before run_job's first line: no session
-                # was ever started, so it is the same never-ran drop
-                dispatch.end_queued(store.conn, job, dispatch.CANCELLED_WHILE_QUEUED)
+    # the act (7.7b) marks the cancel as asked and drops a queued job there and then; a
+    # refusal (unknown_job, foreign_job, database_error) has no "session" key and is the
+    # whole answer, as the store.get guard's dict was before
+    reply = await hub.cancel(job_id)
+    if "session" not in reply:
+        return reply
+    # No suspension between the answer and the cancel: a session that is running now is
+    # stopped now, and a done job's task is left alone (the act's `session` is false for it
+    # — its finally is finishing a session nobody asked to stop twice)
+    if reply["session"]:
+        task = _tasks.get(job_id)
+        if task is not None:
+            task.cancel()
     # a done job whose finally is still finishing its worktree gets the same wait as a cancelled
     # one: the record handed back is the settled one, with kept/note (DeepSeek review of 6005f94).
     # The wait is the settle hold alone (no cap of its own: 0): a cancelled or done job is held
     # (held_at_cap) until it settles or jobs.SETTLE_BACKSTOP_S passes, the one owner of how long
-    # a teardown may take (the SDK's close alone can take ~20 s)
+    # a teardown may take (the SDK's close alone can take ~20 s). The hub's one-job wait form
+    # is exactly that hold with this tool's progress line (story 7.4b's reporter, built there).
     t0 = time.monotonic()
-    # the hub-private reporter import is transitional: story 7.7 moves this settle hold into
-    # the hub's own `cancel` act (7.4b)
-    await store.wait(job_id, 0, progress=waits._progress_reporter(store, _progress_sink(ctx)), settle=True)
-    out = await hub.job_record(job.id)
-    if is_database_error(out):
+    out = await hub.wait([job_id], 0, "all", _progress_sink(ctx), form="job")
+    if "error" in out:
         # the record cancel_job waited for cannot be built: answer database_error, not the
-        # exception (story 1.9a row 1) — hub.job_record returns that dict where the old helper
-        # raised into this site's own guard. No note: the settle is not what failed here, and
-        # the reply must stay the plain database_error dict the guard used to give.
+        # exception (story 1.9a row 1). No note: the settle is not what failed here, and the
+        # reply must stay the plain database_error dict the guard used to give.
         return out
-    if not job.settled:
+    entry = out["jobs"][0]
+    record = entry["record"]
+    if not entry["settled"]:
         # the settle wait ran out: say so, with the time it waited — the record is mid-finally
         # and may still move (story 1.9 item 3)
-        out["note"] = f"cancel requested; the job had not settled after {round(time.monotonic() - t0)} s"
-    return out
+        record["note"] = f"cancel requested; the job had not settled after {round(time.monotonic() - t0)} s"
+    return record
 
 
 # ---------------------------------------------------------------- one-shot

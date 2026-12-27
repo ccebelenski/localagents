@@ -41,9 +41,10 @@ KNOWN: dict[str, set[str]] = {
     "harnesses/opencode.py": {"localagents.derive", "localagents.jobs", "localagents.registry"},
     "runner.py": {"localagents.derive", "localagents.jobs", "localagents.registry",
                   "localagents.router.feedback"},
+    # story 7.7b: the queue handover moved behind the hub (wait_turn, cancel, turn_over), so
+    # the front's import of router.dispatch went with it
     "server.py": {"localagents.jobs", "localagents.registry",
-                  "localagents.router.decision", "localagents.router.dispatch",
-                  "localagents.shim"},
+                  "localagents.router.decision", "localagents.shim"},
     "status.py": {"localagents.db", "localagents.derive", "sqlite3"},
 }
 

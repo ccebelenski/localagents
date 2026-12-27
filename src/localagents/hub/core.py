@@ -694,6 +694,42 @@ class Hub:
         from . import submit as _submit  # call time: hub.submit imports _database_error from here
         return await _submit.submit(self._store_of(), self._reg_of, self._shim_of, request)
 
+    # ----- the turn (story 7.7b) -----
+
+    @data_only
+    async def wait_turn(self, job_id: str) -> dict[str, Any]:
+        """The front's turn at the queue (spec point 15): ``{"turn": "granted"}`` when the
+        session is the front's to run — at once for a job ``submit`` admitted, with no
+        suspension — or ``{"turn": "ended"}`` when the job left without one; a call for a
+        turn that is not ``pending`` is refused with ``bad_argument`` and changes nothing.
+        Between lies today's ``admit_or_wait`` loop, whose resolution a wake diverted to is
+        kept on the live record for the front. The body is ``turn.wait_turn``; the module is
+        imported inside because it reads this one's helpers, as with ``submit``."""
+        from . import turn as _turn
+        return await _turn.wait_turn(self._store_of(), job_id)
+
+    @data_only
+    async def cancel(self, job_id: str) -> dict[str, Any]:
+        """Mark the cancel as asked and drop a queued job there and then, through the one
+        settle; ``{"session": <bool>}`` says whether a task is left to stop — true only for
+        a job whose status is ``running``, so a done job in its teardown answers false and
+        its task is untouched. Nothing in it suspends: the front goes from the answer, with
+        no suspension between, to cancelling its own task when told and into the settle
+        hold. Today's unknown and foreign refusals answer the whole call. The body is
+        ``turn.cancel``."""
+        from . import turn as _turn
+        return await _turn.cancel(self._store_of(), job_id)
+
+    @data_only
+    def turn_over(self, job_id: str) -> None:
+        """The front's done callback for every job's task (a plain act, like the session
+        acts): wake the queue, and for a job still ``queued`` and not settled end it as a
+        cancelled ``wait_turn`` would — ``cancelled while queued`` in the row when a cancel
+        was asked, the in-memory ``server exited while queued`` otherwise. Never raises:
+        a done callback's exception would vanish into asyncio. The body is ``turn.turn_over``."""
+        from . import turn as _turn
+        _turn.turn_over(self._store_of(), job_id)
+
     def live(self, job_id: str) -> Job:
         """THE transitional accessor (spec "Settled by the design review", 10): the hub's live
         record — the ``Job`` object — for a job id this store holds. Not an act: no

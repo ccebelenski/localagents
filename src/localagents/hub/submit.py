@@ -40,6 +40,7 @@ from ..router import dispatch
 from ..router import queue as router_queue
 from ..router.decision import BriefUnresolved, DecisionUnavailable
 from .core import _database_error, foreign_or_unknown
+from .settle import settle
 
 
 class _Refused(Exception):
@@ -404,7 +405,7 @@ async def _submit(store: JobStore, reg_of: Callable[[], Registry],
             dropped = False
         if dropped:
             job.status, job.error, job.finished_at = "dropped", dispatch.ADMIT_NOW_LOST_RACE, time.time()
-            job._done.set()
+            settle(job, transcript=False)
             reply = dispatch.would_queue(1, job._queue_estimate,
                                          dispatch.alternatives(routed.decision) if routed else [],
                                          routed.ticket if routed else copied)
