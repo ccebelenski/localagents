@@ -1,0 +1,230 @@
+# The hub boundary: design (2026-12-26)
+
+Operator, 2026-12-26: "API rationalization and formalization should be the first done - no
+casual cross-cutting calls allowed anymore and real boundaries exist." "SPOC/Single Owner is
+probably the rule for testability and maintenance, and the API becomes a 'business layer'
+REST-like system, not low level data access which would be too 'chatty'." "I say go on Step 1,
+with proper scoping ... After that we can step back and consider step 2 again."
+
+The inventory this design rests on is `t/AUDIT-api-2026-12-26.md` (DeepSeek, job 78df0f36; ten
+of its claims were checked against the code by the coordinator, the rest were read and not
+checked line by line). A story that relies on one of its rows checks the row first.
+
+## Intent
+
+Today every part of the package opens the store and reads or writes what it needs: 21 modules
+run SQL, the `jobs` table is named from 61 places outside `db.py`, and `server.py` makes 43
+calls into the router across 32 functions. Several facts are derived in more than one place and
+held equal by tests.
+
+Step 1 draws one line through the package. On one side is the **hub**: the store, the config,
+the queue, the router, the scorecard, the monitor and the relay to the model endpoints. On the
+other is the **job side**: the MCP tools a coordinator calls, the session loop, the harnesses,
+the worktree and everything that needs the job's own files. The job side reaches the hub only
+through one interface of whole acts. Everything still runs in one process, as today.
+
+Step 2 (a hub on another machine, reached over the network) is not part of this work and is
+decided after it. Step 1 is written so that step 2 would be a transport behind the interface
+and nothing more.
+
+## Goals
+
+- One interface, `localagents.hub.Hub`, of about twenty acts in six groups. Each act is a whole
+  piece of business (submit a job, wait for a turn, report a finish), with data in and data out.
+- A job-side module imports nothing of the store: no `db`, no `sqlite3`, no `router`, no
+  `derive`, no connection, no `Job` that carries one.
+- Each fact the audit found derived twice has one owner, and the other derivations call it.
+- A mechanical test holds the line: it fails when a job-side module gains a store import, and it
+  can run the whole suite with every hub call's arguments and return passed through JSON.
+- Tests get narrower: a hub act is tested against a store, a job-side module against a fake hub.
+
+## Non-goals
+
+- No network, no daemon, no authentication. One process per coordinator session, as today.
+- No schema change. The store stays at version 14 (a bump on main migrates the store under
+  every running session at once).
+- No change to what a coordinator sees from the eleven MCP tools, except the three listed under
+  "Deliberate changes".
+- Several MCP server processes still share one store file, so a job owned by another process
+  still exists. Step 1 hides that behind the hub's reads and waits; only step 2 can delete it.
+- The diff gates still need a job that ran with `isolation: worktree`. Reading the diff of
+  whatever git tree a job ran in is a separate decision.
+
+## Anti-goals
+
+- An interface of table access (`get_row`, `update_job_field`). An act that a caller needs two
+  calls to complete is cut wrong.
+- A second way in. A job-side module that "only reads" through `derive` or a connection is the
+  thing this work removes.
+- A second derivation that agrees today. Where a story finds one it moves the callers to the
+  owner; it does not add a test that pins two copies equal.
+- A rewrite. Functions move behind the interface and keep their behaviour and their tests'
+  intent; a story that finds itself redesigning the queue or the router has left its scope.
+
+## The two sides
+
+**Hub side** (may open the store, load the config, probe and call the endpoints):
+`db.py`, `derive.py`, `registry.py`, `sampling.py`, `shim*.py` (the relay holds the endpoint
+key and writes the `requests` rows), all of `router/`, all of `monitor/`, and the new `hub/`
+package. `jobs.py` splits: the store half (rows, the live record a wait reads) is the hub's.
+
+**Job side** (may touch the job's working directory, git, child processes, its own pid):
+`runner.py`, `harnesses/`, `clients/`, `server.py` (the MCP tools become a thin front: argument
+checks that need the job machine's filesystem, one or two hub calls, the reply), `status.py`
+(rendering), the reading of a pointer brief's file, and the git reads that feed the gates.
+
+**Shared, importable by both** (no store, no filesystem of either side): the data shapes of the
+interface, constants such as the terminal statuses, pure text helpers.
+
+Calibration (`router/calibrate.py`) and the router's own MCP server (`router/mcp.py`) sit on
+the hub side but contain job-side acts today (calibration runs sessions; the router's tools
+read brief files at `mcp.py:144-166` and `:235-237`). Story 7.10 turns each into a
+front over the same interface.
+
+## The interface
+
+Rules for every act:
+
+1. Arguments and returns are plain data: `dict`, `list`, `str`, numbers, `bool`, `None`, and
+   dataclasses of those. No connection, no `Job`, no `Endpoint`, no callable, with the one
+   exception named in `wait`.
+2. An act is one unit for its caller. Where it writes, it writes in one transaction unless the
+   act's text below says otherwise and why.
+3. A path in an argument is a label the hub stores and shows. The hub never opens it.
+4. A store failure in an act that answers is the `database_error` reply of today. A store
+   failure in `report` or `finish` never fails the job (today's rule, `jobs.py:331`: "the
+   database observes the job; a locked or broken db must never fail the job itself").
+5. Request-and-answer acts are `async`. `report` is a plain call that returns at once.
+
+### Session (the coordinator's MCP server process, as the hub sees it)
+
+| act | replaces | notes |
+| --- | --- | --- |
+| `open_session(facts) -> session_id` | `JobStore._open` (`jobs.py:552`), `set_client` (`:631`), `describe_server` (`:641`) | `facts`: pid, owner pid, cwd, build stamp, client, transport, config path. The job side supplies them; the hub writes the row. |
+| `beat(session_id)` | `heartbeat` (`jobs.py:654`) | The rest of today's 10-second tick (`server.py:423-513`: endpoint load, stall scan, repair of settled drops, the lost-job sweep) is the hub's own timer, started by `open_session`. |
+| `close_session(session_id)` | `JobStore.close` (`jobs.py:661`) | |
+
+### Fleet and config
+
+| act | replaces | notes |
+| --- | --- | --- |
+| `fleet_view() -> dict` | the body of `list_models` (`server.py:145`) | Everything in today's reply except `server_cwd`, which the front adds. |
+| `register_endpoint(...) -> dict` | `server.py:219` | The read-modify-write of `models.local.yaml` takes a file lock (today a plain `write_text`, `registry.py:408`). |
+| `set_sampling(...) -> dict` | `server.py:245` | Same lock, same function. |
+| `complete(request) -> dict` | `local_complete` (`server.py:1543`) | The hub posts to the endpoint; the job side never holds an endpoint URL or key. |
+
+### Job lifecycle
+
+| act | replaces | notes |
+| --- | --- | --- |
+| `submit(request) -> dict` | `start_job`'s decision, record and first admission (`server.py:735-1009`, the audit's Acts 1 to 3 of `run_agent`) | `request` carries the brief text as the front resolved it (routing reads a pointer brief's file from the job's directory today, `dispatch.py:516`; the front reads it now), the cwd as a label, model/endpoint/priority/admit/tolerance, the harness and its session settings, resume and avoid ids. The reply is the job record plus `admitted`, `queued` (with position and estimate) or a refusal (`would_queue`, `not_routable`, `model_unavailable`, with today's fields). The check and the claim are one act: the lost-race drop at `server.py:958-963` goes. |
+| `wait_turn(job_id) -> dict` | `dispatch.admit_or_wait` as the job's task sees it (`server.py:719-732`) | Blocks until the job is admitted or has ended without a session. Admitted: a grant with what the session needs (relay URL, served model, context and its source, the resolved sampling as a label for the transcript). The queue's wake loop is the hub's. |
+| `report(job_id, events)` | `Job.changed` (`jobs.py:283`), `record_tool_call` (`:334`), `record_tool_result` (`:355`), `log_text` (`:505`), and the session-clock fields a wait reads (`jobs.py:237-244`) | A list of typed events, applied in order: `state` (the fields a session moves: status, started_at, session_id, num_turns, compactions, last_activity, result, error, worktree), `tool_call`, `tool_result`, `log` (transcript lines), `clock` (session armed with its timeout; session over; held open by background tasks). In process each call is applied before it returns, so rows move exactly when they do today. |
+| `finish(job_id, report)` | `run_job`'s finally (`runner.py:410-429`) and `feedback.on_finish` (`feedback.py:564`) | `report`: final status, error, result, finished_at, the worktree outcome, and the raw facts of the diff (file names and the diff text, or the reason it could not be read). The hub takes the metrics delta, judges the gates from the diff facts and the brief text it kept from `submit`, writes the speed sample and the transcript row, turns the row terminal, wakes waiters and the queue. A diff over a size limit is recorded as "could not judge". |
+| `cancel(job_id) -> dict` | `cancel_job`'s store half (`server.py:1493`, `dispatch.end_queued` at `dispatch.py:866`) | A queued job is dropped in one transaction (three today). For a running job the hub marks the cancel as requested, which the wait rule reads; the front cancels its own task. Only the owning session may cancel, as today. |
+
+The metrics probes before and after a session (`runner.py:359`, `:470`) are calls to the
+endpoint, so they are the hub's: before at the first `state` event that says `running`, after
+inside `finish`.
+
+### Job reads
+
+| act | replaces | notes |
+| --- | --- | --- |
+| `job_record(job_id, include_result) -> dict` | `Job.summary` (`jobs.py:446`), `derive.summary_from_row` (`derive.py:742`), `_job_summary`, `_row_summary`, `_routing_extras` (`server.py:1330-1364`) | One builder (story 7.3). Own job or another process's: the caller cannot tell and does not ask. |
+| `list_jobs(session_id or all, include_finished, limit) -> list` | `server.py:1401` | |
+| `job_log(job_id, tail_lines, tools) -> dict` | `server.py:1437`, `Job.transcript_tail` (`jobs.py:509`) | The transcript is the hub's from the first line (it arrives as `log` events), so there is no fallback to a file on the reader's machine. |
+| `wait(job_ids, timeout_s, mode, progress) -> list` | `JobStore.wait`, `wait_many` (`jobs.py:773-863`), `_wait_foreign` (`server.py:547`), `_report_many` (`:361`) | Owns the cap rule, the queue phase and the settle hold for every job, whoever owns it. `progress` is the one non-data argument: a sink that receives a text line about once a minute, which the front turns into the MCP progress notification. A transport would carry it as a stream. |
+
+### Views
+
+| act | replaces | notes |
+| --- | --- | --- |
+| `status_view(who) -> dict` | `status.collect` (`status.py:250`) | The status line runs every few seconds in its own short process and must stay under 100 ms (`status.py:10-12`). The module that implements this act imports the standard library and the store only, so that process can call it without loading the router. |
+| `queue_view(...)`, `drop(job_id)`, `verdict(job_id, accepted, dimensions, brief_text)` | the router MCP tools' store halves (`router/mcp.py`, `feedback.apply_verdict` at `feedback.py:630`) | `verdict` takes the brief text from its caller for a pointer brief (today it re-reads the file at the path the job's row names, `feedback.py:687`, `:727`). |
+
+That is twenty acts. A story may find that one is cut wrong; it then stops and reports, and the
+table changes here before the code does.
+
+## Single owners
+
+| fact | today | owner after |
+| --- | --- | --- |
+| a session's liveness, and the 60-second window | three rules (`status.py:269-274`, `jobs.py:695-698`, `queue.py:49`) and four copies of the number (`jobs.py:103`, `status.py:29` and literals at `:272`, `:327`, `monitor/read.py:26`) | one small module the status line can import; the two pid readings (lenient and strict) stay as named functions there until step 2 removes pids |
+| an endpoint's occupancy and its waiting entries | `queue.py:65-70`, `:172-198`; restated at `status.py:211-233` and `dispatch.py:241-262` | the same module's SQL fragments, imported by all three |
+| a job's elapsed time | seven copies (`server.py:304`, `:412`, `:593`, `:1283`; `jobs.py:459`; `derive.py:815`; `status.py:403`) | one function |
+| the job record | `Job.summary` and `derive.summary_from_row`, held equal by `tests/test_summary_db.py:196` | one builder, from the row |
+| a job's log directory | made at `jobs.py:589`, re-derived at `derive.py:791` and `server.py:1460` | the hub's path helper; the record still shows it |
+
+## Deliberate changes
+
+Everything else behaves as before. These three do not, and each is pinned by a test that names
+this section:
+
+1. A queued job's cancel is one transaction (the audit's `cancel_job` Act B).
+2. A progress line for a job that has finished and not yet settled stops counting at its
+   finish (`server.py:304-308` ignores `finished_at`).
+3. Two concurrent `register_endpoint` or `set_sampling` calls no longer lose an update.
+
+## The boundary test
+
+`tests/test_hub_boundary.py`, written first (story 7.0) and tightened by every story after:
+
+1. **Imports.** For each job-side module, the test parses the file and lists every import of a
+   forbidden module (`sqlite3`, `localagents.db`, `localagents.derive`, `localagents.jobs`'s
+   store half, `localagents.router.*`, `localagents.registry`). The violations of today are
+   written into the test as a list. The test fails on a violation that is not on the list and
+   on a list entry that no longer occurs, so the list can only shrink and a story that clears a
+   module must delete its entries. Story 7.11 lands with the list empty.
+2. **A fresh interpreter.** As `tests/test_monitor_boundary.py` does for the monitor: importing
+   the job-side modules loads no hub-side module except through `localagents.hub`. Enabled by
+   story 7.11.
+3. **Data only.** A wrapper around `Hub` that passes every argument and every return through
+   `json.dumps` and `json.loads`. A conftest switch runs the whole suite through it. An act
+   that hands back a row, a `Job` or a dataclass with a connection fails here.
+
+## Approaches considered
+
+**A facade over the store only.** Keep `Job` as the shared object and move its SQL behind a
+gateway class. Smallest diff. Rejected: the job side would still hold the object the hub
+mutates, nothing would be data-only, and the queue, the router and the config would still be
+called directly from the tools. It formalises one of the five crossings.
+
+**The network hub first, boundary as a by-product.** Rejected by the verdict of 2026-12-26:
+the boundary pays on one machine and carries no new failure modes; the daemon does not.
+
+**The interface of acts, in process (chosen).** Each story moves one group of acts behind
+`Hub`, deletes the direct calls it replaces and shrinks the test's list. The package works and
+the suite is green after every story.
+
+## Stories (Epic 7)
+
+Each story is one worktree cut from main, one builder, one reviewer of a different model, and
+lands through `tools/land.sh` with the suite green. Every brief carries the one-owner sentence
+and "the test's list may only shrink".
+
+| # | story | size and lane |
+| --- | --- | --- |
+| 7.0 | This spec; `tests/test_hub_boundary.py` part 1 with today's violations listed; the empty `hub/` package | coordinator |
+| 7.1 | Liveness: one module, one window, the three rules as named functions; `status.py`, `queue.py`, `jobs.py`, `monitor/read.py` call it | small, one area |
+| 7.2 | Occupancy and waiting entries: one set of SQL fragments in the same module; `queue.py`, `dispatch.py`, `status.py` use it | small, one area |
+| 7.3 | Elapsed time: one function. The job record: one builder from the row; `Job.summary` goes | medium; the builder first proves which in-memory fields can be ahead of the row |
+| 7.4 | `Hub` with the job reads: `job_record`, `list_jobs`, `job_log`, `wait`. The five read and wait tools become fronts; own-or-foreign moves inside | large, cross-module; waits are race-shaped, so the review constructs them |
+| 7.5 | Session acts and the hub's own tick: `open_session`, `beat`, `close_session`; the sampler, stall scan, repair and lost sweep move behind them | medium |
+| 7.6 | Fleet and config acts: `fleet_view`, `register_endpoint`, `set_sampling` with the file lock, `complete` | medium |
+| 7.7 | `submit`, `wait_turn`, `cancel`: the decision, the record, the admission and the queue's wake loop behind three acts; the front resolves the brief text | large; admission is race-shaped |
+| 7.8 | `report`: the job side's session state apart from the hub's live record; state, tool and log events; the relay's request observer (OpenCode's compaction counter, `harnesses/opencode.py:205`) on the hub side | large |
+| 7.9 | `finish`: the diff facts read on the job side, the gates, metrics, speed sample and transcript row written by the hub in one act | medium |
+| 7.10 | The remaining fronts: the status line through `status_view`; the router's MCP tools and calibration through the interface | medium, two lanes |
+| 7.11 | Close: the list empty, parts 2 and 3 of the boundary test on for the whole suite, docs, handoff, retrospective | coordinator |
+
+7.1 to 7.3 do not depend on the interface and can start at once. 7.4 onward run in order.
+
+## Open, for the operator
+
+- The two pid readings differ on a pid owned by another user (lenient says alive, strict says
+  dead; audit Part 5). This design keeps both. One rule would be simpler; which one is a
+  behaviour decision.
+- `verdict` cannot read a pointer brief from another machine. Passing the text in the call
+  fixes it for a caller that has the file; storing the resolved brief with the job would fix it
+  for every caller and needs a schema change, so it is left for step 2.
