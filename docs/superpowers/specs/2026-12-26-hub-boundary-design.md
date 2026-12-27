@@ -201,7 +201,11 @@ against the lines it cites and changes or sharpens the tables above.
    `{"id", "settled", "record"}`, where the record is the full job record once settled and the
    running snapshot of today otherwise (id, status, elapsed, turns; `server.py:1264-1288`). An
    unknown id refuses the whole call before any waiting, as today (`server.py:1214-1220`).
-   Cancelling the call cancels everything it started.
+   Cancelling the call cancels everything it started. As built (7.4b and its review): a
+   `form` argument picks the caller's view. `"jobs"` is the paragraph above with one progress
+   line over every id. `"job"` is the one-job answer `wait_job` and `run_agent` give: each wait
+   reports its own progress line, and the entry's record is the full record whether settled
+   or not, built once.
 7. **`status_view()` takes no caller.** It returns `{"entries", "loads"}` for every live
    session, each entry tagged with its owner pid and owner session, as `collect` does today.
    The status line works out who it is (`status.py:170-176`, a walk of its own process
