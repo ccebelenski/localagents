@@ -460,6 +460,52 @@ against the lines it cites and changes or sharpens the tables above.
       directory (OpenCode's config, the diff's scratch); Step 2 must give the runner one of
       its own. The hub's list of state fields sits beside the row's column list in `jobs.py`;
       7.11 gives them one owner or a test that they agree.
+18. **`begin`, `finish` and `close`, as 7.9 is to build them.** Design, written before the
+    build and to be reviewed before it starts. After 7.9 `run_job` takes the grant and the
+    hub's acts and no `Job`; `Hub.live` is deleted. The rule for every choice below is that
+    the transcript, the rows and their order stay what they are today.
+    - *The grant's `job` entry* gains what the runner reads: cwd, isolation, harness, and a
+      resume's earlier worktree.
+    - *`begin(job_id)`*, a coroutine, is the runner's first statement inside its `try`. The
+      hub does what `run_job`'s first lines do today, in their order: status `running`,
+      `started_at`, the row write, then the endpoint's metrics as they stand, kept on the
+      live record. `wait_turn` is not changed: nothing suspends between its answer and
+      `begin`'s first line, as nothing does today before the status is set. A cancel during
+      the metrics read lands in the runner's `try`, as now.
+    - *`report` grows two things.* The `state` fields gain `worktree` and `run_cwd`, which
+      the runner sends once the tree is made, with a row write, where it calls `changed()`
+      today. A `clock` event carries the session's timeout; the hub sets the deadline on its
+      own clock when it arrives (point 9). The `[worktree]` and `[start]` lines stay the
+      runner's, as `log` events. The runner uses the same `Session` for all of this, so the
+      flush of 7.8b goes: the runner reads the result and the error from its own record.
+    - *`finish(job_id, ending)`*, a coroutine. The runner sends the status, the error and
+      `finished_at` it decided, and the diff facts it read from its own tree: the changed
+      names and the diff text, or nothing when the tree could not be read. The hub puts the
+      three in memory without a row write, as today, then does the finish step's first half:
+      the metrics delta, the gates, the speed sample, the curve. It never raises.
+    - *The diff's size.* Over 4 MiB of diff text the runner sends the names and the size
+      but no text. The hub then records the gates that read the text as null and says so in
+      the transcript. In one process nothing is compressed; that is the transport's, in
+      Step 2.
+    - *The tree is the job side's.* Reading the diff and finishing the worktree are git
+      calls in the builder's repository. `git`, `tree_diff` and `read_diff` move from
+      `router/feedback.py` to a module the job side owns, with the file-list limit from
+      `derive.py`. The runner reads the diff before `finish` and finishes the tree after it,
+      which is today's order: the gates see the tree as the session left it, and the
+      worktree's lines follow the gates' lines in the transcript.
+    - *`close(job_id, ending)`*, a plain call, is the runner's last: the worktree's final
+      record. The hub writes the transcript row, sets the done event and writes the row,
+      in that order, through the one settle (`hub/settle.py`). It never raises. The runner's
+      own late lines (a cancel absorbed during the finish step) are `log` events sent before
+      it, so they are in the transcript row as they are now.
+    - *What `report` does for a finished job* stays as 7.8b left it: no check.
+    - *Named consequences.* A reader in the same process sees the worktree's finish-time
+      record at `close`, where today it can see the thread's changes as they happen. A
+      harness name the install lacks costs one metrics read before the job fails. The count
+      of sessions at the start (`note_start`) is read by nothing since the speed sample
+      took the occupancy a run held; 7.9 deletes the call if the review confirms that. The
+      gates still read a pointer brief's file from the job's directory on the hub side;
+      7.10's design note moves the brief's text (point 8).
 
 ## Single owners
 
