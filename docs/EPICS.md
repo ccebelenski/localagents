@@ -3450,6 +3450,20 @@ local backends' errors. (True now: settled by 6.2's captures, below.)
   that fails to load leaves one WARN in OpenCode's log and nothing on screen (OpenCode's
   loader); `prompt.footer` has no sessionID (another reason the block is above the prompt).
 
+## Epic 7: the hub boundary (spec docs/superpowers/specs/2026-12-26-hub-boundary-design.md)
+
+Operator go 2026-12-26 on step 1 of the hub split: "API rationalization and formalization should
+be the first done - no casual cross-cutting calls allowed anymore and real boundaries exist."
+Step 2 (the hub on another machine) is decided after this epic. The inventory is
+t/AUDIT-api-2026-12-26.md (DeepSeek, job 78df0f36, untracked). Stories are the spec's table; the
+spec's 7.1 and 7.2 are built as one story (the same module and the same four files).
+
+| Story | Built by | Reviewed by | Landed |
+| --- | --- | --- | --- |
+| 7.0: the spec, the boundary test with today's 26 job-side imports listed, the empty hub package | coordinator | the design review below | 2ebf25c, c48f0ed |
+| design review of the spec before any act is built | | DeepSeek/dgx1-a | |
+| 7.1 (+7.2): one owner for a session's liveness, an endpoint's occupancy and its waiting entries (`hub/live.py`) | Qwen/ai1 | | |
+
 ## Epic 4: operations (V2, not scheduled)
 
 Open items the operator has named but not shaped (2026-10-30): database purge ("It does need to
