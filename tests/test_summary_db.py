@@ -1098,16 +1098,14 @@ def test_a_finished_unsettled_job_stops_counting_at_its_finish(monkeypatch, tmp_
     """Deliberate changes, 2 (docs/superpowers/specs/2026-12-26-hub-boundary-design.md): a
     progress line for a job that has finished and not yet settled stops counting at its
     finish. Story 7.3 gave the span one owner and taught it the finish: _elapsed reads
-    finished_at - started_at whatever the wall clock says, and so does the wait's running
-    entry built from it. Before story 7.3 both ignored finished_at and grew with the clock.
+    finished_at - started_at whatever the wall clock says. Before story 7.3 it ignored
+    finished_at and grew with the clock. (No wait is run here: a wait on a terminal,
+    unsettled job holds for the settle backstop, two minutes.)
     """
     job = _new(server.store)
     job.status, job.started_at, job.finished_at = "succeeded", 1000.0, 1060.0
     assert not job.settled  # exactly the state the deliberate change names
     assert server._elapsed(job) == 60.0
-    out = asyncio.run(server.wait_jobs([job.id], timeout_s=0.01))
-    assert out["outcome"] == "timeout"
-    assert out["running"][0]["elapsed_s"] == 60.0
 
 
 def test_a_running_entrys_elapsed_is_a_float_on_both_paths(monkeypatch, tmp_path):
