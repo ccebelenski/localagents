@@ -406,6 +406,51 @@ against the lines it cites and changes or sharpens the tables above.
     - `wait_turn` raises if the hub was built without the relay's URL callable.
     Writing the ticket's `admitted` inside the admission's transaction (point 15) was not
     taken up here; it stays open for 7.11.
+17. **`report`, as 7.8 is to build it.** Design, written before the build and to be reviewed
+    before 7.8b starts. Story 7.8 is two stories (the table below).
+    - *Two records.* The job side gets its own record of a session, `Session`
+      (`harnesses/session.py`), built in `run_job` from the grant. The hub keeps `Job` as its
+      live record and the job side stops writing it. For that the grant gains a `job` entry:
+      id, task, cwd, isolation, harness, `log_events`, and a resume's earlier worktree.
+    - *One act.* `report(job_id, events)` takes a list of events and applies all of them or
+      none. It is a plain call, not a coroutine, since the session's message handler and the
+      SDK's stderr callback are not coroutines. The kinds:
+      `log` (one transcript line; the hub writes the file), `event` (one raw SDK message, sent
+      only when the grant says `log_events`), `tool_call` and `tool_result` (the two store
+      rows, with the job side's wall-clock time), `state` (a patch of the fields below) and
+      `clock` (the session's timeout as a duration; the hub sets the deadline on its own
+      clock, review point 9).
+    - *State is a patch.* `Session.changed()` sends the fields whose value differs from what
+      it last sent, with `write` true, and the hub applies them to the live record and writes
+      the row, as `Job.changed()` does today. The fields: status, started_at, finished_at,
+      session_id, result, error, num_turns, compactions, last_activity, run_cwd, worktree, the
+      background tasks, and the three after-result facts the waits' cap rule reads. The hub
+      holds the list and refuses any other field, an unknown kind, an unknown job and a
+      settled job, in words, with nothing applied. A patch means a field the session never
+      set is never sent, so a field has one writer.
+    - *Memory before the row, kept for one story.* Today the runner sets the final status
+      and error in memory, then awaits the finish step (metrics, gates, the worktree), then
+      writes the row. The gates read the status from memory in between. So the runner sends
+      one `state` patch with `write` false before the finish step. 7.9's `finish` carries the
+      ending itself and that call goes.
+    - *No batching.* Each call on the session is one `report` with one event, so the
+      transcript, the rows and every in-process reader see what they see today, in the same
+      order. The act takes a list so that Step 2's client can join calls; that is not built
+      here.
+    - *The relay's observer is the hub's.* OpenCode's compaction counter moves from
+      `harnesses/opencode.py` to the hub side. The hub installs it on the live record when it
+      builds the grant, chosen by the job's harness name, and the settle removes it. The count
+      and its `[compact]` line are then written by the hub, and an OpenCode session never
+      sends `compactions`.
+    - *What stays until 7.9.* `run_job` still takes the `Job` for the metrics, the feedback
+      (`note_start`, `on_finish`), the transcript row and the done event.
+    - *Consequences to check in review.* In-process readers see a session's fields move at
+      `changed()`, not at the assignment; the message handler has no suspension between the
+      two, so no reader can tell. The runner's ending is the one place with a suspension, and
+      the unwritten patch covers it. Wall-clock times cross as they are; clocks on two
+      machines are Step 2's question. The grant's `log_dir` is used on the job side as a
+      scratch directory (OpenCode's config, the diff's scratch); Step 2 must give the runner
+      one of its own.
 
 ## Single owners
 
@@ -477,7 +522,8 @@ and "the test's list may only shrink".
 | 7.7a | `submit`: `start_job`'s decision, record and first admission behind one act, resume included; the front resolves the brief text; the transitional accessor arrives, counted by the boundary test | large |
 | 7.7b | `wait_turn` and `cancel`: the queue's wake loop behind an act, the turn in the live record (design review, 3), the one settle (4) | large; admission and cancel are race-shaped, so the review constructs them |
 | 7.7c | The grant: `submit` resolves the session's settings against the config and `wait_turn` hands them over as data (design review, 1); `run_job` and the harnesses stop reading the config and the resolution | medium |
-| 7.8 | `report`: the job side's session state apart from the hub's live record; state, tool and log events; the relay's request observer (OpenCode's compaction counter, `harnesses/opencode.py:205`) on the hub side | large |
+| 7.8a | Moves that clear the harnesses' way to `report`: the relay's request observer (OpenCode's compaction counter, `harnesses/opencode.py:205`) to the hub side; the pure line helpers the session and the readers share (`activity_line`, the held-open lines) and `state_dir` to a home both sides may import | small |
+| 7.8b | `report` (design review, 17): the job side's `Session` apart from the hub's live record; state, tool, log and clock events; the harnesses stop importing `jobs` and `derive` | large |
 | 7.9 | `finish`: the diff facts read on the job side, the gates, metrics, speed sample and transcript row written by the hub in one act | medium |
 | 7.10 | The remaining fronts: the status line through `status_view`; the router's MCP tools, calibration and the monitor's smoke through the interface. Opens with a reviewed design note that cuts the router's acts (design review, 8) | medium, two lanes |
 | 7.11 | Close: the list empty, parts 2 and 3 of the boundary test on for the whole suite, docs, handoff, retrospective | coordinator |
