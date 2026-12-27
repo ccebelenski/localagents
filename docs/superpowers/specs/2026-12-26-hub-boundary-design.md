@@ -64,7 +64,7 @@ and nothing more.
 ## The two sides
 
 **Hub side** (may open the store, load the config, probe and call the endpoints):
-`db.py`, `derive.py`, `registry.py`, `sampling.py`, `shim*.py` (the relay holds the endpoint
+`db.py`, `derive.py`, `registry.py`, `shim*.py` (the relay holds the endpoint
 key and writes the `requests` rows), all of `router/`, all of `monitor/`, and the new `hub/`
 package. `jobs.py` splits: the store half (rows, the live record a wait reads) is the hub's.
 
@@ -74,7 +74,8 @@ checks that need the job machine's filesystem, one or two hub calls, the reply),
 (rendering), the reading of a pointer brief's file, and the git reads that feed the gates.
 
 **Shared, importable by both** (no store, no filesystem of either side): the data shapes of the
-interface, constants such as the terminal statuses, pure text helpers.
+interface, constants such as the terminal statuses, pure text helpers, and `sampling.py` (the
+sampler keys and their merge: standard library only).
 
 Calibration (`router/calibrate.py`) and the router's own MCP server (`router/mcp.py`) sit on
 the hub side but contain job-side acts today (calibration runs sessions; the router's tools
