@@ -13,6 +13,7 @@ import httpx
 import pytest
 
 from localagents import jobs, server
+from localagents.hub import submit as hub_submit
 from localagents.registry import Defaults, Endpoint, Registry
 from localagents.harnesses import claude_code
 
@@ -80,7 +81,7 @@ def test_run_agent_still_returns_refusals_as_dicts(monkeypatch):
     def refuse(request):  # never a real d3 server (the operator's box may run one on 8766)
         raise httpx.ConnectError("connection refused", request=request)
 
-    monkeypatch.setattr(server, "_d3_client",
+    monkeypatch.setattr(hub_submit, "_d3_client",
                         lambda: httpx.AsyncClient(transport=httpx.MockTransport(refuse)))
     out = asyncio.run(server.run_agent(task="x", model="auto"))
     # router 12 (pin moved): routing is built; d3 unreachable is model_unavailable, a dict

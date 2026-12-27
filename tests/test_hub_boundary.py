@@ -41,11 +41,19 @@ KNOWN: dict[str, set[str]] = {
     "harnesses/opencode.py": {"localagents.derive", "localagents.jobs", "localagents.registry"},
     "runner.py": {"localagents.derive", "localagents.jobs", "localagents.registry",
                   "localagents.router.feedback"},
-    "server.py": {"localagents.db", "localagents.jobs", "localagents.registry",
+    "server.py": {"localagents.jobs", "localagents.registry",
                   "localagents.router.decision", "localagents.router.dispatch",
-                  "localagents.router.queue", "localagents.shim",
-                  "sqlite3"},
+                  "localagents.shim"},
     "status.py": {"localagents.db", "localagents.derive", "sqlite3"},
+}
+
+# Story 7.7a: uses of the hub's ONE transitional accessor, ``Hub.live`` (spec "Settled by the
+# design review", 10) — the job side's only door to the hub's live ``Job`` objects, which the
+# data rule otherwise keeps closed. Counted over the same files as the imports above, by the
+# same rule: delete a use and its count goes in the same commit; a new use, or a file the
+# accessor spreads to, fails. Stories 7.8 and 7.9 drain it and delete the accessor.
+KNOWN_LIVE: dict[str, int] = {
+    "server.py": 1,  # the thin start_job: the live record for the id submit just recorded
 }
 
 
@@ -107,6 +115,23 @@ def violations() -> dict[str, set[str]]:
     return out
 
 
+def test_the_live_accessor_uses_only_shrink():
+    """Story 7.7a, spec design review 10: the boundary test "lists every use of the accessor
+    beside the imports". One text scan per job-side file for ``.live(``, held against
+    ``KNOWN_LIVE`` in both directions, in KNOWN's style: growth fails, and so does an entry
+    whose use has gone without the entry following it."""
+    now: dict[str, int] = {}
+    for path in _files():
+        n = path.read_text().count(".live(")
+        if n:
+            now[str(path.relative_to(PKG))] = n
+    grew = {f: n for f, n in now.items() if n > KNOWN_LIVE.get(f, 0)}
+    assert not grew, (f"Hub.live is the transitional accessor and may only lose uses; "
+                      f"new or extra uses of .live(: {grew}")
+    gone = {f: n for f, n in KNOWN_LIVE.items() if n > now.get(f, 0)}
+    assert not gone, f"these .live( uses are gone: delete them from KNOWN_LIVE in this commit: {gone}"
+
+
 def test_no_job_side_module_gains_a_store_import():
     now = violations()
     new = {f: sorted(v - KNOWN.get(f, set())) for f, v in now.items() if v - KNOWN.get(f, set())}
@@ -135,8 +160,15 @@ def test_every_public_act_of_the_hub_carries_the_data_only_check():
     acts = {n: v for n, v in vars(core.Hub).items()
             if not n.startswith("_") and inspect.isfunction(v)}
     assert acts, "Hub has no public coroutine acts at all: this test would pass in silence"
-    naked = sorted(n for n, v in acts.items() if not getattr(v, "_hub_data_only", False))
+    # story 7.7a (spec design review, 10): the transitional accessor is the one public method
+    # of the Hub that is not an act — it hands the job side the live Job on purpose (the data
+    # check cannot wrap that without defeating its point). Its uses are counted by
+    # test_the_live_accessor_uses_only_shrink; the exception is exactly this name.
+    transitional = {"live"}
+    naked = sorted(n for n, v in acts.items()
+                   if not getattr(v, "_hub_data_only", False) and n not in transitional)
     assert not naked, f"these acts are not wrapped in @data_only: {naked}"
+    assert not (transitional - set(acts)), "Hub.live is gone: delete the exception in this test"
     # story 7.4b (interface rule 1): `progress` is the one non-data argument of the whole
     # interface, so the pass-through hole must stay exactly this wide: wait passes `progress`
     # and nothing else passes anything.
@@ -248,3 +280,11 @@ def test_job_log_act_own_job_another_processs_job_unknown_id_bad_argument(hub_st
     assert out["error"] == "unknown_job" and "nosuchid" in out["message"]
 
     assert asyncio.run(hub.job_log(mine.id, tail_lines=-1))["error"] == "bad_argument"
+
+
+def test_no_hub_module_imports_the_front():
+    """The dependency runs one way: the front imports the hub. A hub module that imports
+    ``localagents.server``, even inside a function for a test seam, turns it round (the
+    acceptance read of 7.7a found one)."""
+    found = {p.name for p in sorted((PKG / "hub").glob("*.py")) if "localagents.server" in _imports(p)}
+    assert found == set()

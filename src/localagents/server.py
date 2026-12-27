@@ -4,11 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import atexit
-import json
-import math
 import os
 import shutil
-import sqlite3
 import sys
 import time
 from contextlib import asynccontextmanager
@@ -19,15 +16,17 @@ import httpx
 from mcp.server.mcpserver import Context, MCPServer
 from pydantic import Field
 
-from . import clients, db, harnesses, jobs
+from . import clients, harnesses, jobs
+from .clients import GUIDANCE  # the text's home is clients/ (story 7.7a); the refusals carry it
 from . import sampling as sampler
 from .jobs import Job, JobStore, prune, state_dir
-from .registry import ModelUnavailable, Registry, config_path
+from .registry import Registry, config_path
 from .router import dispatch
-from .router import queue as router_queue
-from .router.decision import BriefUnresolved, DecisionUnavailable
+# the brief's pointer read moved to the front in story 7.7a: the hub never touches the file
+# system with a cwd, so resolve_brief (and its refusal dict) are called here, for every job
+from .router.decision import BriefUnresolved, resolve_brief
 from .hub import waits
-from .hub.core import Hub, _database_error, is_database_error
+from .hub.core import Hub, foreign_or_unknown, is_database_error
 # the tick's period, whose one definition moved to the hub with the tick (story 7.5); this
 # module's beat loop sleeps on it, and monitor/smoke.py reads it here for its own loop
 from .hub.tick import LOAD_SAMPLE_S
@@ -41,15 +40,6 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 # per client, the shared text in clients/__init__.py); main() applies the declared client's, and
 # this is the default's (Claude Code), which every caller importing the module sees
 INSTRUCTIONS = clients.instructions(clients.DEFAULT)
-
-# Returned inside tool results too: server instructions are far back in the prompt by the time a
-# model is chosen, and the served list is whatever the user left running, vetted by nobody.
-GUIDANCE = (
-    "Served models are whatever is running, not a curated list. Verify and validate unknown or "
-    "novel models before delegating to them, and confirm with the user that using one is appropriate. "
-    "Prefer instruct/coder ids with context >= 128k; a context_warning means the window is too small "
-    "for an agent session. Say which served model you are using."
-)
 
 @asynccontextmanager
 async def _mcp_lifespan(_mcp_server: MCPServer):
@@ -65,8 +55,10 @@ mcp = MCPServer("localagents", instructions=INSTRUCTIONS, lifespan=_mcp_lifespan
 store = JobStore()
 # the lambda reads the module global at call time, so the tests that replace server.store per
 # test (tests/conftest.py) reach the hub without any change of their own; the reg_of lambda the
-# same way, so the tests that patch server._reg reach the hub's tick too (story 7.5)
-hub = Hub(lambda: store, lambda: _reg())
+# same way, so the tests that patch server._reg reach the hub's tick too (story 7.5); the
+# shim_of lambda likewise (story 7.7a): the relay object stays here, submit starts what the
+# lambda answers, so patches on server.shim (instance or module) are what the hub starts
+hub = Hub(lambda: store, lambda: _reg(), lambda: shim)
 shim = Shim(lambda jid: store.jobs.get(jid), endpoint_lookup=lambda name: _reg().endpoints.get(name))
 
 
@@ -213,37 +205,6 @@ def _ensure_sampler() -> None:
 _TERMINAL_STATUSES = jobs.TERMINAL_STATUSES
 
 
-def _foreign_job_error(job_id: str) -> dict[str, str] | None:
-    """The id exists in the shared database but not in this process: another server's job.
-    cancel_job and run_agent(resume_job=) act on the process and keep refusing it (spec "Tool
-    contract decisions", corrected for the waits by story 1.10); job_status, job_log, list_jobs
-    and now the waits read any server's rows instead."""
-    row = store.conn.execute("SELECT mcp_server_id FROM jobs WHERE id = ?", (job_id,)).fetchone()
-    if row is None:
-        return None
-    return {
-        "error": "foreign_job",
-        "message": (
-            f"job {job_id} belongs to another localagents server ({row['mcp_server_id']}); "
-            "cancel_job and run_agent(resume_job=) need the server that started it, while "
-            "job_status, job_log, list_jobs, wait_job and wait_jobs work on any job"
-        ),
-    }
-
-
-def _foreign_or_unknown(job_id: str, e: KeyError) -> dict[str, Any]:
-    """The unknown-job answer shared by cancel/resume (the waits grew their own answer in
-    story 1.10): another server's job if the shared row says so, plain unknown_job if it does
-    not exist. A row read that fails answers
-    database_error — "not found" would be a lie when the finding itself failed, so
-    _foreign_job_error's error propagates here and is answered (story 1.9 item 6)."""
-    try:
-        foreign = _foreign_job_error(job_id)
-    except (sqlite3.Error, db.SchemaError) as db_e:
-        return _database_error(db_e)
-    return foreign or {"error": "unknown_job", "message": e.args[0]}
-
-
 class JobRefused(Exception):
     """A start_job refusal, carrying the dict run_agent's tool returns: a router guard, a
     resolution failure, a bad argument or a failed job record."""
@@ -251,37 +212,6 @@ class JobRefused(Exception):
     def __init__(self, reply: dict[str, Any]) -> None:
         super().__init__(reply.get("message") or reply.get("error") or "job refused")
         self.reply = reply
-
-
-def _bad(message: str) -> JobRefused:
-    return JobRefused({"error": "bad_argument", "message": message})
-
-
-async def _route(reg: Registry, router_ep: Any, task: str, work: str, priority: str,
-                 tolerance: float | None, avoided: str | None) -> "dispatch.Routed":
-    """§4 steps 1-4 for a job aimed at the router entry; every refusal is a JobRefused carrying
-    the dict run_agent returns (no job exists yet)."""
-    client = _d3_client()
-    try:
-        return await dispatch.route(reg, store.conn, router_ep, task, work, priority, tolerance,
-                                    avoid_served_id=avoided, client=client)
-    except BriefUnresolved as e:
-        raise JobRefused(e.to_dict()) from e
-    except DecisionUnavailable as e:
-        raise JobRefused(e.to_dict()) from e
-    except dispatch.NoRoute as e:
-        raise JobRefused(e.to_dict()) from e
-    except (sqlite3.Error, db.SchemaError, json.JSONDecodeError) as e:
-        raise JobRefused(_database_error(e)) from e
-    finally:
-        if client is not None:
-            await client.aclose()
-
-
-def _d3_client() -> httpx.AsyncClient | None:
-    """The d3 client's transport for a routed run_agent; None lets route() open and close its
-    own (a seam for tests, like router.mcp._client)."""
-    return None
 
 
 async def _queue_then_run(job: Job, reg: Registry, res: Any, admitted: bool,
@@ -317,231 +247,79 @@ async def start_job(
     admit: str = "queue",
     tolerance: float | None = None,
     avoid_job: str | None = None,
-    copy_ticket_from: str | None = None,
     mcp_servers: dict[str, Any] | None = None,
     thinking: bool | None = None,
     effort: str | None = None,
     sampling: dict[str, Any] | None = None,
     strict_mcp_config: bool | None = None,
     setting_sources: list[str] | None = None,
-    resume_session: str | None = None,
-    run_cwd: str | None = None,
-    worktree: dict[str, Any] | None = None,
     background_tasks: bool | None = None,
     harness: str | None = None,
     owner_session: str | None = None,
+    resume_job: str | None = None,
+    resume_run_cwd_missing: bool = False,
 ) -> Job:
     """Record one job, pass it through admission and start its task: run_agent's dispatch
     between the tool's arguments and the running job (router 8, router 12).
 
+    Since story 7.7a the decision is the hub's act ``hub.submit``: the five argument checks,
+    the OpenCode policy refusal, the router guards and the routing or the named resolution,
+    the admission facts, the record with its queue entry and ticket, the first admission and
+    the ``admit='now'`` lost-race drop answer there as data, in the same order as they were
+    decided here. This front keeps what is the process's: the cwd resolution and the brief's
+    pointer read (the pointer file is read with the job's directory, which the hub never
+    touches), the relay port's one-time record on the server row, and the job's task.
+
     A caller that cannot start a job gets ``JobRefused`` carrying the dict run_agent returns
-    for the same refusal. A job aimed at the router entry (``model`` or ``endpoint`` naming it,
-    or ``defaults.model``) is routed (design §4): the brief is scored and a REAL row chosen; the
-    record names that row's endpoint and served id and carries ``routed_by`` and a ticket. Every
+    for the same refusal — the act's reply has no ``id`` exactly when the refusal does, and
+    that is the turn. A job aimed at the router entry (``model`` or ``endpoint`` naming it,
+    or ``defaults.model``) is routed (design §4): the brief is scored and a REAL row chosen;
+    the record names that row's endpoint and served id and carries ``routed_by`` and a ticket. Every
     job, routed or named, gets a queue entry in the transaction that records it, and one
-    admission attempt here before its task starts; a job that cannot admit waits in its task
+    admission attempt before its task starts; a job that cannot admit waits in its task
     (``dispatch.admit_or_wait``) and the runner starts only at admission. ``admit``: ``queue``
     waits, ``now`` refuses with ``would_queue`` and creates no job, ``force`` writes an admitted
     entry and skips the wait (§7). ``avoid_job`` filters that job's served id from the routed
-    choice and refuses a named model serving it (§7 "Decided"). ``copy_ticket_from`` is a
-    resumed routed job's previous job (its ticket is copied, marked resumed). ``priority`` and
+    choice and refuses a named model serving it (§7 "Decided"). ``priority`` and
     ``calibration`` are the caller's (§4, §10); ``mcp_servers``, ``thinking``, ``effort``,
     ``strict_mcp_config``, ``setting_sources`` and ``background_tasks`` are handed to run_job
-    (which resolves a None against the config); ``resume_session``,
-    ``run_cwd`` and ``worktree`` carry a resumed job's state, run_agent owns that preamble.
-    ``harness`` (None: the config's ``defaults.harness``) is recorded on the job and runs its
+    (which resolves a None against the config). ``resume_job`` names the job to continue: the
+    act reads its live record and does the whole resume preamble there (7.7a) — the refusals,
+    the inherited values, the router-name rule, the ticket copy;
+    ``resume_run_cwd_missing`` is the one fact of it the front alone can tell (the earlier job's
+    run directory is gone; the act ignores it for a worktree job), read from the hub's own record before the
+    call. ``harness`` (None: the config's ``defaults.harness``) is recorded on the job and runs its
     session; ``owner_session`` is the calling client's session id, when it sent one (Epic 6.4).
     ``sampling`` is the caller's sampler settings, laid over the config's defaults for the row
     the job lands on (sampling.resolve) and written into each request by the shim.
     """
-    if priority not in ("urgent", "normal", "background"):
-        raise _bad("priority must be 'urgent', 'normal' or 'background'")
-    if admit not in ("queue", "now", "force"):
-        raise _bad("admit must be 'queue', 'now' or 'force'")
-    if tolerance is not None and (isinstance(tolerance, bool) or not isinstance(tolerance, (int, float))
-                                  or not math.isfinite(tolerance) or tolerance < 0):
-        raise _bad("tolerance must be a number of 0 or more")
-    if (bad_effort := sampler.effort_refusal(effort)) is not None:
-        raise _bad(bad_effort)
-    if sampling is not None and (bad_sampling := sampler.check(sampling, allow_none=True)):
-        raise _bad("; ".join(bad_sampling))
-
-    reg = _reg()
-    defaults = reg.defaults  # the 6.8 review: the check and the job read one config, not two
-    if (harness or defaults.harness) == "opencode":
-        # Epic 6.8: the job's policy in OpenCode's terms; a setting with no equivalent is refused
-        # here, before the job exists, never dropped (harnesses/opencode_policy.py)
-        from .harnesses import SessionSpec, opencode_policy, policy
-
-        def spec(**caller: Any) -> SessionSpec:
-            return SessionSpec(defaults=defaults, shim_base_url="", background=(
-                defaults.background_tasks if background_tasks is None else background_tasks), **caller)
-
-        refused = opencode_policy.translate(policy.resolve(spec(
-            permission_mode=permission_mode, max_turns=max_turns, allowed_tools=allowed_tools,
-            system_prompt_append=system_prompt_append, mcp_servers=mcp_servers, thinking=thinking,
-            effort=effort, strict_mcp_config=strict_mcp_config, setting_sources=setting_sources))).refused
-        if refused:
-            # a refusal the config's defaults alone produce says so (the 6.8 review: an
-            # untranslatable value in models.yaml refused every job with no hint it was the config)
-            from_config = set(opencode_policy.translate(policy.resolve(spec())).refused)
-            raise _bad("the opencode harness cannot honour: " + "; ".join(
-                r + (" (from the config's defaults in models.yaml)" if r in from_config else "") for r in refused))
     work = str(Path(cwd or os.getcwd()).expanduser().resolve())
-    avoided = None
-    if avoid_job is not None:
-        try:
-            avoided = dispatch.served_id_of(store.conn, avoid_job)
-        except (sqlite3.Error, db.SchemaError) as e:
-            raise JobRefused(_database_error(e)) from e
-        if avoided is None:
-            raise _bad(f"avoid_job names no job with a recorded model: '{avoid_job}'")
-
-    # A router entry named by model, by endpoint, or by defaults.model routes the job (the M1
-    # guard's reading, before resolve: resolve probes the fleet for nothing).
-    pinned = reg.endpoints.get(endpoint) if endpoint else None
-    # fold 2: a router entry named as `endpoint` routes the job itself, so a real `model`
-    # named alongside it was silently ignored (the router won). It is a contradiction: refuse,
-    # naming both. The router named as `endpoint` alone routes exactly like `model=<router>`.
-    if pinned is not None and pinned.is_router and model and model != pinned.name:
-        raise _bad(f"endpoint '{pinned.name}' is a router entry: it routes the job itself, so a "
-                   f"real model cannot be named with it (model '{model}'). Pass the router as "
-                   "endpoint alone (or as model), or name one model with a real endpoint.")
-    wanted = model or getattr(reg.defaults, "model", None)
-    named_router = pinned if pinned is not None and pinned.is_router else (
-        reg.endpoints.get(wanted) if wanted and wanted in reg.endpoints else None)
-    # the consumer's live acceptance (2026-11-04, job ff8db6cb): the mirror case, a router
-    # named as `model` with a REAL `endpoint` forced beside it, silently dropped the endpoint
-    # and routed. Same contradiction, same answer: refuse, naming both. A steering argument
-    # is never lost in silence.
-    if (named_router is not None and named_router.is_router and pinned is not None
-            and not pinned.is_router):
-        raise _bad(f"model '{named_router.name}' is a router entry: it picks the endpoint itself, "
-                   f"so a real endpoint cannot be forced with it (endpoint '{pinned.name}'). Route "
-                   "with the router alone, or name one model with a real endpoint.")
-    routed = None
-    if named_router is not None and named_router.is_router:
-        if named_router.invalid:
-            raise JobRefused({"error": "model_unavailable",
-                              "message": f"router entry '{named_router.name}' is not usable: "
-                                         f"{named_router.invalid}. Fix models.yaml.",
-                              "guidance": GUIDANCE})
-        routed = await _route(reg, named_router, task, work, priority, tolerance, avoided)
-        res = routed.resolution
-    else:
-        try:
-            res = await reg.resolve(model=model, endpoint=endpoint)
-        except ModelUnavailable as e:
-            raise JobRefused({**e.to_dict(), "guidance": GUIDANCE}) from e
-        if res.endpoint.is_router:
-            # resolve answers a router entry only when it was named, which the branch above
-            # took: kept as the net, so a router entry never reaches the runner as an endpoint
-            raise JobRefused({"error": "not_routable",
-                              "message": f"endpoint '{res.endpoint.name}' is a router; name it as "
-                                         "model to route a job",
-                              "guidance": GUIDANCE})
-        if avoided is not None and res.served_model == avoided:
-            raise _bad(f"model '{res.served_model}' is the one avoid_job {avoid_job} ran on; name "
-                       "another model, or route with model='auto'")
-
-    # the admission facts, read before the record (probes outside any transaction, §7)
-    now = time.time()
+    # the brief's pointer is resolved here (story 7.7a): reading it touches the job's directory,
+    # and to the hub a cwd is only a label. Every job resolves; only a routed job's unreadable
+    # pointer refuses — with this same dict, at the hub's routing step — and a named job with
+    # one starts, as today.
     try:
-        if routed is not None:
-            facts = routed.facts
-        else:
-            facts = await dispatch.endpoint_facts(reg, store.conn, res.endpoint, res.served_model, now)
-        copied = None
-        routed_by = None
-        if copy_ticket_from is not None and routed is None:
-            prev = dispatch.read_ticket(store.conn, copy_ticket_from)
-            if prev is not None:
-                copied = dispatch.resumed_ticket(prev, copy_ticket_from, priority=priority)
-                prev_job = store.jobs.get(copy_ticket_from)
-                routed_by = prev_job.routed_by if prev_job is not None else None
-        if admit == "now":
-            if routed is not None and routed.decision.queue_for is not None:
-                q = routed.decision.queue_for
-                raise JobRefused(dispatch.would_queue(q.queued_ahead + 1, q.expected_wait_s,
-                                                      dispatch.alternatives(routed.decision), routed.ticket))
-            if routed is None:
-                admits, position, wait = dispatch.named_wait(store.conn, facts, priority, now)
-                if not admits:
-                    raise JobRefused(dispatch.would_queue(position, wait, [], copied))
-    except (sqlite3.Error, db.SchemaError, json.JSONDecodeError) as e:
-        raise JobRefused(_database_error(e)) from e
-
-    # the sampler settings: the config's defaults for the row the job lands on, then the call's
-    resolved = sampler.resolve(reg.sampling, res.endpoint.name, res.served_model, sampling)
-
-    # Everything that can raise runs before new() or cannot raise after it: a job that exists
-    # without its task stays `queued` for good (review of 1.7, finding 4). The shim serves every
-    # job and does not depend on this one, so it starts first.
-    await shim.start()
-    try:
-        # the jobs row, its queue entry and a routed job's ticket: one transaction (router 12)
-        job = dispatch.new_job(
-            store,
-            priority=priority,
-            forced=admit == "force",
-            routed=routed,
-            copy_ticket=copied,
-            task=task,
-            model=res.served_model,
-            endpoint=res.endpoint.name,
-            base_url=res.endpoint.url,
-            cwd=work,
-            run_cwd=run_cwd or work,
-            isolation=isolation,
-            backend=res.endpoint.backend,
-            host=res.endpoint.host,
-            worktree=worktree,
-            dump=reg.defaults.dump_requests,
-            log_events=reg.defaults.log_events or os.environ.get("LOCALAGENTS_LOG_EVENTS") == "1",
-            context=res.context,
-            calibration=calibration,
-            harness=harness or reg.defaults.harness,
-            owner_session=owner_session,
-            **({"routed_by": routed_by} if routed is None and routed_by is not None else {}),
-        )
-    except (sqlite3.Error, db.SchemaError) as e:
-        # a refusal like the others, not a bare tool error: the SDK keeps an exception's text out
-        # of the reply, and the caller should see "database is locked" (review of 1.7, finding 8).
-        # The store opens lazily, so this new() is often the first use and a newer-schema file
-        # raises db.SchemaError (a RuntimeError) here too — the guard must take it (1.9a review)
-        raise JobRefused({"error": "database_error", "message": f"the job could not be recorded: {e}"}) from e
-    job._route = routed
-    # Nothing between new() and create_task may raise: each step below is guarded, and a failed
-    # first admission leaves the job to its task's loop, never without a task.
-    admitted = admit == "force"
-    if admitted:
-        job._log_safe("[queue] admitted at once: admit='force' (the entry is counted)")
-    else:
-        try:
-            admitted = dispatch.try_admit_now(store.conn, job, facts, time.time())
-            if not admitted:
-                dispatch.note_queued(store.conn, job, facts, time.time())
-        except Exception as e:  # noqa: BLE001 -- the loop retries what this attempt could not do
-            job._log_safe(f"[queue-error] first admission: {type(e).__name__}: {e}")
-    if not admitted and admit == "now":
-        # the check above (try_admit's own predicate, fix wave 3) saw room and another admission
-        # took it first: the caller asked not to wait, so the job leaves the queue (dropped,
-        # never ran) and the call says would_queue
-        try:
-            dropped = router_queue.mark_dropped(store.conn, job.id, dispatch.ADMIT_NOW_LOST_RACE,
-                                                time.time())
-        except Exception as e:  # noqa: BLE001
-            job._log_safe(f"[queue-error] admit='now' drop: {type(e).__name__}: {e}")
-            dropped = False
-        if dropped:
-            job.status, job.error, job.finished_at = "dropped", dispatch.ADMIT_NOW_LOST_RACE, time.time()
-            job._done.set()
-            reply = dispatch.would_queue(1, job._queue_estimate,
-                                         dispatch.alternatives(routed.decision) if routed else [],
-                                         routed.ticket if routed else copied)
-            reply["message"] += (f"; another admission took the slot between the check and the claim"
-                                 f" (job {job.id} is dropped)")
-            raise JobRefused(reply)
+        brief = {"text": resolve_brief(task, work)}
+    except BriefUnresolved as e:
+        brief = {"error": e.to_dict()}
+    reply = await hub.submit({
+        "task": task, "brief": brief, "model": model, "endpoint": endpoint, "cwd": work,
+        "isolation": isolation, "permission_mode": permission_mode, "max_turns": max_turns,
+        "allowed_tools": allowed_tools, "system_prompt_append": system_prompt_append,
+        "timeout_s": timeout_s, "priority": priority, "calibration": calibration,
+        "admit": admit, "tolerance": tolerance, "avoid_job": avoid_job,
+        "mcp_servers": mcp_servers, "thinking": thinking, "effort": effort,
+        "sampling": sampling, "strict_mcp_config": strict_mcp_config,
+        "setting_sources": setting_sources, "background_tasks": background_tasks,
+        "harness": harness, "owner_session": owner_session,
+        # the resume travels as the id and the one fact the act cannot read for itself (7.7a)
+        "resume_job": resume_job, "resume_run_cwd_missing": resume_run_cwd_missing,
+    })
+    if "id" not in reply:
+        # every refusal dict of before carries no id (the lost-race would_queue names its
+        # dropped job in the message only): the absence IS the refusal, as today
+        raise JobRefused(reply)
+    job = hub.live(reply["id"])
     global _shim_port_recorded
     if not _shim_port_recorded and shim.port:
         # Nothing between new() and create_task may raise: a job without its task stays `queued`
@@ -553,27 +331,11 @@ async def start_job(
         except Exception as e:  # noqa: BLE001
             job._log_safe(f"[db-error] shim_port: {type(e).__name__}: {e}")
     _ensure_sampler()
-    # router 9d: the levers the caller set, for the shim to write into the relayed body
-    levers = {k: v for k, v in (("thinking", thinking), ("effort", effort), ("sampling", resolved or None))
-              if v is not None}
-    if levers:
-        job.levers = levers
-    job._sampling_call = sampling
-    job._task = asyncio.create_task(_queue_then_run(job, reg, res, admitted, dict(
-        permission_mode=permission_mode,
-        max_turns=max_turns,
-        allowed_tools=allowed_tools,
-        system_prompt_append=system_prompt_append,
-        resume_session=resume_session,
-        timeout_s=timeout_s,
-        shim_base_url=shim.base_url_for(job.id),
-        mcp_servers=mcp_servers or {},
-        thinking=thinking,
-        effort=effort,
-        strict_mcp_config=strict_mcp_config,
-        setting_sources=setting_sources,
-        background_tasks=background_tasks,
-    )))
+    # the resolution the job runs on is the hub's live record's (job._resolution, 7.7a); the
+    # relay URL is this process's fact, added to the act's run set here and nowhere else
+    job._task = asyncio.create_task(_queue_then_run(
+        job, job._registry, job._resolution, reply["admitted"],
+        {**reply["run"], "shim_base_url": shim.base_url_for(job.id)}))
     return job
 
 
@@ -626,73 +388,32 @@ async def run_agent(
     if not Path(work).is_dir():
         return {"error": "bad_argument", "message": f"cwd does not exist: {work}"}
 
-    run_cwd = work
-    resume_session = None
-    worktree: dict[str, Any] | None = None
-    copy_from = None
+    # the preamble of a resume (story 7.7a): every refusal, every inherited value, the
+    # router-name rule and the ticket copy are the act's, read from the earlier job's live
+    # record there. The one fact it cannot get is the directory: the hub never touches the
+    # file system with a cwd, so the front looks at the hub's own record and says the one
+    # word back (a record that cannot be read, or names no run directory, passes false and
+    # lets the act refuse from the live record, as today's store.get did).
+    resume_run_cwd_missing = False
     if resume_job:
-        try:
-            prev = store.get(resume_job)
-        except KeyError as e:
-            return _foreign_or_unknown(resume_job, e)
-        if not prev.settled:
-            # settled, not done: a job still in run_job's finally may be removing the very tree
-            # the resume would reuse (review of 1.7)
-            return {
-                "error": "job_running",
-                "message": f"job {prev.id} has not finished; wait_job for it, then resume",
-            }
-        if not prev.session_id:
-            return {"error": "bad_argument", "message": f"job {resume_job} has no session to resume"}
-        resume_session = prev.session_id
-        # the resumed session runs as its first run did unless the call says otherwise (None:
-        # the first run never reached run_job, which resolves it: the config's then)
-        if background_tasks is None:
-            background_tasks = prev._background_tasks
-        if effort is None:
-            effort = (prev.levers or {}).get("effort")
-        if sampling is None:
-            sampling = prev._sampling_call
-        # a session resumes in the harness that holds it (Epic 6.4): another harness has no
-        # such session to resume
-        if harness is not None and harness != prev.harness:
-            return {"error": "bad_argument",
-                    "message": f"job {resume_job} ran in {prev.harness}; a resume runs in the same harness"}
-        harness = prev.harness
-        # Continue where the session was. A worktree job keeps its tree: if the tree is gone
-        # (removed because the job changed nothing) run_job recreates it at the same path, so
-        # the paths the session remembers still resolve.
-        work, run_cwd = prev.cwd, prev.run_cwd
-        if prev.worktree:
-            isolation = "worktree"
-            worktree = {k: prev.worktree[k] for k in ("repo", "path", "root", "branch", "base")}
-        else:
-            isolation = "none"
-            if not Path(run_cwd).is_dir():
-                return {"error": "bad_argument", "message": f"cwd of job {resume_job} no longer exists: {run_cwd}"}
-        # design §4: the session's prefix cache lives on the row that ran it, so a router name
-        # passed as model is ignored and the job resumes on that row, its ticket copied
-        try:
-            named = _reg().endpoints.get(model) if model else None
-        except Exception:  # noqa: BLE001 -- a config start_job will read again and answer
-            named = None
-        if named is not None and named.is_router:
-            model = None
-            endpoint = None if endpoint == named.name else endpoint
-        # Continue on the model that ran the session, not on whatever is the default now.
-        if model is None:
-            model, endpoint = prev.model, endpoint or prev.endpoint
-            copy_from = prev.id
+        prev_rec = await hub.job_record(resume_job)
+        if "run_cwd" in prev_rec:
+            resume_run_cwd_missing = not Path(prev_rec["run_cwd"]).is_dir()  # the fact; the act judges it
+            if prev_rec.get("cwd"):
+                # the record also says where the session was: a pointer brief of a resumed job
+                # resolves against ITS cwd today (run_agent rewrote `work` before start_job),
+                # and the act overrides the label from the live record with the same value
+                work = str(Path(prev_rec["cwd"]).expanduser().resolve())
 
     try:
         job = await start_job(
             task, model=model, endpoint=endpoint, cwd=work, isolation=isolation,
             permission_mode=permission_mode, max_turns=max_turns,
             allowed_tools=allowed_tools, system_prompt_append=system_prompt_append,
-            timeout_s=timeout_s, resume_session=resume_session, run_cwd=run_cwd,
-            worktree=worktree, priority=priority, admit=admit, tolerance=tolerance,
-            avoid_job=avoid_job, copy_ticket_from=copy_from, background_tasks=background_tasks,
+            timeout_s=timeout_s, priority=priority, admit=admit, tolerance=tolerance,
+            avoid_job=avoid_job, background_tasks=background_tasks,
             effort=effort, sampling=sampling, harness=harness, owner_session=clients.owner_session(ctx),
+            resume_job=resume_job, resume_run_cwd_missing=resume_run_cwd_missing,
         )
     except JobRefused as e:
         return e.reply
@@ -833,7 +554,9 @@ async def cancel_job(job_id: str, ctx: Context | None = None) -> dict[str, Any]:
     try:
         job = store.get(job_id)
     except KeyError as e:
-        return _foreign_or_unknown(job_id, e)
+        # the hub's answer (7.7a): the resume preamble moved there and took this refusal with
+        # it; cancel is its other caller
+        return foreign_or_unknown(store, job_id, e)
     if not job.done and job._task:
         # fix wave 3 (N1): this cancel is the operator's, so the queue loop's CancelledError
         # writes `cancelled while queued`; a cancel without the mark is the server exiting

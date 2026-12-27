@@ -84,7 +84,7 @@ def resolve_brief(task: str, cwd: str) -> str:
     text as stored drops d3 from 85% to 65%. The record keeps the pointer itself as ``task``.
     The path survives being wrapped in backticks or quotes, trailed by sentence punctuation,
     and being written with ``~/`` (``_clean_pointer_path``). Relative paths read against
-    ``cwd``; a missing or unreadable file is BriefUnresolved.
+    ``cwd``; a missing, unreadable or undecodable file is BriefUnresolved.
     Any other brief is returned unchanged (a long brief that happens to open with "cat " is
     prose, not a pointer)."""
     lines = [line for line in task.splitlines() if line.strip()]
@@ -96,11 +96,11 @@ def resolve_brief(task: str, cwd: str) -> str:
                 path = pathlib.Path(cwd) / path
             try:
                 return path.read_text()
-            except OSError as e:
+            except (OSError, UnicodeDecodeError) as e:  # not text is as unreadable as not there
                 raise BriefUnresolved(
                     path,
                     f"the pointer brief names {path}, which cannot be read "
-                    f"({e.strerror or type(e).__name__})",
+                    f"({getattr(e, 'strerror', None) or type(e).__name__})",
                 ) from e
     return task
 

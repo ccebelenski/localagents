@@ -255,3 +255,14 @@ def test_resolve_brief_missing_file_is_an_error(tmp_path):
     assert d["error"] == "brief_unresolved"
     assert d["path"] == str(tmp_path / "nope" / "gone.md")
     assert d["path"].endswith("gone.md")
+
+
+def test_resolve_brief_undecodable_file_is_an_error_too(tmp_path):
+    """A pointer to a file that is not text is as unreadable as a missing one (review of 7.7a:
+    the front resolves every job's pointer, so the decode error reached a named job)."""
+    (tmp_path / "blob.md").write_bytes(b"\xff\xfe\x00brief")
+    with pytest.raises(decision.BriefUnresolved) as excinfo:
+        decision.resolve_brief("cat blob.md and follow it", str(tmp_path))
+    d = excinfo.value.to_dict()
+    assert d["error"] == "brief_unresolved" and d["path"] == str(tmp_path / "blob.md")
+    assert "UnicodeDecodeError" in d["message"]

@@ -507,13 +507,18 @@ def _ticket(view: View, router_ep: Endpoint, priority: str, now: float,
 async def route(reg: Registry, conn: sqlite3.Connection, router_ep: Endpoint, task: str, cwd: str,
                 priority: str, tolerance: float | None = None, *,
                 avoid_served_id: str | None = None, client: httpx.AsyncClient | None = None,
-                now: float | None = None) -> Routed:
+                now: float | None = None, brief_text: str | None = None) -> Routed:
     """§4 steps 1-4. Raises BriefUnresolved (a pointer to a missing file: no job),
     DecisionUnavailable (d3 down, slow or answering badly: ``model_unavailable``), NoRoute
-    (select refused), ValueError (a bad priority)."""
+    (select refused), ValueError (a bad priority).
+
+    ``brief_text`` (story 7.7a): the brief with a pointer already resolved, for a caller that
+    reads the job's directory itself (the hub's ``submit``: the file is the front's to touch).
+    When given it is used as the text and ``resolve_brief`` is not called; the callers that pass
+    nothing (``router/mcp.py``'s preflight, the tests) resolve here as they always did."""
     if priority not in PRIORITIES:
         raise ValueError(f"priority must be one of {', '.join(PRIORITIES)}, not {priority!r}")
-    text = resolve_brief(task, cwd)
+    text = resolve_brief(task, cwd) if brief_text is None else brief_text
     defs = definitions.load(conn)
     own = client is None
     http = client if client is not None else httpx.AsyncClient()

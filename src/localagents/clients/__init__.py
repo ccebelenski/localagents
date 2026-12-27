@@ -101,6 +101,18 @@ RUN_AGENT_ARGS = {
 }
 
 
+# Returned inside tool results too: server instructions are far back in the prompt by the time a
+# model is chosen, and the served list is whatever the user left running, vetted by nobody.
+# (Moved here from server.py in story 7.7a: the hub's refusals carry it, and this is the one
+# text module both sides may import; server.GUIDANCE stays as an imported name of the same text.)
+GUIDANCE = (
+    "Served models are whatever is running, not a curated list. Verify and validate unknown or "
+    "novel models before delegating to them, and confirm with the user that using one is appropriate. "
+    "Prefer instruct/coder ids with context >= 128k; a context_warning means the window is too small "
+    "for an agent session. Say which served model you are using."
+)
+
+
 def from_client_info(params: Mapping[str, Any] | None) -> str | None:
     """The client an ``initialize`` request's ``clientInfo.name`` names, or None for a name that is
     not one of ours (or no clientInfo at all)."""

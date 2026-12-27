@@ -228,6 +228,14 @@ class Job:
     # the latest expected wait a wake computed; the last progress moment a stall notice named
     _admitted: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
     _route: Any = field(default=None, repr=False)
+    # story 7.7a: the resolution the job was recorded against, set by the hub's submit act;
+    # the front's task hands it to run_job beside the queue answer. Story 7.7c replaces it
+    # with the grant (the admission carries what the session runs on).
+    _resolution: Any = field(default=None, repr=False)
+    # the config the job was decided on, beside it: the front's task runs on this one object
+    # and never loads a second (a load between the record and the task could raise, and a job
+    # without its task stays queued for good). Goes with the grant in 7.7c.
+    _registry: Any = field(default=None, repr=False)
     _queue_estimate: float | None = field(default=None, repr=False)
     _stall_seen: float | None = field(default=None, repr=False)
     # fix wave 3 (N1): cancel_job asked for this job's cancel; any other CancelledError in the

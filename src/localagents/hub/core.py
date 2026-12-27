@@ -111,6 +111,39 @@ def is_database_error(reply: Any) -> bool:
     return isinstance(reply, dict) and reply.get("error") == "database_error" and "id" not in reply
 
 
+def foreign_job_error(store: JobStore, job_id: str) -> dict[str, str] | None:
+    """The id exists in the shared database but not in this process: another server's job.
+    cancel_job and run_agent(resume_job=) act on the process and keep refusing it (spec "Tool
+    contract decisions", corrected for the waits by story 1.10); job_status, job_log, list_jobs
+    and the waits read any server's rows instead. The submit act's resume preamble answers this
+    refusal for the earlier job (story 7.7a moved it here from server.py, the one owner it
+    always was: cancel_job in the front and the act call the same function)."""
+    row = store.conn.execute("SELECT mcp_server_id FROM jobs WHERE id = ?", (job_id,)).fetchone()
+    if row is None:
+        return None
+    return {
+        "error": "foreign_job",
+        "message": (
+            f"job {job_id} belongs to another localagents server ({row['mcp_server_id']}); "
+            "cancel_job and run_agent(resume_job=) need the server that started it, while "
+            "job_status, job_log, list_jobs, wait_job and wait_jobs work on any job"
+        ),
+    }
+
+
+def foreign_or_unknown(store: JobStore, job_id: str, e: KeyError) -> dict[str, Any]:
+    """The unknown-job answer shared by cancel/resume (the waits grew their own answer in
+    story 1.10): another server's job if the shared row says so, plain unknown_job if it does
+    not exist. A row read that fails answers database_error — "not found" would be a lie when
+    the finding itself failed, so foreign_job_error's error propagates here and is answered
+    (story 1.9 item 6)."""
+    try:
+        foreign = foreign_job_error(store, job_id)
+    except (sqlite3.Error, db.SchemaError) as db_e:
+        return _database_error(db_e)
+    return foreign or {"error": "unknown_job", "message": e.args[0]}
+
+
 def _routing_extras(conn: Any, job_id: str, status: str, job: Job | None = None) -> dict[str, Any]:
     """router 12: ``queue`` {position, expected_wait_s} while the job waits in our queue (None
     once admitted or over), ``forced`` (its queue entry was written by ``admit='force'``, §7
@@ -185,13 +218,23 @@ class Hub:
     ``Registry.load`` — the very call ``server._reg`` is. A later story gives the hub the
     config outright.
 
+    ``shim_of`` is a callable returning the current relay (``server.shim``), transitional the
+    same way (story 7.7a): the relay object is the process's and lives in ``server.py``, and
+    ``submit`` starts it where ``start_job`` did. ``server.py`` passes ``lambda: shim`` so the
+    tests that patch that patch the relay the hub starts. There is no default — a hub without
+    it can read but not start (``submit`` names it in its error) — and a later story gives the
+    hub the relay outright.
+
     Every public method is an act (async, or plain like the session acts) and carries
-    ``data_only``."""
+    ``data_only`` — with the one named exception ``live``, the transitional accessor (spec
+    design review, 10): not an act, no check, deliberately handing back the live object."""
 
     def __init__(self, store_of: Callable[[], JobStore],
-                 reg_of: Callable[[], Registry] | None = None):  # callables returning the current store / registry
+                 reg_of: Callable[[], Registry] | None = None,
+                 shim_of: Callable[[], Any] | None = None):  # callables returning the current store / registry / relay
         self._store_of = store_of
         self._reg_of = reg_of if reg_of is not None else Registry.load
+        self._shim_of = shim_of
         # the session facts the hub holds (story 7.5). The store owns the row: these are the
         # hub's view of it, and they belong to the store object they were read from — tests
         # rotate ``server.store`` per test (tests/conftest.py), and a hub must treat a
@@ -627,3 +670,37 @@ class Hub:
         in, or None). The endpoint's address and key never leave the hub side. The body is
         ``fleet.complete``."""
         return await fleet.complete(self._reg_of, request)
+
+    # ----- submit (story 7.7a) -----
+
+    @data_only
+    async def submit(self, request: dict[str, Any]) -> dict[str, Any]:
+        """Start a job: the whole of ``start_job``'s decision side (spec "Settled by the
+        design review", 1 and 2) — the five argument checks, the OpenCode policy refusal, the
+        router guards and the routing or the named resolution, the record with its queue entry
+        and ticket, the first admission and the ``admit='now'`` lost-race drop, the levers and
+        the resolution kept on the live record. ``request`` carries every argument as plain
+        data (the brief's key holds ``{"text": ...}`` with a pointer resolved by the front, or
+        ``{"error": <the brief_unresolved dict>}``, which refuses only a routed job; the cwd is
+        the front-resolved label and the hub never touches the file system with it); a missing
+        key means what that parameter's default meant in ``start_job``.
+
+        The reply is the job's ``{"id", "admitted", "run"}`` — ``run`` the keyword set the
+        job's task hands ``run_job``, after resume's inheritance and without ``shim_base_url``,
+        which the front adds — or, for every refusal, exactly the dict ``JobRefused`` carried
+        today, which has no ``id`` (the lost-race ``would_queue`` names the dropped job in its
+        message only, as today). The body is ``submit.submit``; the module is imported inside
+        because it reads this module's helpers."""
+        from . import submit as _submit  # call time: hub.submit imports _database_error from here
+        return await _submit.submit(self._store_of(), self._reg_of, self._shim_of, request)
+
+    def live(self, job_id: str) -> Job:
+        """THE transitional accessor (spec "Settled by the design review", 10): the hub's live
+        record — the ``Job`` object — for a job id this store holds. Not an act: no
+        ``data_only``, it hands the job side the live object, because ``run_job`` takes a
+        ``Job`` and the ``report``/``wait_turn`` acts that would replace the need are stories
+        7.8 and 7.9. Those stories remove every use and delete this method; until then it is
+        the interface's one non-data return, counted by the boundary test (``KNOWN_LIVE``,
+        which may only shrink). Raises the store's ``KeyError`` (naming the known ids) for a
+        job the store does not hold."""
+        return self._store_of().get(job_id)

@@ -12,6 +12,7 @@ import httpx
 import pytest
 
 from localagents import server
+from localagents.hub import submit as hub_submit
 from localagents.registry import (Defaults, Endpoint, ModelUnavailable, Registry, backend_kind,
                                   parse_metrics)
 
@@ -288,7 +289,7 @@ def _d3_unreachable(monkeypatch):
     def refuse(request):
         raise httpx.ConnectError("connection refused", request=request)
 
-    monkeypatch.setattr(server, "_d3_client",
+    monkeypatch.setattr(hub_submit, "_d3_client",
                         lambda: httpx.AsyncClient(transport=httpx.MockTransport(refuse)))
 
 
