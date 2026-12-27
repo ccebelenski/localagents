@@ -42,9 +42,8 @@ KNOWN: dict[str, set[str]] = {
     "runner.py": {"localagents.derive", "localagents.jobs", "localagents.registry",
                   "localagents.router.feedback"},
     "server.py": {"localagents.db", "localagents.jobs", "localagents.registry",
-                  "localagents.router.calibrate",
                   "localagents.router.decision", "localagents.router.dispatch",
-                  "localagents.router.queue", "localagents.router.scorecard", "localagents.shim",
+                  "localagents.router.queue", "localagents.shim",
                   "sqlite3"},
     "status.py": {"localagents.db", "localagents.derive", "sqlite3"},
 }

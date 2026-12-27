@@ -16,16 +16,18 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import fcntl
 import fnmatch
 import json
 import math
 import os
 import re
+import secrets
 import sys
 import time
 from dataclasses import dataclass, field, fields
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import urlsplit
 
 import httpx
@@ -278,6 +280,32 @@ def local_path(path: Path) -> Path:
     return path.with_name(path.stem + ".local" + path.suffix)
 
 
+def update_local(path: Path | None, mutate: Callable[[dict], None]) -> None:
+    """The one read-modify-write of the sidecar (story 7.6). Two sessions that edited and
+    saved at the same moment each read the file, edited their own copy and wrote it back
+    whole: the second write dropped the first's change. The lock closes that: an exclusive
+    ``flock`` on a lock file beside the sidecar (``models.local.yaml.lock``, created if
+    missing, never deleted), and INSIDE it the registry is loaded fresh, ``mutate`` edits
+    its ``local`` dict, and the save replaces the sidecar atomically (``Registry.save``).
+
+    ``mutate`` is sync and stays that way: no ``await`` runs while the lock is held — the
+    acts that pass one do all their probing after it returns. The lock is released on every
+    path, including a failing save. An error from ``load``, ``mutate`` or ``save``
+    propagates to the act unchanged: the sidecar keeps its old bytes (the save never got
+    through), which is today's behavior with the race gone."""
+    path = path or config_path()
+    lp = local_path(path)
+    lp.parent.mkdir(parents=True, exist_ok=True)
+    with open(lp.with_name(lp.name + ".lock"), "a") as lf:  # "a": create if missing, never truncate or delete
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        try:
+            reg = Registry.load(path)
+            mutate(reg.local)
+            reg.save()
+        finally:
+            fcntl.flock(lf, fcntl.LOCK_UN)
+
+
 @dataclass
 class Registry:
     path: Path
@@ -401,11 +429,41 @@ class Registry:
                 ep.invalid = "max_concurrent must be a whole number of 1 or more"
 
     def save(self) -> None:
-        """Persist ``self.local`` to the sidecar; ``models.yaml`` itself is left untouched."""
+        """Persist ``self.local`` to the sidecar; ``models.yaml`` itself is left untouched.
+
+        The write is atomic (story 7.6): the bytes go to a temporary file in the same
+        directory and ``os.replace`` moves it over the sidecar, so a reader — a registry
+        load, another server — sees the whole old file or the whole new one, never a
+        half-written one. Same header, same dump arguments, same bytes as before; a failed
+        write leaves the old file as it was and removes the temp. What the file WAS is kept
+        too: an existing sidecar keeps its permission bits (a new one gets what the umask
+        gives any new file), and a sidecar that is a symlink is written through, the temp
+        made beside the link's target, so the link and the file it names both stay. Call
+        this through ``update_local``, which holds the lock around the read-modify-write."""
         lp = local_path(self.path)
         lp.parent.mkdir(parents=True, exist_ok=True)
         header = "# Written by localagents register_endpoint and set_sampling; merged over models.yaml.\n"
-        lp.write_text(header + yaml.dump(self.local, Dumper=_Dumper, sort_keys=False, width=10_000, allow_unicode=True))
+        dest = Path(os.path.realpath(lp))  # a symlinked sidecar: replace its target, not the link
+        tmp = str(dest.with_name(f".{dest.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"))
+        # 0o666 through the umask is what ``write_text`` gave a new sidecar; mkstemp's 0600 is not
+        try:
+            mode = dest.stat().st_mode & 0o7777
+        except FileNotFoundError:
+            mode = None  # no sidecar yet: the mode the umask gives stands
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+        try:
+            with os.fdopen(fd, "w") as fh:
+                if mode is not None:
+                    os.fchmod(fd, mode)
+                fh.write(header + yaml.dump(self.local, Dumper=_Dumper, sort_keys=False, width=10_000, allow_unicode=True))
+            os.replace(tmp, dest)
+        except BaseException:
+            try:  # best effort: what the caller must see is its own error, not this one
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+
 
     # ---------- probing ----------
     async def probe(self, ep: Endpoint) -> dict[str, Any]:

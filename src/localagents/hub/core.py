@@ -30,7 +30,7 @@ from ..jobs import Job, JobStore, TERMINAL_STATUSES, oldest_first, state_dir
 from ..registry import Registry
 from ..router import dispatch
 from ..router import queue as router_queue
-from . import tick, waits
+from . import fleet, tick, waits
 
 # tests/conftest.py flips this true for the whole suite (the boundary test, 3).
 CHECK_DATA = False
@@ -584,3 +584,46 @@ class Hub:
             # the builders raise here where job_record returned the dict)
             return _database_error(e)
         return {"jobs": entries}
+
+    # ----- fleet and config acts (story 7.6) -----
+
+    @data_only
+    async def fleet_view(self) -> dict[str, Any]:
+        """The fleet's listing: every configured endpoint with its probe, the queue's facts,
+        the sampler defaults, and the store's failures named as ``facts_error``. The whole of
+        ``list_models`` of before this moved except the two keys that are the front's own
+        process fact and text (spec 7.6: ``server_cwd``, ``guidance`` stay there). The config
+        is read at call time through ``reg_of``, as the tool called ``_reg()`` every call.
+        The body is ``fleet.fleet_view``."""
+        return await fleet.fleet_view(self._store_of(), self._reg_of())
+
+    @data_only
+    async def register_endpoint(self, name: str, base_url: str, backend: str, host: str,
+                                notes: str) -> dict[str, Any]:
+        """Add or update an endpoint in the config and probe it. The whole of the tool of
+        before this moved: the edit goes through ``registry.update_local`` — load, edit and
+        save under one lock, so two sessions writing at the same moment cannot lose one
+        another's change (the story's one behaviour change) — and the probe follows outside
+        the lock. The body is ``fleet.register_endpoint``."""
+        return await fleet.register_endpoint(self._reg_of, name, base_url, backend, host, notes)
+
+    @data_only
+    async def set_sampling(self, endpoint: str, model: str,
+                           sampling: dict[str, Any] | None) -> dict[str, Any]:
+        """Set or remove a sampler default entry and answer what each model now gets. The
+        whole of the tool of before this moved, the four ``bad_argument`` checks included:
+        two of them need the config, so one tool's checks stay in one place, with the edit
+        they guard. The edit goes through ``registry.update_local`` like the register act's.
+        The body is ``fleet.set_sampling``."""
+        return await fleet.set_sampling(self._reg_of, endpoint, model, sampling)
+
+    @data_only
+    async def complete(self, request: dict[str, Any]) -> dict[str, Any]:
+        """One-shot completion on a model endpoint: resolve, request body, levers, auth
+        headers, the POST to ``/v1/messages``, its error shapes and the reply — everything
+        ``local_complete`` did after its own argument checks, which stay in the front (they
+        need no config). ``request`` carries ``prompt``, ``model``, ``endpoint``, ``system``,
+        ``max_tokens``, ``effort`` and ``sampling`` (the merged call dict, temperature folded
+        in, or None). The endpoint's address and key never leave the hub side. The body is
+        ``fleet.complete``."""
+        return await fleet.complete(self._reg_of, request)
