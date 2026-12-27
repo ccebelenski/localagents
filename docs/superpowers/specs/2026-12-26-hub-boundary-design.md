@@ -439,7 +439,8 @@ against the lines it cites and changes or sharpens the tables above.
       here.
     - *The relay's observer is the hub's.* OpenCode's compaction counter moves from
       `harnesses/opencode.py` to the hub side. The hub installs it on the live record when it
-      builds the grant, chosen by the job's harness name, and the settle removes it. The count
+      builds the grant, chosen by the job's harness name, and the relay stops calling it once
+      the job is done (the harness removed it when its process ended). The count
       and its `[compact]` line are then written by the hub, and an OpenCode session never
       sends `compactions`.
     - *What stays until 7.9.* `run_job` still takes the `Job` for the metrics, the feedback
