@@ -286,6 +286,17 @@ against the lines it cites and changes or sharpens the tables above.
     a change to the queue that this epic does not need. The relay is started by the act
     through a third transitional callable; recording its port stays where it is until 7.7c.
     The guidance text moves to a module both sides import, because refusals carry it.
+    Settled by its review: the front resolves the pointer of every job, where before only a
+    routed job's was read, so a pointer naming a file that is not text counts as unresolved
+    like a missing one (a named job starts, a routed one is refused); a routed request
+    without its brief is refused, so the act never reads a pointer itself; the resume flag is
+    the directory fact alone and the act judges it against the record's worktree. Named
+    consequences, not changed: a named job's pointer file is now opened at submit (a pipe
+    or a very large file is read where it was not before); a stored relative `cwd` is carried
+    into a resume as stored (every door has always stored it resolved); a reply that fails
+    the plain-data check does so after the row exists, which today only a test can cause and
+    which step 2 must close with the reply's encoding; the resume's router-name rule loads
+    the config a second time, as before (7.7c).
 15. **`wait_turn` and `cancel`, as 7.7b builds them.** Design, written before the build and
     corrected by its design review (DeepSeek, job ed9dd8ed, which constructed today's cancel
     and queue cases against the real code).
