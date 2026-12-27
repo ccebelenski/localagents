@@ -42,7 +42,7 @@ KNOWN: dict[str, set[str]] = {
     "runner.py": {"localagents.derive", "localagents.jobs", "localagents.registry",
                   "localagents.router.feedback"},
     "server.py": {"localagents.db", "localagents.jobs", "localagents.registry",
-                  "localagents.router.calibrate", "localagents.router.capacity",
+                  "localagents.router.calibrate",
                   "localagents.router.decision", "localagents.router.dispatch",
                   "localagents.router.queue", "localagents.router.scorecard", "localagents.shim",
                   "sqlite3"},
@@ -130,10 +130,11 @@ def test_the_hub_package_imports_nothing_at_load():
 
 
 def test_every_public_act_of_the_hub_carries_the_data_only_check():
-    """A later story cannot add an act that skips the check: every public coroutine method of
-    Hub must have been wrapped by core.data_only (which stamps the wrapper)."""
+    """A later story cannot add an act that skips the check: every public method of Hub —
+    coroutine or plain (story 7.5's session acts run where there may be no running loop) —
+    must have been wrapped by core.data_only (which stamps the wrapper)."""
     acts = {n: v for n, v in vars(core.Hub).items()
-            if not n.startswith("_") and inspect.iscoroutinefunction(v)}
+            if not n.startswith("_") and inspect.isfunction(v)}
     assert acts, "Hub has no public coroutine acts at all: this test would pass in silence"
     naked = sorted(n for n, v in acts.items() if not getattr(v, "_hub_data_only", False))
     assert not naked, f"these acts are not wrapped in @data_only: {naked}"

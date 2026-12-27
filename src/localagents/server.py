@@ -19,17 +19,19 @@ import httpx
 from mcp.server.mcpserver import Context, MCPServer
 from pydantic import Field
 
-from . import clients, db, harnesses, jobs, status
+from . import clients, db, harnesses, jobs
 from . import sampling as sampler
 from .jobs import Job, JobStore, prune, state_dir
 from .registry import ModelUnavailable, Registry, config_path, local_path
 from .router import dispatch
 from .router import queue as router_queue
 from .router import scorecard
-from .router.capacity import from_probe, prior_curve
 from .router.decision import BriefUnresolved, DecisionUnavailable
 from .hub import waits
 from .hub.core import Hub, _database_error, is_database_error
+# the tick's period, whose one definition moved to the hub with the tick (story 7.5); this
+# module's beat loop sleeps on it, and monitor/smoke.py reads it here for its own loop
+from .hub.tick import LOAD_SAMPLE_S
 from .runner import run_job
 from .shim import Shim, _apply_levers
 
@@ -53,8 +55,9 @@ GUIDANCE = (
 @asynccontextmanager
 async def _mcp_lifespan(_mcp_server: MCPServer):
     """The MCP server's startup hook (the low-level Server enters it around every serve): start
-    the load sampler here so the mcp_servers heartbeat runs from the beginning, not from the
-    first job. run_agent still calls _ensure_sampler() as a belt for paths that bypass this."""
+    the beat loop here so the mcp_servers heartbeat (and with it the hub's tick) runs from the
+    beginning, not from the first job. run_agent still calls _ensure_sampler() as a belt for
+    paths that bypass this."""
     _ensure_sampler()
     yield {}
 
@@ -62,8 +65,9 @@ async def _mcp_lifespan(_mcp_server: MCPServer):
 mcp = MCPServer("localagents", instructions=INSTRUCTIONS, lifespan=_mcp_lifespan)
 store = JobStore()
 # the lambda reads the module global at call time, so the tests that replace server.store per
-# test (tests/conftest.py) reach the hub without any change of their own
-hub = Hub(lambda: store)
+# test (tests/conftest.py) reach the hub without any change of their own; the reg_of lambda the
+# same way, so the tests that patch server._reg reach the hub's tick too (story 7.5)
+hub = Hub(lambda: store, lambda: _reg())
 shim = Shim(lambda jid: store.jobs.get(jid), endpoint_lookup=lambda name: _reg().endpoints.get(name))
 
 
@@ -319,94 +323,26 @@ def _progress_sink(ctx: Context | None):
     return sink
 
 
-LOAD_SAMPLE_S = 10.0
-_sampler: asyncio.Task | None = None
+_sampler: asyncio.Task | None = None  # the beat loop's task (story 7.5: the tick is the hub's)
 _shim_port_recorded = False  # shim.port is the process's: describe_server(shim_port=...) runs once
 
 
-async def _sample_tick() -> None:
-    """One sampler tick (fold 2): heartbeat this server's row (jobs or not: the status line
-    reads liveness from it); probe the endpoints of RUNNING sessions only — a queued job is
-    not a running session, its endpoint is probed by its own admission wake, not here — and
-    write each one's sample to endpoint_load (``_load_sample``: the session capacity, live
-    requests, the server's queue depth and our sessions; idle servers write no load rows: old
-    ones age out by ``updated``); run the stall scan here (§7 "Stalled sessions": once per stall
-    episode, nothing cancelled), independent of the queue, so a stalled session is flagged
-    even while nothing is queued behind it; and repair this process's settled jobs whose drop
-    write failed at the drop, before the phantom queue entry blocks its endpoint for good."""
-    store.heartbeat()
-    running = [j for j in store.jobs.values() if j.status == "running"]
-    reg = _reg()
-    if running:
-        loads: dict[str, str] = {}
-        for name in dict.fromkeys(j.endpoint for j in running):
-            ep = reg.endpoints.get(name)
-            if ep is None:
-                continue
-            probe = await reg.probe(ep)
-            mine = [j for j in running if j.endpoint == name]
-            try:
-                loads[name] = _load_sample(ep, probe, [j.model for j in mine],
-                                           next((j.endpoint_id for j in mine if j.endpoint_id is not None), None))
-            except Exception:  # noqa: BLE001 -- a probe value from_probe cannot read (or a locked
-                continue       # read) writes no sample: the line shows no capacity, and the stall
-                               # scan and the drop repair below still run this tick
-        store.record_endpoint_load(loads)
-    await dispatch.stall_scan(store, store.conn, reg, time.time())
-    _repair_settled_drops()
+async def _beat_loop() -> None:
+    """The loop the sampler grew into (story 7.5): every LOAD_SAMPLE_S, ``hub.beat`` — move
+    this server row's ``updated`` and start the hub's tick if it is not running, which does
+    the tick work that used to follow the heartbeat inside the sampler's own tick.
 
-
-def _load_sample(ep, probe: dict, served_ids: list[str], endpoint_id: int | None) -> str:
-    """One endpoint's endpoint_load text (status-sessions; ``status.load_sample``): the
-    session capacity admission gates on (``capacity.from_probe``, the entry's max_concurrent
-    applied; a pooled model's count depends on its window, so with several served ids running
-    here the smallest, never the largest), None when the probe could not see the endpoint (a
-    read that could not see never says free); the live requests ``from_probe`` reads; the
-    server's own queue depth; and our admitted sessions now (``queue.occupancy``), so the
-    status line's foreign count is this tick's ``Capacity.admits`` arithmetic."""
-    caps = [from_probe(ep, probe, sid, prior_curve("other")) for sid in dict.fromkeys(served_ids)]
-    up = bool(probe.get("up")) and bool(caps)
-    sessions = min(c.sessions_capacity for c in caps) if up else None
-    running = caps[0].requests_running if up else 0
-    waiting = (probe.get("load") or {}).get("requests_waiting") if up else 0
-    ours = router_queue.occupancy(store.conn, [endpoint_id], time.time()) if endpoint_id is not None else 0
-    return status.load_sample(sessions, running, int(waiting or 0), ours)
-
-
-def _repair_settled_drops() -> None:
-    """Fold 2 (Task 12 review, probe 4B): a drop whose writes failed (a locked database at
-    the moment of the drop) settled the job `dropped` in memory and told the caller so, but
-    left the row `queued` and the queue entry alive — a phantom that heads its endpoint's
-    queue and blocks every later entry, capacity freed or not. This process repairs its own
-    settled jobs: every job it holds that is `dropped` and settled in memory but whose row
-    still reads `queued` (or still has a queue entry) gets its `mark_dropped` retried with
-    the error it settled with. A foreign job is the other server's (or a restart's) to
-    repair; the retry never raises — the next tick tries again."""
-    conn = store.conn
-    for j in list(store.jobs.values()):
-        if j.status != "dropped" or not j.settled or j._conn is None:
-            continue
-        try:
-            row = conn.execute("SELECT status FROM jobs WHERE id = ?", (j.id,)).fetchone()
-            entry = conn.execute("SELECT 1 FROM queue_entries WHERE job_id = ?",
-                                 (j.id,)).fetchone()
-        except (sqlite3.Error, db.SchemaError):  # the database is having its own bad day
-            continue
-        if row is None or (row["status"] != "queued" and entry is None):
-            continue  # no phantom: the drop's writes landed, or another process ended the row
-        try:
-            router_queue.mark_dropped(conn, j.id, j.error or "dropped", time.time())
-            j._log_safe(f"[queue-repair] retried the failed drop: {j.error or 'dropped'}")
-            dispatch.notify()  # a blocked head may have freed: the waiting loops wake now
-        except Exception as e:  # noqa: BLE001 -- the tick must not die on a locked database
-            j._log_safe(f"[queue-repair] retry failed: {type(e).__name__}: {e}")
-
-
-async def _sample_endpoint_load() -> None:
-    """The LOAD_SAMPLE_S loop around one tick: the tick itself never takes the server down."""
+    One tick's work is unchanged; it is now two timers with the same period where it was one,
+    and that is not a behaviour change: the heartbeat still lands every LOAD_SAMPLE_S (the
+    beat is the only thing that writes ``mcp_servers.updated``), and every tick writes its
+    state-to-state facts (the compact ``endpoint_load`` text, one stall notice per episode,
+    the retried drop) at least once per LOAD_SAMPLE_S — nothing counts ticks, nothing sums
+    across them, and the beat of a period fires before that period's tick, so no sample ever
+    ages past the period it aged past before. A stall notice or a repaired drop lands on the
+    first tick after the condition, as it did on the first tick that held the heartbeat."""
     while True:
         try:
-            await _sample_tick()
+            hub.beat(hub.session_id)
         except Exception:  # noqa: BLE001  the status bar must never take the server down
             pass
         await asyncio.sleep(LOAD_SAMPLE_S)
@@ -415,7 +351,7 @@ async def _sample_endpoint_load() -> None:
 def _ensure_sampler() -> None:
     global _sampler
     if _sampler is None or _sampler.done():
-        _sampler = asyncio.create_task(_sample_endpoint_load())
+        _sampler = asyncio.create_task(_beat_loop())
 
 
 # ---------------------------------------------------------------- agents
@@ -1161,28 +1097,29 @@ async def local_complete(
     }
 
 
-def _startup_writes(store: JobStore, config: str, transport: str) -> None:
-    """The two startup writes to this server's row and the crashed servers' jobs: fill the row
-    the status line hangs its jobs on, then sweep jobs a crashed server left behind (spec's lost
-    rule — the only status write to another server's jobs). A locked or broken database costs
-    the write that failed, never the server: the spec accepts a dropped update, not a dropped server (story 1.7
-    item 4). Factor of main(), so a test can drive it without mcp.run()."""
-    # two tries: the writes are independent, and a failed describe must not skip the sweep
-    # (review of 1.7, finding 11)
-    # Both writes touch store.conn, which is the store's first use of the database: a file at
-    # a newer schema raises db.SchemaError (a RuntimeError, not a sqlite3.Error) out of migrate
-    # through it, and that is the same dropped write, not a crash (review of 1.9a, row 1).
-    try:
-        store.describe_server(config=config, transport=transport)
-    except (sqlite3.Error, db.SchemaError) as e:
-        print(f"localagents: startup server-row write skipped: {e}", file=sys.stderr)
-    try:
-        store.mark_lost_jobs()
-    except (sqlite3.Error, db.SchemaError) as e:
-        print(f"localagents: startup lost-job sweep skipped: {e}", file=sys.stderr)
+def _startup_writes(store: JobStore, config: str, transport: str) -> dict[str, Any]:
+    """The session opens here (story 7.5): the hub's ``open_session`` fills the row the status
+    line hangs its jobs on (config, transport) and, on this first call, sweeps the jobs a
+    crashed server left behind (spec's lost rule — the only status write to another server's
+    jobs), each write guarded independently exactly as this function always guarded them — a
+    locked or broken database costs the write that failed, never the server (story 1.7 item 4,
+    finding 11). Returns the act's ``{"session_id": ...}`` for main's atexit.
+    Factor of main(), so a test can drive it without mcp.run(); the hub reaches the store
+    through ``store_of`` (this module's ``store`` global), so a test that passes its own store
+    binds it to the module first."""
+    session = hub.open_session({"config": config, "transport": transport})
     # story 1.7 item 6: the pre-1.5a status/<pid>.json files are dead weight — the tables and
     # the heartbeat replaced them, and no code reads or writes that directory any more
     shutil.rmtree(state_dir() / "status", ignore_errors=True)
+    return session
+
+
+def _close_session() -> None:
+    """main's atexit hook: close the session the hub holds AT EXIT, not the id startup got. A
+    startup whose database was locked gets no id, and the handshake's open_session may open
+    the row a moment later: an id captured at startup would then be refused and the row never
+    marked stopped."""
+    hub.close_session(hub.session_id)
 
 
 def main() -> None:
@@ -1215,21 +1152,22 @@ def main() -> None:
         return
     if a.config:
         os.environ["LOCALAGENTS_CONFIG"] = str(Path(a.config).expanduser().resolve())
-    # the server row is the status line's spine: fill it, sweep jobs a crashed server left
-    # behind (spec's lost rule — the only status write to another server's jobs), mark stopped at exit
+    # the server row is the status line's spine: the hub opens the session (fill the row, sweep
+    # jobs a crashed server left behind — spec's lost rule, the only status write to another
+    # server's jobs), and marks the row stopped at exit through the hub's close act
     _startup_writes(store, str(config_path()), a.transport)
-    atexit.register(store.close)
+    atexit.register(_close_session)
     try:  # retention: old job directories go at startup and after every job (see jobs.prune)
         prune(_reg().defaults.job_retention_days)
     except OSError:
         pass
     if a.client:
         clients.apply(mcp, a.client)
-        store.set_client(a.client)  # Epic 6.4: on the server row
+        hub.open_session({"client": a.client})  # Epic 6.4: on the server row
         print(f"localagents: serving {a.client} (declared)", file=sys.stderr)
     elif a.transport == "stdio":
         def named(client: str, info: Any) -> None:
-            store.set_client(client)
+            hub.open_session({"client": client})  # a later call adds facts to the open session
             print(f"localagents: serving {client} (initialize clientInfo {info!r})", file=sys.stderr)
 
         clients.adapt_at_handshake(mcp, named)

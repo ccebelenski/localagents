@@ -283,3 +283,20 @@ def test_act_under_check_data_with_a_real_callable_progress(hub_store, monkeypat
     out = asyncio.run(_hub(hub_store).wait([mine.id], 0.1, "all", sink, form="job"))
     assert out["jobs"][0]["id"] == mine.id
     assert sink.calls, "the sink did not survive the round trip"
+
+
+def test_act_form_job_answers_the_full_record_on_every_path(hub_store):
+    """Review of 7.5 (DeepSeek, probe 4): mode "any" with the one-job form raised TypeError on
+    this process's job (its wait returns a Job, which the any-mode test could not read) and
+    gave a cancelled wait's job the four-key record. No tool passes the pair; the act's own
+    rule still holds. RULE: form "job" carries the full record for every id, on every path."""
+    mine = _new(hub_store)
+    _settle(hub_store, mine)
+    theirs = _make_foreign(hub_store, _new(hub_store))
+    theirs.status, theirs.started_at = "running", time.time() - 5
+    theirs.changed()
+    out = asyncio.run(_hub(hub_store).wait([mine.id, theirs.id], 5, mode="any", form="job"))
+    first, second = out["jobs"]
+    assert first["settled"] is True and "model" in first["record"]
+    assert second["settled"] is False and second["record"]["status"] == "running"
+    assert "model" in second["record"]  # the full record, though its wait was cancelled

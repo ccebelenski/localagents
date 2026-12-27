@@ -552,6 +552,11 @@ class JobStore:
         return self._conn  # type: ignore[return-value]
 
     @property
+    def opened_server_id(self) -> str | None:
+        """The row's id if the store has opened it, None if not; never opens anything."""
+        return self._server_id
+
+    @property
     def server_id(self) -> str:
         self._open()
         return self._server_id  # type: ignore[return-value]

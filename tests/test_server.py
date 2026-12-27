@@ -9,7 +9,8 @@ import pytest
 from localagents import jobs, server
 from localagents.registry import Defaults, Endpoint, Registry
 from localagents.harnesses import claude_code
-from localagents.hub import waits  # story 7.4b: the wait machinery moved behind the hub
+from localagents.hub import tick as hub_tick, waits  # story 7.4b: the wait machinery moved
+# behind the hub; story 7.5: one tick of the sampler's work did too (t/PINS-7.5.md)
 
 SERVING = {"first": ["default-model"], "second": ["big-model"]}
 
@@ -325,6 +326,8 @@ def test_startup_writes_survive_a_locked_database(monkeypatch, tmp_path, capsys)
 
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
     store = jobs.JobStore()
+    monkeypatch.setattr(server, "store", store)  # story 7.5: _startup_writes goes through the
+    # hub, which reaches the store through this module's global (t/PINS-7.5.md)
     store.describe_server(config="/cfg/models.yaml", transport="stdio")  # first write lands...
 
     def boom(now=None):
@@ -354,6 +357,7 @@ def test_startup_writes_survive_a_newer_schema_database(monkeypatch, tmp_path, c
     other.close()
 
     store = jobs.JobStore()
+    monkeypatch.setattr(server, "store", store)  # story 7.5: the hub reaches this store (t/PINS-7.5.md)
     server._startup_writes(store, "/cfg/models.yaml", "stdio")  # must return normally
     err = capsys.readouterr().err
     assert err.count("newer than this localagents knows") == 2  # describe line AND sweep line
@@ -365,6 +369,7 @@ def test_startup_sweep_runs_when_the_describe_write_fails(monkeypatch, tmp_path,
     import sqlite3
 
     store = jobs.JobStore()
+    monkeypatch.setattr(server, "store", store)  # story 7.5: the hub reaches this store (t/PINS-7.5.md)
     swept = []
 
     def locked(**cols):
@@ -384,6 +389,7 @@ def test_startup_removes_the_old_status_directory(monkeypatch, tmp_path):
     old.mkdir(parents=True)
     (old / "12345.json").write_text("{}")
     store = jobs.JobStore()
+    monkeypatch.setattr(server, "store", store)  # story 7.5: the hub reaches this store (t/PINS-7.5.md)
     server._startup_writes(store, "/cfg/models.yaml", "stdio")
     assert not old.exists()
     server._startup_writes(store, "/cfg/models.yaml", "stdio")  # absent: no-op, no error
@@ -991,7 +997,8 @@ def test_stall_notice_fires_with_an_empty_queue(reg, tmp_path):
         job.changed()
         assert not server.store.conn.execute(
             "SELECT 1 FROM queue_entries WHERE admitted IS NULL").fetchone()  # nothing queued
-        await server._sample_tick()
+        server.hub.beat(server.hub.session_id)            # the heartbeat moved to beat (7.5)
+        await hub_tick.tick_once(server.store, server._reg())  # and one tick of the hub's work
         return job
 
     job = asyncio.run(go())
@@ -1021,7 +1028,8 @@ def test_sampler_skips_queued_jobs(reg, tmp_path, monkeypatch):
         job_a.status = "running"   # a session on `first`; `second` is free, so b admitted
         job_a.changed()
         probed.clear()             # what is left: the tick's own probes
-        await server._sample_tick()
+        server.hub.beat(server.hub.session_id)            # heartbeat moved to beat (7.5)
+        await hub_tick.tick_once(server.store, server._reg())  # one tick; probe accounting same
         return b
 
     b = asyncio.run(go())
@@ -1045,7 +1053,8 @@ def test_sampler_writes_the_session_capacity_admission_gates_on(reg, tmp_path):
     eid = job.endpoint_id
 
     def sample(ep, probe, served=("m",)):
-        return status.read_sample(server._load_sample(ep, probe, list(served), eid))
+        return status.read_sample(hub_tick._load_sample(server.store, ep, probe, list(served), eid))
+        # the helper moved into the hub's tick with its tick, and names the store it reads (7.5)
 
     slots = Endpoint(name="first", base_url="http://first:8080", backend="llama.cpp")
     assert sample(slots, {"up": True, "slots": {"total": 4, "busy": 0}}) == {
@@ -1080,7 +1089,8 @@ def test_sampler_tick_feeds_the_sessions_header(reg, tmp_path, monkeypatch):
         job = server.store.get(a["id"])
         job.status, job.started_at = "running", time.time() - 30
         job.changed()
-        await server._sample_tick()
+        server.hub.beat(server.hub.session_id)            # heartbeat moved to beat (7.5)
+        await hub_tick.tick_once(server.store, server._reg())  # one tick wrote the load row
         return job
 
     asyncio.run(go())
@@ -1118,7 +1128,8 @@ def test_sampler_tick_survives_a_probe_it_cannot_read(reg, tmp_path, monkeypatch
         job.changed()
         total[0] = "many"
         scans.clear()   # the admission wake's own scan
-        await server._sample_tick()   # it returns: an exception here would fail the test
+        server.hub.beat(server.hub.session_id)  # heartbeat moved to beat (7.5)
+        await hub_tick.tick_once(server.store, server._reg())  # it returns: an exception here would fail the test
         return list(scans)
 
     assert asyncio.run(go())   # the tick reached its stall scan
@@ -1167,7 +1178,8 @@ def test_sampler_repairs_a_settled_job_whose_drop_write_failed(reg, tmp_path, mo
         job_b = server.store.get(b["id"])
         # the phantom HEAD blocks everything behind it even after the slot frees (proven below)
         c = await server.run_agent(task="c", model="default-model", cwd=str(tmp_path))
-        await server._sample_tick()               # this process repairs its own settled jobs
+        server.hub.beat(server.hub.session_id)    # heartbeat moved to beat (7.5)
+        await hub_tick.tick_once(server.store, server._reg())  # this process repairs its own settled jobs
         row_after = server.store.conn.execute("SELECT status FROM jobs WHERE id = ?",
                                               (b["id"],)).fetchone()
         entry_after = server.store.conn.execute("SELECT 1 FROM queue_entries WHERE job_id = ?",

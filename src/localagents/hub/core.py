@@ -27,15 +27,16 @@ from typing import Any, Awaitable, Callable
 
 from .. import db, derive
 from ..jobs import Job, JobStore, TERMINAL_STATUSES, oldest_first, state_dir
+from ..registry import Registry
 from ..router import dispatch
 from ..router import queue as router_queue
-from . import waits
+from . import tick, waits
 
 # tests/conftest.py flips this true for the whole suite (the boundary test, 3).
 CHECK_DATA = False
 
 
-def data_only(_fn: Callable[..., Awaitable[Any]] | None = None, *,
+def data_only(_fn: Callable[..., Any] | None = None, *,
               passthrough: tuple[str, ...] = ()) -> Any:
     """Spec "The boundary test", 3: under ``CHECK_DATA`` the arguments (not ``self``) and the
     return of an act pass through ``json.loads(json.dumps(x))``, and the round-tripped return
@@ -46,31 +47,49 @@ def data_only(_fn: Callable[..., Awaitable[Any]] | None = None, *,
     ``passthrough`` names the arguments that ride through unround-tripped — the interface's
     one exception, story 7.4b's ``progress`` sink: a callable is not plain data and the act
     awaits it, so it cannot round-trip and must not be lost. A name that is not a parameter
-    of the act fails at decoration, so a renamed argument cannot silently widen the hole."""
+    of the act fails at decoration, so a renamed argument cannot silently widen the hole.
 
-    def decorate(fn: Callable[..., Awaitable[Any]]) -> Callable[..., Awaitable[Any]]:
+    Story 7.5: a plain function wraps the same way — same check, same markers — and its
+    wrapper stays plain. The session acts run at process start, from a handshake callback and
+    from ``atexit``, where there may be no running loop: wrapping one in a coroutine would
+    hand that caller a future nobody awaits, and the write would silently never happen."""
+
+    def decorate(fn: Callable[..., Any]) -> Callable[..., Any]:
         params = [p for p in inspect.signature(fn).parameters if p != "self"]
         for name in passthrough:
             if name not in params:
                 raise TypeError(f"hub act '{fn.__name__}' has no argument '{name}' to pass through")
 
-        @wraps(fn)
-        async def checked(self: Any, *args: Any, **kwargs: Any) -> Any:
-            if not CHECK_DATA:  # read at call time: the conftest switch monkeypatches the module
-                return await fn(self, *args, **kwargs)
+        def enter(args: tuple[Any, ...], kwargs: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
             # name every given argument, set the passthrough ones aside, round-trip the rest
             given = dict(zip(params, args))
             given.update(kwargs)
             held = {n: given.pop(n) for n in passthrough if n in given}
             try:
-                plain = json.loads(json.dumps(given))
+                return json.loads(json.dumps(given)), held
             except (TypeError, ValueError) as e:
                 raise TypeError(f"hub act '{fn.__name__}' got an argument that is not plain data: {e}") from e
-            out = await fn(self, **plain, **held)
+
+        def leave(out: Any) -> Any:
             try:
                 return json.loads(json.dumps(out))
             except (TypeError, ValueError) as e:
                 raise TypeError(f"hub act '{fn.__name__}' returned a value that is not plain data: {e}") from e
+
+        if inspect.iscoroutinefunction(fn):
+            @wraps(fn)
+            async def checked(self: Any, *args: Any, **kwargs: Any) -> Any:
+                if not CHECK_DATA:  # read at call time: the conftest switch monkeypatches the module
+                    return await fn(self, *args, **kwargs)
+                plain, held = enter(args, kwargs)
+                return leave(await fn(self, **plain, **held))
+        else:
+            @wraps(fn)
+            def checked(self: Any, *args: Any, **kwargs: Any) -> Any:
+                if not CHECK_DATA:
+                    return fn(self, *args, **kwargs)
+                plain, held = enter(args, kwargs)
+                return leave(fn(self, **plain, **held))
 
         checked._hub_data_only = True  # test_hub_boundary pins that every public act carries it
         checked._hub_passthrough = frozenset(passthrough)  # ... and what each one passes through
@@ -160,10 +179,147 @@ class Hub:
     capture the store object at import. A later story gives the hub the store outright and the
     lambda goes.
 
-    Every public coroutine method is an act and carries ``data_only``."""
+    ``reg_of`` is a callable returning the current ``Registry``, transitional the same way: the
+    hub's own tick reads the config every ``LOAD_SAMPLE_S`` (story 7.5), and ``server.py``
+    passes its ``_reg`` so the tests that patch that patch the tick's config too. Default
+    ``Registry.load`` — the very call ``server._reg`` is. A later story gives the hub the
+    config outright.
 
-    def __init__(self, store_of: Callable[[], JobStore]):  # a callable returning the current JobStore
+    Every public method is an act (async, or plain like the session acts) and carries
+    ``data_only``."""
+
+    def __init__(self, store_of: Callable[[], JobStore],
+                 reg_of: Callable[[], Registry] | None = None):  # callables returning the current store / registry
         self._store_of = store_of
+        self._reg_of = reg_of if reg_of is not None else Registry.load
+        # the session facts the hub holds (story 7.5). The store owns the row: these are the
+        # hub's view of it, and they belong to the store object they were read from — tests
+        # rotate ``server.store`` per test (tests/conftest.py), and a hub must treat a
+        # different store as a different session, exactly as it would be a different process.
+        self._session_store: JobStore | None = None
+        self._session: str | None = None  # the row's id, None until open_session opened it
+        self._session_swept = False  # mark_lost_jobs ran for this session (first call only)
+        self._tick: asyncio.Future[None] | None = None  # the hub's own tick task, started by beat
+
+    # ----- session acts (story 7.5) -----
+
+    @property
+    def session_id(self) -> str | None:
+        """This hub's session id once ``open_session`` opened the row, None until then. Cached
+        per store object (see ``__init__``): rotating the store rotates the session."""
+        store = self._store_of()
+        if store is not self._session_store:
+            self._session_store, self._session, self._session_swept = store, None, False
+        return self._session
+
+    @data_only
+    def open_session(self, facts: dict[str, Any]) -> dict[str, Any]:
+        """The session's row: open it and add the facts given (any subset of ``config``,
+        ``transport``, ``client``; a later call adds or replaces facts, which is how the
+        handshake supplies ``client`` after startup). The writes go through the store's own
+        methods — ``describe_server``, ``set_client`` — never restated SQL.
+
+        On the FIRST call only, whatever the row's opening cost, the crashed servers' jobs get
+        the lost sweep. The two startup writes fail independently exactly as ``_startup_writes``
+        had them — each in its own ``try``, one stderr line, the same wording, and a failed
+        describe never skips the sweep (review of 1.7, finding 11); a locked or broken database
+        costs the write, never the server (story 1.7 item 4). Returns ``{"session_id": <the
+        row's id>}`` — ``{"session_id": None}`` when the row could not be opened at all, which
+        is still not fatal: today a failed startup write costs the write, never the server.
+
+        The row's birth facts (pid, owner pid, cwd, build stamp) are still read by the store's
+        lazy ``_open`` from this process, because in this step the hub and the session are one
+        process; the spec moves them into ``facts`` when the hub is its own process."""
+        # config and transport only, not every describable column: shim_port is the relay's and
+        # keeps its own once-guard in start_job until the story that makes it the hub's fact.
+        # Checked before anything is opened or written (review of 7.5): a refused call leaves
+        # no row behind and no fact half-written.
+        cols = {k: v for k, v in facts.items() if k != "client"}
+        if bad := set(cols) - {"config", "transport"}:
+            raise ValueError(f"open_session facts are config, transport, client; got {', '.join(sorted(bad))}")
+        store = self._store_of()
+        self.session_id  # if the store turned over, resets the state above
+        if cols:
+            try:
+                store.describe_server(**cols)
+            except (sqlite3.Error, db.SchemaError) as e:
+                print(f"localagents: startup server-row write skipped: {e}", file=sys.stderr)
+        if "client" in facts:
+            store.set_client(facts["client"])  # never raises: it prints its own line
+        if not self._session_swept:
+            # the FIRST call only, and attempted whatever the row's opening cost: today's startup
+            # ran the sweep in its own try even when the row could not be opened (both guards
+            # name their own failure — tests/test_server.py pins the two lines). Marked attempted
+            # on success or failure: the sweep is startup's, and a locked sweep was never
+            # retried by the handshake's client write.
+            self._session_swept = True
+            try:
+                store.mark_lost_jobs()
+            except (sqlite3.Error, db.SchemaError) as e:
+                print(f"localagents: startup lost-job sweep skipped: {e}", file=sys.stderr)
+        # the row's id as the writes above left it, read without opening anything: a database
+        # that could not be opened was tried by the writes that needed it and named in their
+        # own lines; a further try here would add a busy-timeout to a locked startup and say
+        # nothing new (review of 7.5: 15 s where startup took 10)
+        self._session = store.opened_server_id
+        return {"session_id": self._session}
+
+    @data_only
+    def beat(self, session_id: str | None) -> None:
+        """The session's heartbeat (``store.heartbeat``: move the row's ``updated``, the
+        liveness signal the status line and the lost rule read) — the write the sampler's tick
+        used to open with, which belongs to the session and not to the tick.
+
+        And it makes sure the hub's own tick is running: with a running loop and no live tick
+        task, start one. Outside a loop — a handshake callback, ``atexit``, a smoke run —
+        there is nothing to run a tick on and the beat is the whole act. Returns None; an id
+        that is not this hub's session is ignored with one stderr line, like every session act."""
+        if not self._owns("beat", session_id):
+            return
+        self._store_of().heartbeat()
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return  # no loop here: the tick waits for a beat that has one to run it on
+        if self._tick is None or self._tick.done():
+            self._tick = loop.create_task(self._tick_forever())
+
+    async def _tick_forever(self) -> None:
+        """The hub's loop around one tick, the shape ``server._sample_endpoint_load`` always
+        had: one tick, swallow every failure (the status bar must never take the server
+        down), sleep ``LOAD_SAMPLE_S`` — the constant moved with the loop. Started by ``beat``
+        alone: whoever hosts a session drives that session's beats, and the hub's work rides
+        on them; a hub with no beats has no reason to sample. The reads are call-time on
+        purpose: ``LOAD_SAMPLE_S`` through the module so a test can pace the loop, and the
+        store through ``store_of`` so a rotating store is the store the next tick works on."""
+        while True:
+            try:
+                await tick.tick_once(self._store_of(), self._reg_of())
+            except Exception:  # noqa: BLE001  the status bar must never take the server down
+                pass
+            await asyncio.sleep(tick.LOAD_SAMPLE_S)
+
+    @data_only
+    def close_session(self, session_id: str | None) -> None:
+        """The session's end: mark the row stopped (``store.close`` — idempotent, never
+        raises; it runs at exit via atexit). An id that is not this hub's session is ignored
+        with one stderr line; in this step there is exactly one session, and the argument
+        exists so the interface does not change when there are not."""
+        if not self._owns("close_session", session_id):
+            return
+        self._store_of().close()
+
+    def _owns(self, act: str, session_id: str | None) -> bool:
+        """True when ``session_id`` is this hub's session; one stderr line and False when it
+        is not (the check every session act shares, story 7.5). Before any ``open_session``
+        the hub's session is None, and None is that session's id on purpose: calibration and
+        the router's own tools start the beat loop without opening a session, and their
+        heartbeat was always unconditional (review of 7.5)."""
+        if session_id == self.session_id:
+            return True
+        print(f"localagents: {act} for session {session_id!r}, which is not this hub's, ignored",
+              file=sys.stderr)
+        return False
 
     @data_only
     async def job_record(self, job_id: str, include_result: bool = True) -> dict[str, Any]:
@@ -411,8 +567,11 @@ class Hub:
                     row = store.conn.execute("SELECT * FROM jobs WHERE id = ?", (jid,)).fetchone()
                     if row is None:
                         return {"error": "unknown_job", "message": f"unknown job '{jid}'"}
-                    if row["status"] in TERMINAL_STATUSES:
-                        entries.append({"id": jid, "settled": True, "record": _row_summary(store.conn, row)})
+                    if row["status"] in TERMINAL_STATUSES or form == "job":
+                        # form "job" is the full record on every path (review of 7.5): also for
+                        # a wait whose task was cancelled or whose job left this process mid-wait
+                        entries.append({"id": jid, "settled": row["status"] in TERMINAL_STATUSES,
+                                        "record": _row_summary(store.conn, row)})
                     else:
                         entries.append({"id": jid, "settled": False,
                                         "record": waits._unsettled_record(

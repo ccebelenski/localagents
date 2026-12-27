@@ -294,6 +294,8 @@ def _a_job_is_over(f: asyncio.Future[Any]) -> bool:
     got = f.result()
     if isinstance(got, list):
         return any(j.settled for j in got)
+    if isinstance(got, jobs.Job):  # form "job": store.wait's own return (review of 7.5)
+        return got.settled
     return "status" not in got or got["status"] in _TERMINAL_STATUSES
 
 
