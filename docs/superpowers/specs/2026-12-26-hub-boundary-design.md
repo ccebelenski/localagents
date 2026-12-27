@@ -385,6 +385,27 @@ against the lines it cites and changes or sharpens the tables above.
       is 7.7c's to weigh. `queue.py` reads "the job is live" from the row's status in two
       statements beside the terminal tuple in `jobs.py`; they agree, and 7.11 gives the
       fact one owner or says why not.
+16. **The grant, as 7.7c built it (2026-12-27).** `submit` resolves the session's settings once
+    (`hub/grant.py`, `session_settings`) and keeps them on the live record; `wait_turn`
+    answers a granted turn with the whole grant (`build`): the policy, the timeouts, the
+    relay URL, the endpoint's name, URL and `env`, the served model and its context. The
+    endpoint's key is in no grant. `run_job` and both harnesses read the grant and nothing of
+    the config; `run_job` keeps the resolution for metrics and the finish-time feedback until
+    7.9. The review captured what a session is started with on both trees and found them
+    identical; a config replaced between submit and admission changes neither.
+    What moved with it, and what each move costs:
+    - The relay port's record is `submit`'s, behind a module flag in `hub/submit.py`.
+    - The retention prune is the tick's (review point 5), on the first tick and then hourly.
+      It ran after every job, so a directory past its age can now stay up to an hour longer.
+    - `submit` loads the config once; a resume that named a model loaded it twice.
+    - A `mcp_servers` value that is not a mapping is refused at `submit` with no row. Before,
+      the job was recorded and failed in its session.
+    - The background-tasks choice is on the record from `submit`. Before, it was set when the
+      session started, so a resume of a job that never ran inherited nothing; such a job has
+      no session id, and its resume is refused anyway.
+    - `wait_turn` raises if the hub was built without the relay's URL callable.
+    Writing the ticket's `admitted` inside the admission's transaction (point 15) was not
+    taken up here; it stays open for 7.11.
 
 ## Single owners
 
