@@ -300,7 +300,8 @@ and "the test's list may only shrink".
 | 7.1 | Liveness: one module, one window, the three rules as named functions; `status.py`, `queue.py`, `jobs.py`, `monitor/read.py` call it | small, one area |
 | 7.2 | Occupancy and waiting entries: one set of SQL fragments in the same module; `queue.py`, `dispatch.py`, `status.py` use it | small, one area |
 | 7.3 | Elapsed time: one function. The job record: one builder from the row; `Job.summary` goes | medium; the builder first proves which in-memory fields can be ahead of the row |
-| 7.4 | `Hub` with the job reads: `job_record`, `list_jobs`, `job_log`, `wait`. The five read and wait tools become fronts; own-or-foreign moves inside | large, cross-module; waits are race-shaped, so the review constructs them |
+| 7.4a | `Hub` with the job reads: `job_record`, `list_jobs`, `job_log`; the three read tools become fronts, own-or-foreign moves inside; the data-only check (boundary test, part 3) wraps every act from here on | medium |
+| 7.4b | `wait`: the two wait tools, `run_agent`'s wait and `cancel_job`'s settle hold become fronts | large; waits are race-shaped, so the review constructs them |
 | 7.5 | Session acts and the hub's own tick: `open_session`, `beat`, `close_session`; the sampler, stall scan, repair and lost sweep move behind them | medium |
 | 7.6 | Fleet and config acts: `fleet_view`, `register_endpoint`, `set_sampling` with the file lock, `complete` | medium |
 | 7.7 | `submit`, `wait_turn`, `cancel`: the decision, the record, the admission and the queue's wake loop behind three acts; the front resolves the brief text | large; admission is race-shaped |
