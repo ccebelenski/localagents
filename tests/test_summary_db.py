@@ -13,6 +13,7 @@ import time
 import pytest
 
 from localagents import db, derive, jobs, server
+from localagents.hub import waits  # story 7.4b: the wait machinery moved behind the hub
 from localagents.harnesses import claude_code
 
 
@@ -316,8 +317,8 @@ class _Ctx:
 def test_wait_job_polls_a_foreign_row_until_the_timeout(monkeypatch, tmp_path):
     """Story 1.10 item 1: a running foreign job is waited on by polling its row; the timeout
     answer is the row as it stands (status still running), like the in-process timeout."""
-    monkeypatch.setattr(server, "FOREIGN_POLL_S", 0.05)
-    monkeypatch.setattr(server, "FOREIGN_SWEEP_S", 0.1)
+    monkeypatch.setattr(waits, "FOREIGN_POLL_S", 0.05)
+    monkeypatch.setattr(waits, "FOREIGN_SWEEP_S", 0.1)
     other = jobs.JobStore()
     foreign = _new(other)
     foreign.status, foreign.started_at = "running", time.time() - 10
@@ -335,8 +336,8 @@ def test_wait_job_polls_a_foreign_row_until_the_timeout(monkeypatch, tmp_path):
 
 def test_wait_job_returns_when_a_foreign_row_turns_terminal(monkeypatch, tmp_path):
     """Another server's UPDATE lands on the row; the next poll returns that server's record."""
-    monkeypatch.setattr(server, "FOREIGN_POLL_S", 0.05)
-    monkeypatch.setattr(server, "FOREIGN_SWEEP_S", 0.1)
+    monkeypatch.setattr(waits, "FOREIGN_POLL_S", 0.05)
+    monkeypatch.setattr(waits, "FOREIGN_SWEEP_S", 0.1)
     other = jobs.JobStore()
     foreign = _new(other)
     foreign.status, foreign.started_at = "running", time.time() - 10
@@ -360,8 +361,8 @@ def test_wait_job_resolves_a_dead_servers_job_as_lost(monkeypatch, tmp_path):
     """The lost sweep runs on the foreign wait's clock: a server whose row has `stopped` set
     (its own mark at exit) is dead — its running job becomes `lost` within one sweep, not at
     the timeout (spec Liveness, mark_lost_jobs)."""
-    monkeypatch.setattr(server, "FOREIGN_POLL_S", 0.05)
-    monkeypatch.setattr(server, "FOREIGN_SWEEP_S", 0.1)
+    monkeypatch.setattr(waits, "FOREIGN_POLL_S", 0.05)
+    monkeypatch.setattr(waits, "FOREIGN_SWEEP_S", 0.1)
     other = jobs.JobStore()
     foreign = _new(other)
     foreign.status, foreign.started_at = "running", time.time() - 100
@@ -379,8 +380,8 @@ def test_foreign_wait_reports_the_same_progress_line(monkeypatch, tmp_path):
     """The foreign wait's progress line has the shape _progress_reporter pins: "status: elapsed
     s, turns turns, calls tool calls..." — elapsed from started_at, the counts derived from the
     shared rows the other server recorded."""
-    monkeypatch.setattr(server, "FOREIGN_POLL_S", 0.05)
-    monkeypatch.setattr(server, "FOREIGN_SWEEP_S", 0.1)
+    monkeypatch.setattr(waits, "FOREIGN_POLL_S", 0.05)
+    monkeypatch.setattr(waits, "FOREIGN_SWEEP_S", 0.1)
     monkeypatch.setattr(jobs, "PROGRESS_INTERVAL_S", 0.02)
     other = jobs.JobStore()
     foreign = _new(other)
@@ -401,8 +402,8 @@ def test_wait_jobs_mixes_in_process_and_foreign_ids(monkeypatch, tmp_path):
     """Story 1.10 item 2: in-process ids wait as always, foreign ids join the same call. mode
     all with a short timeout: the settled in-process job is done, the foreign one is running
     with the same entry keys as an in-process one."""
-    monkeypatch.setattr(server, "FOREIGN_POLL_S", 0.05)
-    monkeypatch.setattr(server, "FOREIGN_SWEEP_S", 0.1)
+    monkeypatch.setattr(waits, "FOREIGN_POLL_S", 0.05)
+    monkeypatch.setattr(waits, "FOREIGN_SWEEP_S", 0.1)
     mine = _new(server.store, task="mine")
     mine.status, mine.started_at = "succeeded", time.time() - 5
     mine._done.set()
@@ -428,8 +429,8 @@ def test_wait_jobs_mixes_in_process_and_foreign_ids(monkeypatch, tmp_path):
 def test_wait_jobs_any_returns_when_the_foreign_job_finishes_first(monkeypatch, tmp_path):
     """mode any: an UPDATE on the foreign row ends the call at once; the still-running
     in-process job is reported running (and its wait_many waiter is cancelled cleanly)."""
-    monkeypatch.setattr(server, "FOREIGN_POLL_S", 0.05)
-    monkeypatch.setattr(server, "FOREIGN_SWEEP_S", 0.1)
+    monkeypatch.setattr(waits, "FOREIGN_POLL_S", 0.05)
+    monkeypatch.setattr(waits, "FOREIGN_SWEEP_S", 0.1)
     mine = _new(server.store, task="mine")
     mine.status, mine.started_at = "running", time.time() - 5
     mine.changed()
@@ -463,8 +464,8 @@ def test_wait_jobs_reports_one_line_per_interval_over_every_id(monkeypatch, tmp_
     interval, progress = the done count (non-decreasing), total = len(job_ids), every unfinished
     job named in job_ids order; a foreign job that turns terminal counts as done and leaves the
     line."""
-    monkeypatch.setattr(server, "FOREIGN_POLL_S", 0.02)
-    monkeypatch.setattr(server, "FOREIGN_SWEEP_S", 0.1)
+    monkeypatch.setattr(waits, "FOREIGN_POLL_S", 0.02)
+    monkeypatch.setattr(waits, "FOREIGN_SWEEP_S", 0.1)
     monkeypatch.setattr(jobs, "PROGRESS_INTERVAL_S", 0.05)
     mine = _new(server.store, task="mine")
     mine.status, mine.started_at, mine.num_turns = "running", time.time() - 42, 4
@@ -507,7 +508,7 @@ def test_a_failing_row_read_degrades_the_wait_jobs_line_not_its_count(monkeypatc
     stays counted, so `progress` never goes down."""
     import sqlite3
 
-    monkeypatch.setattr(server, "FOREIGN_POLL_S", 0.02)
+    monkeypatch.setattr(waits, "FOREIGN_POLL_S", 0.02)
     monkeypatch.setattr(jobs, "PROGRESS_INTERVAL_S", 0.03)
     other = jobs.JobStore()
     first, second = _new(other, task="first"), _new(other, task="second")
@@ -515,14 +516,14 @@ def test_a_failing_row_read_degrades_the_wait_jobs_line_not_its_count(monkeypatc
         j.status, j.started_at = "running", time.time() - 5
         j.changed()
     broken = {"on": False}
-    real = server._progress_rows
+    real = waits._progress_rows
 
-    def rows(ids):
+    def rows(store_, ids):  # the moved function takes the store first
         if broken["on"]:
             raise sqlite3.OperationalError("database is locked")
-        return real(ids)
+        return real(store_, ids)
 
-    monkeypatch.setattr(server, "_progress_rows", rows)
+    monkeypatch.setattr(waits, "_progress_rows", rows)
     ctx = _Ctx()
 
     async def run():
@@ -544,8 +545,8 @@ def test_a_failing_row_read_degrades_the_wait_jobs_line_not_its_count(monkeypatc
 
 def test_wait_jobs_all_done_when_both_foreign_jobs_finish(monkeypatch, tmp_path):
     """Both ids foreign: the call waits for both rows and returns both records."""
-    monkeypatch.setattr(server, "FOREIGN_POLL_S", 0.05)
-    monkeypatch.setattr(server, "FOREIGN_SWEEP_S", 0.1)
+    monkeypatch.setattr(waits, "FOREIGN_POLL_S", 0.05)
+    monkeypatch.setattr(waits, "FOREIGN_SWEEP_S", 0.1)
     a_store, b_store = jobs.JobStore(), jobs.JobStore()
     job_a, job_b = _new(a_store, task="a"), _new(b_store, task="b")
     for j in (job_a, job_b):
@@ -1105,14 +1106,14 @@ def test_a_finished_unsettled_job_stops_counting_at_its_finish(monkeypatch, tmp_
     job = _new(server.store)
     job.status, job.started_at, job.finished_at = "succeeded", 1000.0, 1060.0
     assert not job.settled  # exactly the state the deliberate change names
-    assert server._elapsed(job) == 60.0
+    assert waits._elapsed(job) == 60.0
 
 
 def test_a_running_entrys_elapsed_is_a_float_on_both_paths(monkeypatch, tmp_path):
     """Story 1.10a row 2 (review of 1.10, P6a): a running entry whose start is NULL said 0.0 on
     the in-process path (_elapsed, story 1.9 item 2) and the int 0 on the foreign path; both
     are floats now, as every other elapsed_s in the entry is."""
-    monkeypatch.setattr(server, "FOREIGN_POLL_S", 0.02)
+    monkeypatch.setattr(waits, "FOREIGN_POLL_S", 0.02)
     mine = _new(server.store, task="mine")
     mine.status, mine.started_at, mine.created_at = "running", None, None
     mine.changed()
@@ -1135,7 +1136,7 @@ def test_a_row_deleted_mid_wait_answers_unknown_job_for_the_whole_call(monkeypat
     """Story 1.10a row 2 (review of 1.10, P5), the documented behaviour pinned: nothing deletes
     job rows, but a row that disappears mid-wait (a database rewritten under the server) makes
     the whole wait_jobs call answer unknown_job, not a list entry."""
-    monkeypatch.setattr(server, "FOREIGN_POLL_S", 0.02)
+    monkeypatch.setattr(waits, "FOREIGN_POLL_S", 0.02)
     other = jobs.JobStore()
     gone, kept = _new(other, task="gone"), _new(other, task="kept")
     for j in (gone, kept):

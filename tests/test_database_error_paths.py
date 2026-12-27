@@ -157,6 +157,77 @@ def test_a_job_whose_own_error_text_is_database_error_is_still_a_record(srv):
     assert out["outcome"] == "all_done" and out["done"][0]["id"] == job.id
 
 
+def _count_record_builds(srv):
+    """Counts derive.summary_from_row calls: the one record builder (story 7.3)."""
+    from localagents import derive
+
+    calls = []
+    real = derive.summary_from_row
+
+    def counting(*a, **kw):
+        calls.append(1)
+        return real(*a, **kw)
+
+    srv.monkeypatch.setattr(derive, "summary_from_row", counting)
+    return calls
+
+
+@pytest.mark.parametrize("status", ["succeeded", "running"])
+def test_wait_job_builds_another_servers_record_once(srv, status):
+    """Review of 7.4b (DeepSeek, probe 3b, reproduced): wait_job on another server's job built
+    the record in the wait's task, threw it away and built it again, so one failed read on
+    the second build answered database_error where one build had answered the record. RULE: a
+    tool that answers ONE record builds it once, and that build is the answer."""
+    server = srv.server
+    job = make_job(srv)
+    job.status = status
+    job.changed()
+    del srv.store.jobs[job.id]  # only the row is left: another server's job
+    calls = _count_record_builds(srv)
+    out = asyncio.run(server.wait_job(job.id, timeout_s=0.05))
+    assert out["id"] == job.id and out["status"] == status
+    assert "model" in out  # the full record, at the cap too
+    assert len(calls) == 1
+
+
+def test_run_agent_builds_its_final_record_once(srv):
+    """Review of 7.4b (probe 3b): run_agent(wait_s>0) built the settled record inside the wait,
+    ignored it and built it again. Same RULE as above."""
+    server = srv.server
+    from localagents.registry import Endpoint, Resolution
+
+    ep = Endpoint(name="e", base_url="http://e:8080", backend="llama.cpp")
+
+    class FakeReg:
+        defaults = SimpleNamespace(dump_requests=False, log_events=False, probe_timeout_s=1.0, harness="claude-code")
+        endpoints = {"e": ep}
+        pools: dict = {}
+        sampling: dict = {}
+
+        async def resolve(self, model=None, endpoint=None):
+            return Resolution(ep, "served-model")
+
+        async def probe(self, endpoint):
+            return {"up": True, "models": ["served-model"]}
+
+        def pool_members(self, name):
+            return []
+
+    async def fake_run_job(job, *a, **kw):
+        job.status = "succeeded"
+        job.result = "ok"
+        job.finished_at = time.time()
+        job._done.set()
+        job.changed()
+
+    srv.monkeypatch.setattr(server, "_reg", lambda: FakeReg())
+    srv.monkeypatch.setattr(server, "run_job", fake_run_job)
+    calls = _count_record_builds(srv)
+    out = asyncio.run(server.run_agent(task="t", wait_s=5))
+    assert out["status"] == "succeeded" and out["result"] == "ok"
+    assert len(calls) == 1
+
+
 def test_cancel_job_answers_database_error_when_its_summary_cannot_be_read(srv):
     """cancel_job returns the settled record it waited for; when the database cannot produce
     it, the answer is database_error, not the exception."""

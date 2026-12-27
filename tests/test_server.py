@@ -9,6 +9,7 @@ import pytest
 from localagents import jobs, server
 from localagents.registry import Defaults, Endpoint, Registry
 from localagents.harnesses import claude_code
+from localagents.hub import waits  # story 7.4b: the wait machinery moved behind the hub
 
 SERVING = {"first": ["default-model"], "second": ["big-model"]}
 
@@ -208,7 +209,7 @@ def test_progress_tail_shows_the_bash_command_the_runner_recorded(reg):
     row = server.store.conn.execute("SELECT input FROM tool_calls WHERE job_id = ?", (job.id,)).fetchone()
     assert row["input"] == "uv run pytest -q"
     ctx = _Ctx()
-    asyncio.run(server._progress_reporter(ctx)(job))
+    asyncio.run(waits._progress_reporter(server.store, ctx.report_progress)(job))
     # "1 turns": 3.7h — the runner counts a turn per AssistantMessage, so the line is live
     assert re.fullmatch(r"running: \d+s, 1 turns, 1 tool calls, 1 errors; Bash: uv run pytest -q", ctx.reports[-1][2])
 
@@ -530,8 +531,8 @@ def test_a_cancelled_wait_jobs_leaves_no_task_waiter_or_poll(reg, monkeypatch, t
     """probe1b as a test: [in-process never finishing, foreign, foreign], mode any, cancelled
     at 0.1 s (once, and twice back to back): CancelledError reaches the caller, no task is left,
     the in-process job's event has no waiter, and no row is polled afterwards."""
-    monkeypatch.setattr(server, "FOREIGN_POLL_S", 0.02)
-    monkeypatch.setattr(server, "FOREIGN_SWEEP_S", 0.05)
+    monkeypatch.setattr(waits, "FOREIGN_POLL_S", 0.02)
+    monkeypatch.setattr(waits, "FOREIGN_SWEEP_S", 0.05)
     mine = _prev_job()
     mine.status = "running"
     other = jobs.JobStore()
@@ -565,7 +566,7 @@ def test_a_cancelled_wait_jobs_stops_its_progress_reporter(reg, monkeypatch, tim
     """Story 1.10a row 5, ruling (d): the one progress reporter wait_jobs runs (row 5, D2) is a
     task of its own, cancelled and awaited in the same finally: a cancel mid-wait (once, twice)
     leaves no task and no notification after it."""
-    monkeypatch.setattr(server, "FOREIGN_POLL_S", 0.02)
+    monkeypatch.setattr(waits, "FOREIGN_POLL_S", 0.02)
     monkeypatch.setattr(jobs, "PROGRESS_INTERVAL_S", 0.02)
     mine = _prev_job()
     mine.status = "running"
@@ -622,7 +623,7 @@ def test_a_cancel_during_the_finallys_await_still_awaits_every_task(reg, monkeyp
             unwound.append(job_id)
             raise
 
-    monkeypatch.setattr(server, "_wait_foreign", fake_wait_foreign)
+    monkeypatch.setattr(waits, "_wait_foreign", fake_wait_foreign)
 
     async def run():
         t = asyncio.create_task(server.wait_jobs([quick.id, slow.id], timeout_s=30, mode="any"))

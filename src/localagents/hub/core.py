@@ -9,11 +9,14 @@ Every act takes plain data and returns plain data (the spec's interface rule 1).
 only a convention: with ``CHECK_DATA`` true (tests/conftest.py sets it for the whole suite)
 the ``data_only`` decorator JSON round-trips every argument and every return, so an act that
 hands back a row, a ``Job`` or a live object fails in the suite rather than in the field
-("The boundary test", 3).
+("The boundary test", 3). The rule's one exception is ``wait``'s ``progress`` sink: the
+decorator's ``passthrough`` names it, and nothing else may be.
 """
 
 from __future__ import annotations
 
+import asyncio
+import inspect
 import json
 import sqlite3
 import sys
@@ -23,37 +26,57 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from .. import db, derive
-from ..jobs import Job, JobStore, oldest_first, state_dir
+from ..jobs import Job, JobStore, TERMINAL_STATUSES, oldest_first, state_dir
 from ..router import dispatch
 from ..router import queue as router_queue
+from . import waits
 
 # tests/conftest.py flips this true for the whole suite (the boundary test, 3).
 CHECK_DATA = False
 
 
-def data_only(fn: Callable[..., Awaitable[Any]]) -> Callable[..., Awaitable[Any]]:
+def data_only(_fn: Callable[..., Awaitable[Any]] | None = None, *,
+              passthrough: tuple[str, ...] = ()) -> Any:
     """Spec "The boundary test", 3: under ``CHECK_DATA`` the arguments (not ``self``) and the
     return of an act pass through ``json.loads(json.dumps(x))``, and the round-tripped return
     is what the caller gets — so no caller can hold a live object even when the check is off
-    later. An argument or a return that cannot be dumped raises ``TypeError`` naming the act."""
+    later. An argument or a return that cannot be dumped raises ``TypeError`` naming the act.
 
-    @wraps(fn)
-    async def checked(self: Any, *args: Any, **kwargs: Any) -> Any:
-        if not CHECK_DATA:  # read at call time: the conftest switch monkeypatches the module
-            return await fn(self, *args, **kwargs)
-        try:
-            args = json.loads(json.dumps(args))
-            kwargs = json.loads(json.dumps(kwargs))
-        except (TypeError, ValueError) as e:
-            raise TypeError(f"hub act '{fn.__name__}' got an argument that is not plain data: {e}") from e
-        out = await fn(self, *args, **kwargs)
-        try:
-            return json.loads(json.dumps(out))
-        except (TypeError, ValueError) as e:
-            raise TypeError(f"hub act '{fn.__name__}' returned a value that is not plain data: {e}") from e
+    Usable bare (``@data_only``) or called (``@data_only(passthrough=("progress",))``).
+    ``passthrough`` names the arguments that ride through unround-tripped — the interface's
+    one exception, story 7.4b's ``progress`` sink: a callable is not plain data and the act
+    awaits it, so it cannot round-trip and must not be lost. A name that is not a parameter
+    of the act fails at decoration, so a renamed argument cannot silently widen the hole."""
 
-    checked._hub_data_only = True  # test_hub_boundary pins that every public act carries it
-    return checked
+    def decorate(fn: Callable[..., Awaitable[Any]]) -> Callable[..., Awaitable[Any]]:
+        params = [p for p in inspect.signature(fn).parameters if p != "self"]
+        for name in passthrough:
+            if name not in params:
+                raise TypeError(f"hub act '{fn.__name__}' has no argument '{name}' to pass through")
+
+        @wraps(fn)
+        async def checked(self: Any, *args: Any, **kwargs: Any) -> Any:
+            if not CHECK_DATA:  # read at call time: the conftest switch monkeypatches the module
+                return await fn(self, *args, **kwargs)
+            # name every given argument, set the passthrough ones aside, round-trip the rest
+            given = dict(zip(params, args))
+            given.update(kwargs)
+            held = {n: given.pop(n) for n in passthrough if n in given}
+            try:
+                plain = json.loads(json.dumps(given))
+            except (TypeError, ValueError) as e:
+                raise TypeError(f"hub act '{fn.__name__}' got an argument that is not plain data: {e}") from e
+            out = await fn(self, **plain, **held)
+            try:
+                return json.loads(json.dumps(out))
+            except (TypeError, ValueError) as e:
+                raise TypeError(f"hub act '{fn.__name__}' returned a value that is not plain data: {e}") from e
+
+        checked._hub_data_only = True  # test_hub_boundary pins that every public act carries it
+        checked._hub_passthrough = frozenset(passthrough)  # ... and what each one passes through
+        return checked
+
+    return decorate(_fn) if _fn is not None else decorate
 
 
 def _database_error(e: Exception) -> dict[str, Any]:
@@ -254,3 +277,151 @@ class Hub:
             # the foreign branch's row SELECT and the tools=N query both read the database;
             # their failure is database_error, not a traceback (story 1.9 item 6)
             return _database_error(e)
+
+    @data_only(passthrough=("progress",))
+    async def wait(self, job_ids: list[str], timeout_s: float, mode: str = "all",
+                   progress: Callable[[Any, Any, str], Awaitable[None]] | None = None,
+                   form: str = "jobs") -> dict[str, Any]:
+        """Block on jobs — this process's own and another process's alike, the caller cannot
+        tell and does not ask (story 7.4b). ``mode`` "all": until every job has settled or
+        passed its cap; "any": at the first settled, or when every wait has ended without one.
+        Each job's ``timeout_s`` counts from its own admission (jobs.wait's from_admission:
+        the queue phase spends no cap; the settle hold applies at it). One entry per id in the
+        order given after dedup: ``{"id", "settled": True, "record": <the full record, as
+        job_record builds it>}`` or ``{"id", "settled": False, "record": {id, status,
+        elapsed_s, num_turns}}``; settled means what wait_jobs' classification meant: an own
+        job's ``j.settled``, another process's row in a terminal status.
+
+        ``progress`` is the interface's one non-data argument (spec, interface rule 1 and the
+        ``wait`` row): an async sink awaited about once a minute, passed through the data
+        check unround-tripped and guarded by the hub (``waits._emit``: a failing sink never
+        breaks the wait). ``form`` says which line it gets: "job" — the one-job line,
+        ``(elapsed, None, text)``, each wait reports itself (wait_job's line today); "jobs" —
+        one reporter task over every id, ``(done, len(job_ids), text)`` (wait_jobs' line
+        today, also for one id). "job" is the one-job answer throughout: its entry's record
+        is the FULL record whether settled or not (wait_job's and run_agent's reply), built
+        exactly once (review of 7.4b). The bad_argument checks (mode, empty job_ids) are the
+        tool's arguments and stay in the tool.
+
+        Errors answer the whole call, exactly the two messages and the guards of the code
+        before this moved: ``unknown_job`` for an id nowhere (before any waiting, with
+        store.get's message) or a row that vanished mid-wait (``f"unknown job '{jid}'"``);
+        ``database_error`` wherever the old task scan and classification guard answered it —
+        inside the hub that is the except around the raising builders (_job_summary,
+        _row_summary), so a settled record that cannot be built is the whole reply and no
+        is_database_error test over a task result is needed (review of 7.4a)."""
+        store = self._store_of()
+        # an id given twice is one job: dedup once here so the wait, the progress total and the
+        # classification below all count it once (review 3.9A, A1)
+        job_ids = list(dict.fromkeys(job_ids))
+        # split the ids: in-process wait on their events, foreign on their rows; an unknown id
+        # anywhere answers unknown_job before any waiting (as wait_jobs did)
+        try:
+            foreign_ids = [jid for jid in job_ids if jid not in store.jobs]
+            for jid in foreign_ids:
+                if store.conn.execute("SELECT id FROM jobs WHERE id = ?", (jid,)).fetchone() is None:
+                    try:
+                        store.get(jid)  # never returns: its message names the known jobs
+                    except KeyError as e:
+                        return {"error": "unknown_job", "message": e.args[0]}
+        except (sqlite3.Error, db.SchemaError) as e:
+            return _database_error(e)  # a failed row read is never an unknown_job (story 1.9 item 6)
+        in_process_ids = [jid for jid in job_ids if jid not in foreign_ids]
+
+        tasks: list[asyncio.Future[Any]] = []
+        foreign_tasks: dict[str, asyncio.Future[Any]] = {}
+        reporter: asyncio.Future[Any] | None = None
+        try:
+            if form == "jobs" and progress is not None:
+                # the waits report nothing themselves: one reporter covers every id (review of 1.10, D2)
+                reporter = asyncio.ensure_future(waits._report_many(store, job_ids, progress))
+            if form == "job":
+                # the one-job line: every wait reports itself, this process's job through
+                # store.wait's own reporter (wait_job's exact call), another process's through
+                # _wait_foreign's sink
+                tasks.extend(asyncio.ensure_future(
+                    store.wait(jid, timeout_s, progress=waits._progress_reporter(store, progress),
+                               settle=True, from_admission=True)) for jid in in_process_ids)
+            elif in_process_ids:
+                tasks.append(asyncio.ensure_future(store.wait_many(in_process_ids, timeout_s, mode=mode,
+                                                                   settle=True, from_admission=True)))
+            for jid in foreign_ids:
+                foreign_tasks[jid] = asyncio.ensure_future(
+                    waits._wait_foreign(jid, timeout_s, progress if form == "job" else None, store,
+                                        lambda row: _row_summary(store.conn, row)))
+            tasks.extend(foreign_tasks.values())
+            # Each job's cap counts from its own admission (wait_many's per-job waits, and
+            # _wait_foreign's): mode="all" waits for every task; mode="any" until one job is over,
+            # or every task has ended without one (wait_many's own rule, across both kinds). No
+            # timeout here: a queue phase has no deadline, so no fixed belt can bound the call;
+            # every task ends at its job's settle, its cap, or its job leaving the queue.
+            pending = set(tasks)
+            while pending:
+                ended, pending = await asyncio.wait(
+                    pending, return_when=asyncio.FIRST_COMPLETED if mode == "any" else asyncio.ALL_COMPLETED)
+                if mode == "any" and any(waits._a_job_is_over(f) for f in ended):
+                    break
+        finally:
+            # asyncio.wait never cancels its tasks, and a cancel of this call (the client's Esc or
+            # request timeout) lands here: every task is cancelled and awaited to the end on every
+            # path, so no wait_many and no _wait_foreign outlives the call (review of 1.10, D1:
+            # they polled and swept until timeout_s). wait_many's own finally drops its _done
+            # waiters; a cancel landing during this await is re-raised once it is done. The
+            # progress reporter goes the same way (row 5 of 1.10a).
+            await waits._cancel_and_await(tasks + ([reporter] if reporter is not None else []))
+        for f in tasks + ([reporter] if reporter is not None else []):
+            exc = None if f.cancelled() else f.exception()
+            if isinstance(exc, (sqlite3.Error, db.SchemaError)):
+                return _database_error(exc)
+            if exc is not None:
+                raise exc  # not the database's failure and not a refusal: a bug, let it raise
+        try:
+            # classify every id by where it stands now, not by the task returns: a cancelled or
+            # still-pending task says nothing about the job. settled as before: a job still in
+            # run_job's finally has an incomplete record (review of 1.7, finding 1)
+            entries: list[dict[str, Any]] = []
+            for jid in job_ids:
+                if form == "job":
+                    # the one-job answer is ONE full record, built once (review of 7.4b, probe
+                    # 3b): this process's job as job_record builds it, settled or not; another
+                    # process's is the record its wait already built from the row it stopped
+                    # on (or that wait's unknown_job for a row that vanished)
+                    if jid in store.jobs:
+                        j = store.jobs[jid]
+                        entries.append({"id": jid, "settled": j.settled, "record": _job_summary(store.conn, j)})
+                        continue
+                    f = foreign_tasks.get(jid)
+                    if f is not None and f.done() and not f.cancelled():
+                        got = f.result()
+                        if "status" not in got:
+                            return got
+                        entries.append({"id": jid, "settled": got["status"] in TERMINAL_STATUSES,
+                                        "record": got})
+                        continue
+                if jid in store.jobs:
+                    j = store.jobs[jid]
+                    if j.settled:
+                        entries.append({"id": jid, "settled": True, "record": _job_summary(store.conn, j)})
+                    else:
+                        entries.append({"id": jid, "settled": False,
+                                        "record": waits._unsettled_record(jid, j.status, j.started_at,
+                                                                          j.created_at, j.finished_at,
+                                                                          j.num_turns)})
+                else:
+                    row = store.conn.execute("SELECT * FROM jobs WHERE id = ?", (jid,)).fetchone()
+                    if row is None:
+                        return {"error": "unknown_job", "message": f"unknown job '{jid}'"}
+                    if row["status"] in TERMINAL_STATUSES:
+                        entries.append({"id": jid, "settled": True, "record": _row_summary(store.conn, row)})
+                    else:
+                        entries.append({"id": jid, "settled": False,
+                                        "record": waits._unsettled_record(
+                                            row["id"], row["status"], row["started_at"], row["created_at"],
+                                            row["finished_at"], row["num_turns"])})
+        except (sqlite3.Error, db.SchemaError) as e:
+            # a settled job's derive reads failing makes the whole record incomplete: answer
+            # database_error for the call rather than hand back a partial list (story 1.9a row 1;
+            # the hub-internal answer for what wait_jobs' is_database_error scans guarded —
+            # the builders raise here where job_record returned the dict)
+            return _database_error(e)
+        return {"jobs": entries}

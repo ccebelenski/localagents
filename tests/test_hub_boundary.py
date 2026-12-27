@@ -41,7 +41,7 @@ KNOWN: dict[str, set[str]] = {
     "harnesses/opencode.py": {"localagents.derive", "localagents.jobs", "localagents.registry"},
     "runner.py": {"localagents.derive", "localagents.jobs", "localagents.registry",
                   "localagents.router.feedback"},
-    "server.py": {"localagents.db", "localagents.derive", "localagents.jobs", "localagents.registry",
+    "server.py": {"localagents.db", "localagents.jobs", "localagents.registry",
                   "localagents.router.calibrate", "localagents.router.capacity",
                   "localagents.router.decision", "localagents.router.dispatch",
                   "localagents.router.queue", "localagents.router.scorecard", "localagents.shim",
@@ -137,6 +137,12 @@ def test_every_public_act_of_the_hub_carries_the_data_only_check():
     assert acts, "Hub has no public coroutine acts at all: this test would pass in silence"
     naked = sorted(n for n, v in acts.items() if not getattr(v, "_hub_data_only", False))
     assert not naked, f"these acts are not wrapped in @data_only: {naked}"
+    # story 7.4b (interface rule 1): `progress` is the one non-data argument of the whole
+    # interface, so the pass-through hole must stay exactly this wide: wait passes `progress`
+    # and nothing else passes anything.
+    passes = {n: sorted(getattr(v, "_hub_passthrough", frozenset())) for n, v in acts.items()}
+    assert passes == {**{n: [] for n in passes}, "wait": ["progress"]}, \
+        f"only the wait act may pass `progress` through the data check: {passes}"
 
 
 def test_the_conftest_switch_runs_the_suite_through_the_check():

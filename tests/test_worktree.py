@@ -282,8 +282,9 @@ def test_the_row_turns_terminal_only_after_the_finally_work(repo, monkeypatch):
     import threading
 
     from localagents import runner, server
+    from localagents.hub import waits  # story 7.4b: the foreign wait moved behind the hub
 
-    monkeypatch.setattr(server, "FOREIGN_POLL_S", 0.02)
+    monkeypatch.setattr(waits, "FOREIGN_POLL_S", 0.02)
     reg, res, kw = _drive_setup(monkeypatch)
     entered, release = threading.Event(), threading.Event()
     real = runner.finish_worktree

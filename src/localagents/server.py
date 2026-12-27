@@ -13,14 +13,13 @@ import sys
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Annotated, Any
 
 import httpx
 from mcp.server.mcpserver import Context, MCPServer
 from pydantic import Field
 
-from . import clients, db, derive, harnesses, jobs, status
+from . import clients, db, harnesses, jobs, status
 from . import sampling as sampler
 from .jobs import Job, JobStore, prune, state_dir
 from .registry import ModelUnavailable, Registry, config_path, local_path
@@ -29,6 +28,7 @@ from .router import queue as router_queue
 from .router import scorecard
 from .router.capacity import from_probe, prior_curve
 from .router.decision import BriefUnresolved, DecisionUnavailable
+from .hub import waits
 from .hub.core import Hub, _database_error, is_database_error
 from .runner import run_job
 from .shim import Shim, _apply_levers
@@ -305,129 +305,18 @@ async def set_sampling(
             "effective": effective, "config": str(local_path(reg.path))}
 
 
-def _elapsed(job: Job) -> float:
-    """Seconds the job spans, derive.elapsed_span over its own timestamps: a job whose
-    finished_at is set reports its own span and no longer grows (spec "Deliberate changes",
-    2: a progress line for a job that has finished and not yet settled stops counting at its
-    finish). 0.0 when neither started_at nor created_at is set, the rule summary() already
-    follows for a hand-built Job (story 1.9 item 2); the 0.0 and the rounding are this
-    line's own."""
-    span = derive.elapsed_span(job.started_at, job.created_at, job.finished_at)
-    return round(span, 1) if span is not None else 0.0
-
-
-def _progress_reporter(ctx: Context | None):
-    """Progress callback for a blocking wait: one notification per interval, never fatal."""
+def _progress_sink(ctx: Context | None):
+    """An MCP Context as the hub's progress sink (story 7.4b): the sink is the hub's one
+    non-data argument, this is the only place a Context becomes one, and None stays None.
+    The hub guards the call of the sink (a client without progress support must not break a
+    wait); this adapter just forwards."""
     if ctx is None:
         return None
 
-    async def report(job: Job) -> None:
-        elapsed = int(_elapsed(job))
-        msg = f"{job.status}: {elapsed}s, {job.num_turns} turns"
-        try:
-            conn = store.conn
-            # router 12 (design §7): a job waiting in our queue says where it stands instead
-            queued = dispatch.queued_line(conn, job) if job.status == "queued" else None
-            if queued is not None:
-                try:
-                    await ctx.report_progress(elapsed, None, queued)
-                except Exception:  # a client without progress support must not break the wait
-                    pass
-                return
-            msg += f", {derive.tool_call_count(conn, job.id)} tool calls"
-            errors = derive.error_count(conn, job.id)
-            if errors:
-                msg += f", {errors} errors"
-            # what the agent is doing right now, from the rows; a result held open by background
-            # tasks says that instead (the last tool is what started them)
-            last = derive.progress_activity(job.last_activity, derive.last_tool(conn, job.id, job.harness))
-            if last:
-                msg += f"; {last}"
-        except (sqlite3.Error, db.SchemaError) as e:
-            # a derive read failing inside store.wait must not abort the wait: the line says
-            # what it can without the derived parts, one stderr line names the failure
-            # (story 1.9 item 6)
-            print(f"localagents: progress line degraded: {type(e).__name__}: {e}", file=sys.stderr)
-        try:
-            await ctx.report_progress(elapsed, None, msg)
-        except Exception:  # a client without progress support must not break the wait
-            pass
+    async def sink(value: Any, total: Any, text: str) -> None:
+        await ctx.report_progress(value, total, text)
 
-    return report
-
-
-def _progress_rows(job_ids: list[str]) -> dict[str, Any]:
-    """The rows _report_many's line reads for another server's jobs (None: no such row).
-    finished_at rides because the line's span stops at it (spec "Deliberate changes", 2)."""
-    return {
-        jid: store.conn.execute(
-            "SELECT status, started_at, created_at, finished_at, num_turns FROM jobs WHERE id = ?", (jid,)
-        ).fetchone()
-        for jid in job_ids
-    }
-
-
-async def _report_many(ctx: Context, job_ids: list[str]) -> None:
-    """wait_jobs' one progress reporter, a task of its own: every jobs.PROGRESS_INTERVAL_S one
-    line covering every id in job_ids order, this server's jobs from their Job and another
-    server's from their row (review of 1.10, D2: the foreign waits each reported their own
-    line on the same token, unnamed, with the progress value regressing). `progress` is the
-    done count (settled in-process, terminal row) and never goes down: a row seen terminal
-    stays counted even if a later read fails. A failing row read degrades the line (the ids it
-    could not read show as `?`, one stderr line), never the wait (story 1.9 item 6's rule)."""
-    interval_s = jobs.PROGRESS_INTERVAL_S  # read at call time so tests can shorten it
-    finished: set[str] = set()  # foreign ids seen terminal: terminal is final
-
-    def waiting(jid: str, j: Job | None) -> str | None:
-        # a queued job's part is the queue's own line (`queued #n, ~m min`), as run_agent's and
-        # wait_job's; a failed read degrades the part to the plain one
-        try:
-            return dispatch.queued_line(store.conn, j) if j is not None else _foreign_queued_line(jid)
-        except (sqlite3.Error, db.SchemaError) as e:
-            print(f"localagents: progress line degraded: {type(e).__name__}: {e}", file=sys.stderr)
-            return None
-
-    while True:
-        await asyncio.sleep(interval_s)
-        foreign = [jid for jid in dict.fromkeys(job_ids) if jid not in store.jobs and jid not in finished]
-        try:
-            rows = _progress_rows(foreign)
-        except (sqlite3.Error, db.SchemaError) as e:
-            rows = {}
-            print(f"localagents: progress line degraded: {type(e).__name__}: {e}", file=sys.stderr)
-        for jid, row in rows.items():
-            if row is not None and row["status"] in _TERMINAL_STATUSES:
-                finished.add(jid)
-
-        done = 0
-        parts = []
-        for jid in job_ids:
-            j = store.jobs.get(jid)
-            if j is not None:
-                if j.settled:
-                    done += 1
-                    continue
-                # the id, the job's one handle since 3.10f-1: the same string list_jobs and the
-                # job directory show
-                line = waiting(jid, j) if j.status == "queued" else None
-                plain = f"{j.status} {int(_elapsed(j))}s, {j.num_turns} turns"
-                parts.append(f"{j.id}: {line or plain}")
-            elif jid in finished:
-                done += 1
-            elif rows.get(jid) is None:
-                parts.append(f"{jid}: ?")  # the read failed, or the row is gone (the wait answers that)
-            else:
-                row = rows[jid]
-                # the one elapsed rule, finish included (spec "Deliberate changes", 2)
-                span = derive.elapsed_span(row["started_at"], row["created_at"], row["finished_at"])
-                elapsed = int(span) if span is not None else 0
-                line = waiting(jid, None) if row["status"] == "queued" else None
-                plain = f"{row['status']} {elapsed}s, {row['num_turns']} turns"
-                parts.append(f"{jid}: {line or plain}")
-        try:
-            await ctx.report_progress(done, len(job_ids), "; ".join([f"{done}/{len(job_ids)} done", *parts]))
-        except Exception:  # a client without progress support must not break the wait
-            pass
+    return sink
 
 
 LOAD_SAMPLE_S = 10.0
@@ -531,119 +420,11 @@ def _ensure_sampler() -> None:
 
 # ---------------------------------------------------------------- agents
 
-
-# Foreign waits (story 1.10): another server's job has no task here, so it is waited on by
-# polling its row. The sweep interval is the wait's own dead-server detector (a dead server's
-# job turns `lost`); both are module attributes so tests can shorten them.
-FOREIGN_POLL_S = 2.0
-FOREIGN_SWEEP_S = 30.0
-
-# the row statuses that mean the job is over — Job.done's list itself (jobs.TERMINAL_STATUSES)
+# the row statuses that mean the job is over — Job.done's list itself (jobs.TERMINAL_STATUSES).
+# Since story 7.4b nothing here reads it (the waits, its last readers, live in the hub, which
+# reads jobs.TERMINAL_STATUSES); the name stays because tests/test_3_11a.py and
+# tests/test_query_plans.py pin this as one constant with Job.done's list, not two tuples.
 _TERMINAL_STATUSES = jobs.TERMINAL_STATUSES
-
-
-async def _wait_foreign(job_id: str, timeout_s: float, ctx: Context | None) -> dict[str, Any]:
-    """Wait on another server's job by polling its row in the shared database: there is no
-    in-process task to await, so the row is the only signal (story 1.10 item 1). Every
-    FOREIGN_POLL_S re-read the row; a terminal status returns its hub record
-    (``hub.job_record``; a store failure there is the database_error dict, returned rather
-    than raised — every caller here answers the same dict either way). Every
-    FOREIGN_SWEEP_S of waiting calls mark_lost_jobs, so a job whose server died resolves as
-    `lost` instead of running out the clock. Every jobs.PROGRESS_INTERVAL_S a line with the
-    same shape _progress_reporter's has (a failing derive read degrades the line, story 1.9
-    item 6) — wait_job's; wait_jobs passes no ctx and _report_many covers every id in one line
-    (review of 1.10, D2); while the job waits in its queue the line is the queue's own
-    (_foreign_queued_line) and `timeout_s` has not started: it counts from the admission, as
-    the in-process waits' does. On timeout the row as it stands — status still `running`, the
-    in-process wait's timeout answer's equivalent. No guard inside: every read here is the database's, and the
-    caller turns sqlite3.Error/db.SchemaError into database_error.
-
-    A terminal row is a settled record because run_job writes the terminal status only in its
-    last changed() (runner.py, the finally's tail), after _finish and _done.set(): the status
-    is set in-process earlier, but no row write carries it until the worktree is finished and
-    the record complete. The in-process waits wait on `settled` for the same reason; this
-    path relies on that write order instead (pinned by
-    test_the_row_turns_terminal_only_after_the_finally_work, review of 1.10 P2)."""
-    poll_s = FOREIGN_POLL_S  # read at call time so tests can shorten them
-    sweep_s = FOREIGN_SWEEP_S
-    progress_s = jobs.PROGRESS_INTERVAL_S
-    # the cap counts from the job's admission, as in-process (JobStore.wait's from_admission):
-    # armed at the first poll that finds the job not waiting in its queue. The queue phase has
-    # no deadline; the sweep below ends it if the owning server dies (its queued job is `lost`)
-    deadline: float | None = None
-    next_sweep = time.monotonic() + sweep_s
-    next_progress = time.monotonic() + progress_s
-    while True:
-        row = store.conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
-        if row is None:
-            # the row vanished mid-wait (nothing prunes job rows, so: a database rewritten under
-            # us). The honest answer is the same one wait_job gives for an id never seen.
-            return {"error": "unknown_job", "message": f"unknown job '{job_id}'"}
-        if row["status"] in _TERMINAL_STATUSES:
-            return await hub.job_record(row["id"])
-        queued = _foreign_queued_line(job_id) if row["status"] == "queued" else None
-        if deadline is None and queued is None:
-            deadline = time.monotonic() + timeout_s
-        if deadline is not None and deadline - time.monotonic() <= 0:
-            return await hub.job_record(row["id"])
-        if time.monotonic() >= next_sweep:
-            store.mark_lost_jobs()  # the spec's sweep, this time driven by the wait itself
-            next_sweep += sweep_s
-        if ctx is not None and time.monotonic() >= next_progress:
-            # the one elapsed rule, finish included (spec "Deliberate changes", 2)
-            span = derive.elapsed_span(row["started_at"], row["created_at"], row["finished_at"])
-            elapsed = int(span) if span is not None else 0
-            msg = queued or f"{row['status']}: {elapsed}s, {row['num_turns']} turns"
-            try:
-                conn = store.conn
-                if queued is None:
-                    msg += f", {derive.tool_call_count(conn, job_id)} tool calls"
-                    errors = derive.error_count(conn, job_id)
-                    if errors:
-                        msg += f", {errors} errors"
-                    last = derive.progress_activity(row["last_activity"], derive.last_tool(conn, job_id, row["harness"]))
-                    if last:
-                        msg += f"; {last}"
-            except (sqlite3.Error, db.SchemaError) as e:
-                # same degrade rule as the in-process progress line: the line says what it can
-                print(f"localagents: progress line degraded: {type(e).__name__}: {e}", file=sys.stderr)
-            try:
-                await ctx.report_progress(elapsed, None, msg)
-            except Exception:  # a client without progress support must not break the wait
-                pass
-            next_progress += progress_s
-        await asyncio.sleep(poll_s if deadline is None else min(deadline - time.monotonic(), poll_s))
-
-
-def _foreign_queued_line(job_id: str) -> str | None:
-    """dispatch.queued_line (the one owner of ``queued #n, ~m min`` and of "is it waiting") for
-    another server's job, read from the shared rows: its Job is not in this process, so the
-    estimate is the ticket's ``est_wait_s`` (dispatch's own fallback), never an in-process one.
-    None when the job is not waiting (admitted, over, or without a queue entry). Raises what its
-    reads raise; every caller is inside a database_error guard or the degrade rule."""
-    return dispatch.queued_line(store.conn, SimpleNamespace(id=job_id, _queue_estimate=None))
-
-
-async def _cancel_and_await(futs: list[asyncio.Future[Any]]) -> None:
-    """Cancel every future in `futs` that is not done and await them all to the end, so none
-    outlives the caller (review of 1.10, D1: a cancelled wait_jobs orphaned its waits until
-    timeout_s). A cancel landing on the caller meanwhile is absorbed until they are all done
-    (asyncio.wait never cancels what it waits on: runner._to_the_end's idiom) and then
-    re-raised: the cancel was meant for the caller and must reach it, never be swallowed."""
-    for f in futs:
-        if not f.done():
-            f.cancel()
-    if not futs:
-        return
-    gathered = asyncio.gather(*futs, return_exceptions=True)
-    absorbed = False
-    while not gathered.done():
-        try:
-            await asyncio.wait([gathered])
-        except asyncio.CancelledError:
-            absorbed = True
-    if absorbed:
-        raise asyncio.CancelledError
 
 
 def _foreign_job_error(job_id: str) -> dict[str, str] | None:
@@ -1012,9 +793,12 @@ async def start_job(
 
 async def _wait_admitted(job: Job, ctx: Context | None) -> None:
     """The queue phase alone (jobs.wait_through_queue, its one owner), reporting ``queued #n,
-    ~m min``. The wait tools do not call this: store.wait(from_admission=True) runs it before
-    their cap. router/calibrate.py is its last caller."""
-    await jobs.wait_through_queue(job, _progress_reporter(ctx))
+    ~m min``. The wait tools do not call this: the hub's wait act runs it from the admission,
+    before each job's cap (jobs.wait's from_admission). router/calibrate.py is its last caller.
+
+    The hub-private reporter import is transitional: story 7.7 gives the calibration wait its
+    own act and this site stops reaching past Hub (7.4b)."""
+    await jobs.wait_through_queue(job, waits._progress_reporter(store, _progress_sink(ctx)))
 
 
 @mcp.tool()
@@ -1127,12 +911,21 @@ async def run_agent(
     except JobRefused as e:
         return e.reply
     if wait_s > 0:
-        # wait_s from the admission (design §7 "Accepted"): the queue phase first, unbounded
-        await store.wait(job.id, wait_s, progress=_progress_reporter(ctx), settle=True, from_admission=True)
+        # wait_s from the admission (design §7 "Accepted"): the queue phase first, unbounded.
+        # The one-job wait's record is this tool's reply, built once (review of 7.4b)
+        return await _wait_one(job.id, wait_s, ctx)
     # the final record's derive reads are reads too: their failure is the database's problem,
     # not the caller's traceback (story 1.9a row 1) — hub.job_record answers that case with the
     # same database_error dict here as the site's old own guard did
     return await hub.job_record(job.id)
+
+
+async def _wait_one(job_id: str, timeout_s: float, ctx: Context | None) -> dict[str, Any]:
+    """wait_job's and run_agent's reply: the hub's one-job wait, whose entry carries the full
+    record whether the job settled or is still running at the cap; an error reply
+    (unknown_job, database_error) is the whole answer."""
+    out = await hub.wait([job_id], timeout_s, "all", _progress_sink(ctx), form="job")
+    return out if "error" in out else out["jobs"][0]["record"]
 
 
 # the default client's text: run_agent's description and each argument's in its input schema
@@ -1153,31 +946,7 @@ async def wait_job(job_id: str, timeout_s: int = 1800, ctx: Context | None = Non
     or run out of time is waited for until its record is final; one whose session is still
     working comes back `running`.
     """
-    try:
-        job = await store.wait(job_id, timeout_s, progress=_progress_reporter(ctx), settle=True,
-                               from_admission=True)
-        # inside the guard: the summary()'s own derive reads are reads like the wait's
-        # (story 1.9 item 6, made true here by 1.9a row 1 — it sat after the try). Since
-        # 7.4a the failed-read case is answered inside hub.job_record with the same
-        # database_error dict this guard's clause gives.
-        return await hub.job_record(job.id)
-    except KeyError as e:
-        return await _wait_or_unknown(job_id, e, timeout_s, ctx)
-    except (sqlite3.Error, db.SchemaError) as e:
-        return _database_error(e)
-
-
-async def _wait_or_unknown(job_id: str, e: KeyError, timeout_s: float, ctx: Context | None) -> dict[str, Any]:
-    """wait_job's answer when the id is not in this process: the shared database has the row →
-    wait on it (`_wait_foreign`, story 1.10 item 1); no row anywhere → the plain unknown_job
-    with store.get's message. Every read here is the database's: its failure is
-    database_error, never unknown_job (story 1.9 item 6's rule)."""
-    try:
-        if store.conn.execute("SELECT id FROM jobs WHERE id = ?", (job_id,)).fetchone() is None:
-            return {"error": "unknown_job", "message": e.args[0]}
-        return await _wait_foreign(job_id, timeout_s, ctx)
-    except (sqlite3.Error, db.SchemaError) as db_e:
-        return _database_error(db_e)
+    return await _wait_one(job_id, timeout_s, ctx)
 
 
 @mcp.tool()
@@ -1206,109 +975,14 @@ async def wait_jobs(
         return {"error": "bad_argument", "message": "mode must be 'all' or 'any'"}
     if not job_ids:
         return {"error": "bad_argument", "message": "job_ids is empty"}
-    # an id given twice is one job: dedup once here so the wait, the progress total and the
-    # classification below all count it once (review 3.9A, A1)
-    job_ids = list(dict.fromkeys(job_ids))
-    # split the ids: in-process wait on their events, foreign on their rows; an unknown id
-    # anywhere answers unknown_job before any waiting (as today)
-    try:
-        foreign_ids = [jid for jid in job_ids if jid not in store.jobs]
-        for jid in foreign_ids:
-            if store.conn.execute("SELECT id FROM jobs WHERE id = ?", (jid,)).fetchone() is None:
-                try:
-                    store.get(jid)  # never returns: its message names the known jobs
-                except KeyError as e:
-                    return {"error": "unknown_job", "message": e.args[0]}
-    except (sqlite3.Error, db.SchemaError) as e:
-        return _database_error(e)  # a failed row read is never an unknown_job (story 1.9 item 6)
-    in_process_ids = [jid for jid in job_ids if jid not in foreign_ids]
-
-    tasks: list[asyncio.Future[Any]] = []
-    reporter: asyncio.Future[Any] | None = None
-    try:
-        # the waits report nothing themselves: one reporter covers every id (review of 1.10, D2)
-        if ctx is not None:
-            reporter = asyncio.ensure_future(_report_many(ctx, job_ids))
-        if in_process_ids:
-            tasks.append(asyncio.ensure_future(store.wait_many(in_process_ids, timeout_s, mode=mode, settle=True,
-                                                               from_admission=True)))
-        tasks.extend(asyncio.ensure_future(_wait_foreign(jid, timeout_s, None)) for jid in foreign_ids)
-        # Each job's cap counts from its own admission (wait_many's per-job waits, and
-        # _wait_foreign's): mode="all" waits for every task; mode="any" until one job is over,
-        # or every task has ended without one (wait_many's own rule, across both kinds). No
-        # timeout here: a queue phase has no deadline, so no fixed belt can bound the call;
-        # every task ends at its job's settle, its cap, or its job leaving the queue.
-        pending = set(tasks)
-        while pending:
-            ended, pending = await asyncio.wait(
-                pending, return_when=asyncio.FIRST_COMPLETED if mode == "any" else asyncio.ALL_COMPLETED)
-            if mode == "any" and any(_a_job_is_over(f) for f in ended):
-                break
-    finally:
-        # asyncio.wait never cancels its tasks, and a cancel of this call (the client's Esc or
-        # request timeout) lands here: every task is cancelled and awaited to the end on every
-        # path, so no wait_many and no _wait_foreign outlives the call (review of 1.10, D1:
-        # they polled and swept until timeout_s). wait_many's own finally drops its _done
-        # waiters; a cancel landing during this await is re-raised once it is done. The
-        # progress reporter goes the same way (row 5 of 1.10a).
-        await _cancel_and_await(tasks + ([reporter] if reporter is not None else []))
-    try:
-        for f in tasks + ([reporter] if reporter is not None else []):
-            exc = None if f.cancelled() else f.exception()
-            if isinstance(exc, (sqlite3.Error, db.SchemaError)):
-                return _database_error(exc)
-            if exc is not None:
-                raise exc  # not the database's failure and not a refusal: a bug, let it raise
-            # hub.job_record RETURNS the database_error reply where the old helper raised it
-            # into this scan: a wait's own task that answered it is the whole call's answer
-            # (review of 7.4a: a `running` entry from the intact row would hide the failure)
-            if not f.cancelled() and exc is None and is_database_error(f.result()):
-                return f.result()
-        # classify every id by where it stands now, not by the task returns: a cancelled or
-        # still-pending task says nothing about the job. settled as before: a job still in
-        # run_job's finally has an incomplete record (review of 1.7, finding 1)
-        done, running = [], []
-        for jid in job_ids:
-            if jid in store.jobs:
-                j = store.jobs[jid]
-                if j.settled:
-                    # hub.job_record RETURNS the database_error where the old helper raised it
-                    # into the guard below: the same whole-call answer, detected here instead.
-                    rec = await hub.job_record(jid)
-                    if is_database_error(rec):
-                        return rec
-                    done.append(rec)
-                else:
-                    # elapsed from the timestamps (summary()'s formula, None-settled 0.0
-                    # included — story 1.9 item 2), not a whole summary's db reads
-                    running.append({"id": j.id, "status": j.status,
-                                    "elapsed_s": _elapsed(j), "num_turns": j.num_turns})
-            else:
-                row = store.conn.execute("SELECT * FROM jobs WHERE id = ?", (jid,)).fetchone()
-                if row is None:
-                    return {"error": "unknown_job", "message": f"unknown job '{jid}'"}
-                if row["status"] in _TERMINAL_STATUSES:
-                    # the own-job note above applies here too
-                    rec = await hub.job_record(row["id"])
-                    if is_database_error(rec):
-                        return rec
-                    done.append(rec)
-                else:
-                    # the same entry keys an in-process running entry carries, read off the
-                    # row. The span is asked without the finish: this dict entry is stopped by
-                    # the wait seeing the status turn terminal, not at finished_at — the
-                    # deliberate-change list (spec "Deliberate changes", 2) is the progress
-                    # lines, which the in-process sibling's _elapsed belongs to.
-                    span = derive.elapsed_span(row["started_at"], row["created_at"])
-                    running.append({
-                        "id": row["id"], "status": row["status"],
-                        "elapsed_s": round(span, 1) if span is not None else 0.0,
-                        "num_turns": row["num_turns"],
-                    })
-    except (sqlite3.Error, db.SchemaError) as e:
-        # a done job's derive reads failing makes the whole record incomplete: answer
-        # database_error for the call rather than hand back a partial `done` (story 1.9a row 1)
-        return _database_error(e)
+    # the act knows which kind each id is (own event or another process's row), dedups, waits
+    # one reporter's line over every id and classifies each by where it stands (story 7.4b);
+    # the bad_argument checks above are the tool's own arguments
+    out = await hub.wait(job_ids, timeout_s, mode, _progress_sink(ctx), form="jobs")
+    if "error" in out:
+        return out
+    done = [entry["record"] for entry in out["jobs"] if entry["settled"]]
+    running = [entry["record"] for entry in out["jobs"] if not entry["settled"]]
     if not running:
         outcome = "all_done"
     elif done:
@@ -1316,18 +990,6 @@ async def wait_jobs(
     else:
         outcome = "timeout"
     return {"outcome": outcome, "done": done, "running": running}
-
-
-def _a_job_is_over(f: asyncio.Future[Any]) -> bool:
-    """wait_jobs mode="any": an ended wait whose job is over (wait_many returned a settled job,
-    _wait_foreign a terminal row), or that failed or answered an error (the classification
-    after it says which). A wait that only reached its cap is not."""
-    if f.cancelled() or f.exception() is not None:
-        return True
-    got = f.result()
-    if isinstance(got, list):
-        return any(j.settled for j in got)
-    return "status" not in got or got["status"] in _TERMINAL_STATUSES
 
 
 @mcp.tool()
@@ -1408,7 +1070,9 @@ async def cancel_job(job_id: str, ctx: Context | None = None) -> dict[str, Any]:
     # (held_at_cap) until it settles or jobs.SETTLE_BACKSTOP_S passes, the one owner of how long
     # a teardown may take (the SDK's close alone can take ~20 s)
     t0 = time.monotonic()
-    await store.wait(job_id, 0, progress=_progress_reporter(ctx), settle=True)
+    # the hub-private reporter import is transitional: story 7.7 moves this settle hold into
+    # the hub's own `cancel` act (7.4b)
+    await store.wait(job_id, 0, progress=waits._progress_reporter(store, _progress_sink(ctx)), settle=True)
     out = await hub.job_record(job.id)
     if is_database_error(out):
         # the record cancel_job waited for cannot be built: answer database_error, not the

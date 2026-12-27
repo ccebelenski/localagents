@@ -18,6 +18,7 @@ import time
 import pytest
 
 from localagents import jobs, runner, server
+from localagents.hub import waits  # story 7.4b: the foreign wait moved behind the hub
 from localagents.registry import Defaults, Endpoint, Registry
 from localagents.harnesses import claude_code
 
@@ -476,7 +477,7 @@ def _foreign_queued(monkeypatch):
     its owner live (the other store's heartbeat)."""
     from localagents.router import queue as router_queue
 
-    monkeypatch.setattr(server, "FOREIGN_POLL_S", 0.02)
+    monkeypatch.setattr(waits, "FOREIGN_POLL_S", 0.02)
     monkeypatch.setattr(jobs, "PROGRESS_INTERVAL_S", 0.05)
     other = jobs.JobStore()
     job = other.new(task="theirs", model="m", endpoint="e", base_url="http://e:8080", backend="llama.cpp",
