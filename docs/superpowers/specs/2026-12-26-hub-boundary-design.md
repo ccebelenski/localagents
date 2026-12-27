@@ -600,7 +600,8 @@ and "the test's list may only shrink".
 | 7.7c | The grant: `submit` resolves the session's settings against the config and `wait_turn` hands them over as data (design review, 1); `run_job` and the harnesses stop reading the config and the resolution | medium |
 | 7.8a | Moves that clear the harnesses' way to `report`: the relay's request observer (OpenCode's compaction counter, `harnesses/opencode.py:205`) to the hub side; the pure line helpers the session and the readers share (`activity_line`, the held-open lines) and `state_dir` to a home both sides may import | small |
 | 7.8b | `report` (design review, 17): a harness's `Session` apart from the hub's live record; state, tool and log events; the harnesses stop importing `jobs` | medium |
-| 7.9 | `finish`, and the runner off the `Job`: the start and the clock as events, the diff facts read on the job side, the gates, metrics, speed sample and transcript row written by the hub in one act; the accessor deleted | large; gets its own design review |
+| 7.9a | The tree is the job side's (design review, 18): `git`, `tree_diff`, `read_diff` and the file-list limit to `tree.py`; the runner reads the diff facts and hands them to the gates, with the 4 MiB limit; the worktree helpers take plain data, not a `Job` | medium |
+| 7.9b | `begin`, `finish`, `close` and the `ended` and `clock` events (design review, 18): the runner off the `Job`, the accessor deleted | large; the ending is cancel-shaped, so the review constructs it |
 | 7.10 | The remaining fronts: the status line through `status_view`; the router's MCP tools, calibration and the monitor's smoke through the interface. Opens with a reviewed design note that cuts the router's acts (design review, 8) | medium, two lanes |
 | 7.11 | Close: the list empty, parts 2 and 3 of the boundary test on for the whole suite, docs, handoff, retrospective | coordinator |
 
