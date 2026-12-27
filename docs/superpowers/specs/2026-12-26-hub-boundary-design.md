@@ -327,6 +327,10 @@ against the lines it cites and changes or sharpens the tables above.
       still `queued` and not settled is dropped there and then, through the one settle (this
       is both of `cancel_job`'s drops today). `session` is true only for a job whose status
       is `running`: a done job in its teardown answers false, and its task is left alone.
+      A drop there wakes the queue, and the waiting loop leaves at its next wake when it
+      finds its job settled (written with the build brief: the front no longer cancels the
+      task of a job without a session, which is what ended that loop and woke the others
+      before).
       The tool stays one coroutine: `cancel`, then with no suspension between the front
       cancels its own task when `session` is true, then `wait` in its one-job form with a
       cap of 0 and the settle hold, as `cancel_job` waits today; the `note` about a job that
