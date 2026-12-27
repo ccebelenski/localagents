@@ -127,6 +127,36 @@ def test_wait_jobs_answers_database_error_when_a_done_summary_cannot_be_read(srv
     assert "no such table: tool_calls" in out["message"]
 
 
+def test_wait_jobs_answers_database_error_when_another_servers_record_cannot_be_read_at_the_cap(srv):
+    """Review of 7.4a (DeepSeek, reproduced): another server's job still running at the cap.
+    Its record's derive reads fail. The call answers database_error, as it did when the helper
+    raised into the task: a `running` entry built from the intact jobs row would hide that
+    the database could not be read. RULE: a database_error reply from a wait's own task is
+    the whole call's answer."""
+    server = srv.server
+    job = make_job(srv)
+    job.status = "running"
+    job.changed()
+    del srv.store.jobs[job.id]  # only the row is left: another server's job
+    break_tool_calls(srv.store)
+    out = asyncio.run(server.wait_jobs([job.id], timeout_s=0.05))
+    assert out.get("error") == "database_error", out
+    assert "no such table: tool_calls" in out["message"]
+
+
+def test_a_job_whose_own_error_text_is_database_error_is_still_a_record(srv):
+    """Review of 7.4a: a job record carries an `error` key too (the job's own text). RULE: a
+    database_error REPLY is told from a record by its shape (it has no `id`), never by that
+    one value."""
+    server = srv.server
+    job = make_job(srv)
+    job.status, job.error = "failed", "database_error"
+    job._done.set()
+    job.changed()
+    out = asyncio.run(server.wait_jobs([job.id], timeout_s=0.05))
+    assert out["outcome"] == "all_done" and out["done"][0]["id"] == job.id
+
+
 def test_cancel_job_answers_database_error_when_its_summary_cannot_be_read(srv):
     """cancel_job returns the settled record it waited for; when the database cannot produce
     it, the answer is database_error, not the exception."""

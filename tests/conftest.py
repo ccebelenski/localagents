@@ -20,6 +20,14 @@ def fresh_server_store(request, monkeypatch, tmp_path):
     cfg = tmp_path / "models.yaml"
     cfg.write_text("")
     monkeypatch.setenv("LOCALAGENTS_CONFIG", str(cfg))
+    # the hub's data-only check, on for the whole suite (spec "The boundary test", 3): every
+    # act's arguments and return pass through json.loads(json.dumps(x)) in the decorator, so a
+    # suite run is the boundary run. Imported here, not looked up in sys.modules: a module that
+    # imports the server inside its tests would otherwise run its first test unchecked when
+    # run alone (review of 7.4a).
+    import localagents.hub.core as hub_core
+
+    monkeypatch.setattr(hub_core, "CHECK_DATA", True)
     server = sys.modules.get("localagents.server")
     if server is None:
         yield

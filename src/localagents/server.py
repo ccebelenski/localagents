@@ -22,13 +22,14 @@ from pydantic import Field
 
 from . import clients, db, derive, harnesses, jobs, status
 from . import sampling as sampler
-from .jobs import Job, JobStore, oldest_first, prune, state_dir
+from .jobs import Job, JobStore, prune, state_dir
 from .registry import ModelUnavailable, Registry, config_path, local_path
 from .router import dispatch
 from .router import queue as router_queue
 from .router import scorecard
 from .router.capacity import from_probe, prior_curve
 from .router.decision import BriefUnresolved, DecisionUnavailable
+from .hub.core import Hub, _database_error, is_database_error
 from .runner import run_job
 from .shim import Shim, _apply_levers
 
@@ -60,6 +61,9 @@ async def _mcp_lifespan(_mcp_server: MCPServer):
 
 mcp = MCPServer("localagents", instructions=INSTRUCTIONS, lifespan=_mcp_lifespan)
 store = JobStore()
+# the lambda reads the module global at call time, so the tests that replace server.store per
+# test (tests/conftest.py) reach the hub without any change of their own
+hub = Hub(lambda: store)
 shim = Shim(lambda jid: store.jobs.get(jid), endpoint_lookup=lambda name: _reg().endpoints.get(name))
 
 
@@ -537,23 +541,13 @@ FOREIGN_SWEEP_S = 30.0
 # the row statuses that mean the job is over — Job.done's list itself (jobs.TERMINAL_STATUSES)
 _TERMINAL_STATUSES = jobs.TERMINAL_STATUSES
 
-# list_jobs(all=True), keyed by include_finished; module-level so tests/test_query_plans.py
-# pins their EXPLAIN QUERY PLAN (3.9E audit). The live-only filter is the status IN form —
-# the same set as NOT IN ``_TERMINAL_STATUSES`` under db.py's status CHECK, but the IN form is
-# the one whose plan seeks jobs(status, finished_at) instead of walking jobs(created_at).
-_LIST_JOBS_SQL = {
-    True: "SELECT * FROM (SELECT *, rowid AS _rowid FROM jobs"
-          " ORDER BY created_at DESC, rowid DESC LIMIT ?) ORDER BY created_at, _rowid",
-    False: "SELECT * FROM (SELECT *, rowid AS _rowid FROM jobs"
-           " WHERE status IN ('queued', 'running')"
-           " ORDER BY created_at DESC, rowid DESC LIMIT ?) ORDER BY created_at, _rowid",
-}
-
 
 async def _wait_foreign(job_id: str, timeout_s: float, ctx: Context | None) -> dict[str, Any]:
     """Wait on another server's job by polling its row in the shared database: there is no
     in-process task to await, so the row is the only signal (story 1.10 item 1). Every
-    FOREIGN_POLL_S re-read the row; a terminal status returns its _row_summary. Every
+    FOREIGN_POLL_S re-read the row; a terminal status returns its hub record
+    (``hub.job_record``; a store failure there is the database_error dict, returned rather
+    than raised — every caller here answers the same dict either way). Every
     FOREIGN_SWEEP_S of waiting calls mark_lost_jobs, so a job whose server died resolves as
     `lost` instead of running out the clock. Every jobs.PROGRESS_INTERVAL_S a line with the
     same shape _progress_reporter's has (a failing derive read degrades the line, story 1.9
@@ -586,12 +580,12 @@ async def _wait_foreign(job_id: str, timeout_s: float, ctx: Context | None) -> d
             # us). The honest answer is the same one wait_job gives for an id never seen.
             return {"error": "unknown_job", "message": f"unknown job '{job_id}'"}
         if row["status"] in _TERMINAL_STATUSES:
-            return _row_summary(row)
+            return await hub.job_record(row["id"])
         queued = _foreign_queued_line(job_id) if row["status"] == "queued" else None
         if deadline is None and queued is None:
             deadline = time.monotonic() + timeout_s
         if deadline is not None and deadline - time.monotonic() <= 0:
-            return _row_summary(row)
+            return await hub.job_record(row["id"])
         if time.monotonic() >= next_sweep:
             store.mark_lost_jobs()  # the spec's sweep, this time driven by the wait itself
             next_sweep += sweep_s
@@ -1135,12 +1129,10 @@ async def run_agent(
     if wait_s > 0:
         # wait_s from the admission (design §7 "Accepted"): the queue phase first, unbounded
         await store.wait(job.id, wait_s, progress=_progress_reporter(ctx), settle=True, from_admission=True)
-    try:
-        return _job_summary(job)
-    except (sqlite3.Error, db.SchemaError) as e:
-        # the final record's derive reads are reads too: their failure is the database's
-        # problem, not the caller's traceback (story 1.9a row 1)
-        return _database_error(e)
+    # the final record's derive reads are reads too: their failure is the database's problem,
+    # not the caller's traceback (story 1.9a row 1) — hub.job_record answers that case with the
+    # same database_error dict here as the site's old own guard did
+    return await hub.job_record(job.id)
 
 
 # the default client's text: run_agent's description and each argument's in its input schema
@@ -1165,8 +1157,10 @@ async def wait_job(job_id: str, timeout_s: int = 1800, ctx: Context | None = Non
         job = await store.wait(job_id, timeout_s, progress=_progress_reporter(ctx), settle=True,
                                from_admission=True)
         # inside the guard: the summary()'s own derive reads are reads like the wait's
-        # (story 1.9 item 6, made true here by 1.9a row 1 — it sat after the try)
-        return _job_summary(job)
+        # (story 1.9 item 6, made true here by 1.9a row 1 — it sat after the try). Since
+        # 7.4a the failed-read case is answered inside hub.job_record with the same
+        # database_error dict this guard's clause gives.
+        return await hub.job_record(job.id)
     except KeyError as e:
         return await _wait_or_unknown(job_id, e, timeout_s, ctx)
     except (sqlite3.Error, db.SchemaError) as e:
@@ -1265,6 +1259,11 @@ async def wait_jobs(
                 return _database_error(exc)
             if exc is not None:
                 raise exc  # not the database's failure and not a refusal: a bug, let it raise
+            # hub.job_record RETURNS the database_error reply where the old helper raised it
+            # into this scan: a wait's own task that answered it is the whole call's answer
+            # (review of 7.4a: a `running` entry from the intact row would hide the failure)
+            if not f.cancelled() and exc is None and is_database_error(f.result()):
+                return f.result()
         # classify every id by where it stands now, not by the task returns: a cancelled or
         # still-pending task says nothing about the job. settled as before: a job still in
         # run_job's finally has an incomplete record (review of 1.7, finding 1)
@@ -1273,7 +1272,12 @@ async def wait_jobs(
             if jid in store.jobs:
                 j = store.jobs[jid]
                 if j.settled:
-                    done.append(_job_summary(j))
+                    # hub.job_record RETURNS the database_error where the old helper raised it
+                    # into the guard below: the same whole-call answer, detected here instead.
+                    rec = await hub.job_record(jid)
+                    if is_database_error(rec):
+                        return rec
+                    done.append(rec)
                 else:
                     # elapsed from the timestamps (summary()'s formula, None-settled 0.0
                     # included — story 1.9 item 2), not a whole summary's db reads
@@ -1284,7 +1288,11 @@ async def wait_jobs(
                 if row is None:
                     return {"error": "unknown_job", "message": f"unknown job '{jid}'"}
                 if row["status"] in _TERMINAL_STATUSES:
-                    done.append(_row_summary(row))
+                    # the own-job note above applies here too
+                    rec = await hub.job_record(row["id"])
+                    if is_database_error(rec):
+                        return rec
+                    done.append(rec)
                 else:
                     # the same entry keys an in-process running entry carries, read off the
                     # row. The span is asked without the finish: this dict entry is stopped by
@@ -1322,59 +1330,6 @@ def _a_job_is_over(f: asyncio.Future[Any]) -> bool:
     return "status" not in got or got["status"] in _TERMINAL_STATUSES
 
 
-def _database_error(e: Exception) -> dict[str, Any]:
-    """The read tools' answer when the database itself fails: a refusal like run_agent's, so
-    the caller sees "database is locked" rather than a bare tool error (review of 1.8)."""
-    return {"error": "database_error", "message": f"the database could not be read: {e}"}
-
-
-def _routing_extras(job_id: str, status: str, job: Job | None = None) -> dict[str, Any]:
-    """router 12: ``queue`` {position, expected_wait_s} while the job waits in our queue (None
-    once admitted or over), ``forced`` (its queue entry was written by ``admit='force'``, §7
-    "the record says it forced"; beside the queue facts so a named job, which has no ticket,
-    says it too) and ``ticket``, the routing decision's summary (None for a named job). Read
-    from the database for any server's job: the estimate is the one its own loop wrote on the
-    queue entry at its latest wake (§6 True-now 2026-11-15, schema v13), the same number in
-    every server process, a named job's included; else the ticket's wait at enqueue
-    (``dispatch.waiting_estimate``)."""
-    conn = store.conn
-    ticket = dispatch.read_ticket(conn, job_id)
-    entry = conn.execute("SELECT forced FROM queue_entries WHERE job_id = ?", (job_id,)).fetchone()
-    waiting = None
-    if status == "queued":
-        try:
-            position = router_queue.position(conn, job_id, time.time())
-        except KeyError:
-            position = 0  # no entry: a job recorded before router 12, or by hand
-        if position:
-            waiting = {"position": position,
-                       "expected_wait_s": dispatch.waiting_estimate(conn, job_id)}
-    return {"queue": waiting, "forced": bool(entry["forced"]) if entry is not None else False,
-            "ticket": dispatch.ticket_summary(ticket)}
-
-
-def _job_summary(job: Job, include_result: bool = True) -> dict[str, Any]:
-    """An in-process job's summary() with the routing extras (_row_summary adds the same)."""
-    return {**job.summary(include_result=include_result), **_routing_extras(job.id, job.status, job)}
-
-
-def _row_summary(row: Any, include_result: bool = True) -> dict[str, Any]:
-    """derive.summary_from_row, but a row it cannot read (another writer's garbled worktree
-    JSON, say) answers with what the row does say plus ``row_error``, never an exception: one
-    bad row must not break list_jobs(all=True) for every caller."""
-    try:
-        return {**derive.summary_from_row(store.conn, row, include_result=include_result),
-                **_routing_extras(row["id"], row["status"])}
-    except (json.JSONDecodeError, TypeError, ValueError, KeyError) as e:
-        # only what a row another writer mangled can raise; anything else is a bug in this
-        # code and must propagate, not hide behind row_error (review of 1.8). A sqlite3.Error is
-        # the database's problem (locked, I/O, closed), not the row's: it propagates and the
-        # tool answers database_error (review of 1.8, finding 5). The line names the row: a
-        # silently degraded listing is how a broken writer hides.
-        print(f"localagents: row_error {row['id']}: {type(e).__name__}: {e}", file=sys.stderr)
-        return {"id": row["id"], "status": row["status"], "row_error": f"{type(e).__name__}: {e}"}
-
-
 @mcp.tool()
 async def job_status(job_id: str) -> dict[str, Any]:
     """Current status, last activity, files changed, and result (if finished) of a job.
@@ -1390,22 +1345,7 @@ async def job_status(job_id: str) -> dict[str, Any]:
 
     Reads any localagents server's job: an in-process job gets its live summary, otherwise
     the row and its read-time derivations from the shared database."""
-    try:
-        return _job_summary(store.get(job_id))
-    except KeyError as e:
-        try:
-            row = store.conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
-            if row is None:
-                return {"error": "unknown_job", "message": e.args[0]}
-            return _row_summary(row)
-        except (sqlite3.Error, db.SchemaError) as db_e:
-            # the same guard as list_jobs: the database failing is database_error, and a
-            # newer-schema file (SchemaError, a RuntimeError) is one way it fails (review of 1.8)
-            return _database_error(db_e)
-    except (sqlite3.Error, db.SchemaError) as db_e:
-        # an in-process job's summary() derives read the rows too: their failure is the
-        # database's problem, not the caller's traceback (story 1.9 item 6)
-        return _database_error(db_e)
+    return await hub.job_record(job_id)
 
 
 @mcp.tool()
@@ -1417,31 +1357,7 @@ async def list_jobs(
 
     limit: the newest N jobs only (default 50; 0 = no limit). The database keeps every job
     ever run, so all=True without a limit grows with the whole history."""
-    if not all:
-        try:
-            mine = [j for j in sorted(store.jobs.values(), key=oldest_first) if include_finished or not j.done]
-            return [_job_summary(j, include_result=False) for j in (mine[-limit:] if limit > 0 else mine)]
-        except (sqlite3.Error, db.SchemaError) as e:
-            # every in-process summary() read the rows too (story 1.9 item 6)
-            return _database_error(e)
-    # the newest `limit` rows, returned oldest first (newest last, as the in-process list).
-    # A NULL created_at means oldest: SQLite sorts NULLs last in DESC (so the inner LIMIT cuts
-    # it first) and first in ASC (so the outer re-sort puts it at the oldest end) — no
-    # `created_at IS NULL` term needed, and none wanted: it would break the index scan the
-    # inner query relies on (review of 1.8). The live-only branch's predicate (3.9E finding
-    # E3) is `status IN ('queued', 'running')`, not the same-set `NOT IN` over
-    # ``_TERMINAL_STATUSES``: under ``_V1``'s status CHECK both select the live jobs, but only
-    # the IN form's plan is a seek of jobs(status, finished_at) — the NOT IN form walks the
-    # whole jobs_created_at index over every job ever run (tests/test_query_plans.py pins both
-    # plans).
-    try:
-        rows = store.conn.execute(
-            _LIST_JOBS_SQL[include_finished],
-            (limit if limit > 0 else -1,),  # SQLite: a negative LIMIT is no limit
-        ).fetchall()
-        return [_row_summary(r, include_result=False) for r in rows]
-    except (sqlite3.Error, db.SchemaError) as e:
-        return _database_error(e)
+    return await hub.list_jobs(all=all, include_finished=include_finished, limit=limit)
 
 
 @mcp.tool()
@@ -1455,49 +1371,7 @@ async def job_log(job_id: str, tail_lines: int = 80, tools: int = 0) -> dict[str
     Story 1.12 read order, in-process and foreign jobs alike: the ``transcripts`` row when
     present (the finished job — its text, surviving the file's retention), else the file (a
     running job, or a job from before this change); the note is said only when neither exists."""
-    if tail_lines < 0:
-        return {"error": "bad_argument", "message": "tail_lines must be >= 0 (0 is the whole transcript)"}
-    try:
-        try:
-            job = store.get(job_id)
-            status_, log_dir, transcript = job.status, job.log_dir, job.transcript_tail(tail_lines)
-            has_row = store.conn.execute("SELECT 1 FROM transcripts WHERE job_id = ?", (job_id,)).fetchone() is not None
-        except KeyError as e:
-            row = store.conn.execute("SELECT status FROM jobs WHERE id = ?", (job_id,)).fetchone()
-            if row is None:
-                return {"error": "unknown_job", "message": e.args[0]}
-            # another server's job: its log directory is jobs/<id> (spec derivation, 3.10f-1)
-            status_ = row["status"]
-            log_dir = str(state_dir() / "jobs" / job_id)
-            trow = store.conn.execute("SELECT text FROM transcripts WHERE job_id = ?", (job_id,)).fetchone()
-            has_row = trow is not None
-            if trow is not None:
-                lines = trow["text"].splitlines()
-            else:
-                p = Path(log_dir) / "transcript.txt" if log_dir else None
-                lines = p.read_text(errors="replace").splitlines() if p is not None and p.exists() else []
-            transcript = "\n".join(lines[-tail_lines:] if tail_lines else lines)
-        out: dict[str, Any] = {"job_id": job_id, "status": status_, "log_dir": log_dir, "transcript": transcript}
-        if not has_row and (not log_dir or not Path(log_dir).is_dir()):
-            # retention removed the directory and there is no row (or it never existed):
-            # say so rather than an unexplained ""
-            out["transcript"] = ""
-            out["note"] = f"transcript pruned or never written ({log_dir})"
-        if tools > 0:
-            rows = store.conn.execute(
-                "SELECT t, finished, tool, input, is_error FROM tool_calls WHERE job_id = ?"
-                " ORDER BY t DESC, rowid DESC LIMIT ?",
-                (job_id, tools),
-            ).fetchall()
-            # the last N, oldest first; a Bash command as a reader is shown it (derive.display_input)
-            harness = derive.harness_of(store.conn, job_id)  # the vocabulary its names are in (6.5)
-            out["tool_calls"] = [{**dict(r), "input": derive.display_input(r["tool"], r["input"], harness)}
-                                 for r in reversed(rows)]
-        return out
-    except (sqlite3.Error, db.SchemaError) as e:
-        # the foreign branch's row SELECT and the tools=N query both read the database;
-        # their failure is database_error, not a traceback (story 1.9 item 6)
-        return _database_error(e)
+    return await hub.job_log(job_id, tail_lines=tail_lines, tools=tools)
 
 
 @mcp.tool()
@@ -1535,12 +1409,13 @@ async def cancel_job(job_id: str, ctx: Context | None = None) -> dict[str, Any]:
     # a teardown may take (the SDK's close alone can take ~20 s)
     t0 = time.monotonic()
     await store.wait(job_id, 0, progress=_progress_reporter(ctx), settle=True)
-    try:
-        out = _job_summary(job)
-    except (sqlite3.Error, db.SchemaError) as e:
+    out = await hub.job_record(job.id)
+    if is_database_error(out):
         # the record cancel_job waited for cannot be built: answer database_error, not the
-        # exception (story 1.9a row 1)
-        return _database_error(e)
+        # exception (story 1.9a row 1) — hub.job_record returns that dict where the old helper
+        # raised into this site's own guard. No note: the settle is not what failed here, and
+        # the reply must stay the plain database_error dict the guard used to give.
+        return out
     if not job.settled:
         # the settle wait ran out: say so, with the time it waited — the record is mid-finally
         # and may still move (story 1.9 item 3)

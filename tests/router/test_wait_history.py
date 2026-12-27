@@ -356,6 +356,7 @@ def test_named_job_on_a_measured_bottleneck_reads_the_running_session(store):
 # --- step 4: the estimate lives on the queue entry (sentence 5) --------------------------------
 
 from localagents import server  # noqa: E402
+from localagents.hub import core as hub_core  # noqa: E402  (_routing_extras moved to the hub, 7.4a)
 
 
 def _named(store, ep, served="m", priority="normal"):
@@ -394,7 +395,7 @@ def test_named_estimate_is_on_the_entry_refreshed_at_each_wake_and_read_by_anoth
         assert other is not conn
         assert dispatch.waiting_estimate(other, job.id) == pytest.approx(20 * MIN, abs=1.0)
         assert server.store is not store
-        extras = server._routing_extras(job.id, "queued")
+        extras = hub_core._routing_extras(server.store.conn, job.id, "queued")
         assert extras["queue"]["position"] == 1
         assert extras["queue"]["expected_wait_s"] == pytest.approx(20 * MIN, abs=1.0)
         assert extras["ticket"] is None   # a named job: no ticket, the entry carries the wait
@@ -410,7 +411,7 @@ def test_named_estimate_is_on_the_entry_refreshed_at_each_wake_and_read_by_anoth
         occupant.changed()
         assert asyncio.run(dispatch._wake(store, conn, job, reg, None)) is False
         assert dispatch.waiting_estimate(other, job.id) == pytest.approx(5 * MIN, abs=1.0)
-        assert server._routing_extras(job.id, "queued")["queue"]["expected_wait_s"] == pytest.approx(
+        assert hub_core._routing_extras(server.store.conn, job.id, "queued")["queue"]["expected_wait_s"] == pytest.approx(
             5 * MIN, abs=1.0)
 
         # the session ends: the next wake admits, the entry's estimate is gone
@@ -422,7 +423,7 @@ def test_named_estimate_is_on_the_entry_refreshed_at_each_wake_and_read_by_anoth
         assert row["admitted"] is not None and row["est_wait_s"] is None
         assert dispatch.waiting_estimate(other, job.id) is None
         assert job._queue_estimate is None
-        assert server._routing_extras(job.id, "running")["queue"] is None
+        assert hub_core._routing_extras(server.store.conn, job.id, "running")["queue"] is None
     finally:
         other.close()
 
@@ -590,7 +591,7 @@ def test_routed_estimate_is_on_the_entry_at_enqueue_and_matches_the_ticket(store
     other = db.open_db(db.db_path())
     try:
         assert router_queue.estimate_of(other, job.id) == routed.ticket["est_wait_s"]
-        assert server._routing_extras(job.id, "queued")["queue"]["expected_wait_s"] == (
+        assert hub_core._routing_extras(server.store.conn, job.id, "queued")["queue"]["expected_wait_s"] == (
             routed.ticket["est_wait_s"])
     finally:
         other.close()

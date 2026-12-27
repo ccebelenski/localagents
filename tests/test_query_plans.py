@@ -21,6 +21,7 @@ The findings and their dispositions:
 import pytest
 
 from localagents import db, server
+from localagents.hub import core as hub_core  # (_LIST_JOBS_SQL moved to the hub, 7.4a)
 from localagents.monitor import read
 
 # the jobs_overlapping statement, verbatim from read.py (a 3.9E pin: if the statement changes,
@@ -34,7 +35,8 @@ _OVERLAPPING_SQL = (
 )
 
 # the form as the audit found it, kept here to pin what the rewrite replaced; the live and
-# all forms are pinned straight off server._LIST_JOBS_SQL, not a copy
+# all forms are pinned straight off the hub's _LIST_JOBS_SQL (localagents.hub.core
+# since 7.4a), not a copy
 _LIST_LIVE_SQL_OLD = (
     "SELECT * FROM (SELECT *, rowid AS _rowid FROM jobs"
     " WHERE status NOT IN ('succeeded', 'failed', 'cancelled', 'timeout', 'lost')"
@@ -109,7 +111,7 @@ def test_e3_live_only_branch_seeks_the_status_index(conn):
     (a walk of every job ever run, newest first, filtered) into a seek of
     ``jobs_status_finished_at`` over just the queued and running rows. The outer sort of at most
     ``limit`` rows stays and costs nothing next to the walk it replaced."""
-    plan = _plan(conn, server._LIST_JOBS_SQL[False], (50,))
+    plan = _plan(conn, hub_core._LIST_JOBS_SQL[False], (50,))
     assert any("SEARCH jobs USING INDEX jobs_status_finished_at" in d for d in plan), plan
     assert not any("jobs_created_at" in d for d in plan), plan
     # what the rewrite replaced, pinned so the contrast cannot rot into a guess
@@ -134,7 +136,7 @@ def test_e3_list_all_branch_still_walks_created_at(conn):
     """include_finished=True has no status predicate, so the partial-index idea cannot serve it
     anyway; it keeps the version-1 answer: the newest rows off ``jobs_created_at``, the audit
     left it alone."""
-    plan = _plan(conn, server._LIST_JOBS_SQL[True], (50,))
+    plan = _plan(conn, hub_core._LIST_JOBS_SQL[True], (50,))
     assert any("SCAN jobs USING INDEX jobs_created_at" in d for d in plan), plan
 
 

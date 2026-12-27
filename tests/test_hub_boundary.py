@@ -6,9 +6,21 @@ A job-side module reaches the store, the config, the queue and the router only t
 are listed in ``KNOWN`` and the list can only shrink: a new forbidden import fails the first
 test, an entry that no longer occurs fails the second, so a story that clears a module deletes
 its entries in the same commit.
+
+Part 3 (story 7.4a) came to the same file: the data-only check on the hub's acts — the
+decorator every act must carry, and one test per act over a real store. Importing
+``localagents.hub.core`` at load is what turns ``CHECK_DATA`` on for the whole suite
+(tests/conftest.py), so every act call anywhere runs round-tripped.
 """
+import asyncio
 import ast
+import inspect
 from pathlib import Path
+
+import pytest
+
+from localagents import jobs
+from localagents.hub import core
 
 PKG = Path(__file__).resolve().parent.parent / "src" / "localagents"
 
@@ -112,3 +124,121 @@ def test_the_hub_package_imports_nothing_at_load():
     """The status line loads a light module of the hub every few seconds (spec, Views)."""
     tree = ast.parse((PKG / "hub" / "__init__.py").read_text())
     assert not [n for n in ast.walk(tree) if isinstance(n, (ast.Import, ast.ImportFrom))]
+
+
+# ---------------------------------------------------------------- data only ("The boundary test", 3)
+
+
+def test_every_public_act_of_the_hub_carries_the_data_only_check():
+    """A later story cannot add an act that skips the check: every public coroutine method of
+    Hub must have been wrapped by core.data_only (which stamps the wrapper)."""
+    acts = {n: v for n, v in vars(core.Hub).items()
+            if not n.startswith("_") and inspect.iscoroutinefunction(v)}
+    assert acts, "Hub has no public coroutine acts at all: this test would pass in silence"
+    naked = sorted(n for n, v in acts.items() if not getattr(v, "_hub_data_only", False))
+    assert not naked, f"these acts are not wrapped in @data_only: {naked}"
+
+
+def test_the_conftest_switch_runs_the_suite_through_the_check():
+    """Part 3 says a conftest switch runs the whole suite through the check; without this pin
+    the switch could rot (a renamed module, a moved fixture) and the suite would quietly stop
+    being the boundary run. True here means the autouse fixture found this module's import."""
+    assert core.CHECK_DATA is True
+
+
+def test_an_act_returning_a_non_data_value_raises(monkeypatch):
+    """The check's whole point (spec part 3): an act that hands back a row, a Job or any live
+    object fails here, not in a caller holding a reference into the store."""
+    monkeypatch.setattr(core, "CHECK_DATA", True)  # not left to the conftest switch: this test is about the flag
+
+    class Broken(core.Hub):
+        @core.data_only
+        async def bad_act(self):
+            return object()
+
+    with pytest.raises(TypeError, match="bad_act"):
+        asyncio.run(Broken(lambda: None).bad_act())
+
+
+@pytest.fixture
+def hub_store():
+    """A real store on this test's redirected database (conftest), as tests/test_summary_db.py
+    builds one; the acts read it through a Hub the way the tools do."""
+    store = jobs.JobStore()
+    yield store
+    store.close()
+
+
+def _new_job(store, **kw):
+    kw.setdefault("task", "the brief")
+    kw.setdefault("model", "served-model")
+    kw.setdefault("endpoint", "llamacpp")
+    kw.setdefault("base_url", "http://x:8080")
+    kw.setdefault("cwd", "/tmp")
+    kw.setdefault("run_cwd", "/tmp")
+    kw.setdefault("isolation", "none")
+    kw.setdefault("backend", "llama.cpp")
+    kw.setdefault("host", "local")
+    return store.new(**kw)
+
+
+# The full reply dicts of all three acts are pinned tool-side (test_server.py, test_summary_db.py,
+# test_database_error_paths.py): these tests pin that the ACT answers every case, and that the
+# round trip changed nothing a caller could notice.
+
+
+def test_job_record_act_own_job_another_processs_job_unknown_id(hub_store):
+    hub = core.Hub(lambda: hub_store)  # store_of read at call time, as server's lambda reads its global
+
+    mine = _new_job(hub_store)
+    rec = asyncio.run(hub.job_record(mine.id))
+    assert rec["id"] == mine.id and rec["status"] == mine.status == "queued"
+    assert rec.get("error") is None
+    assert {"queue", "forced", "ticket"} <= set(rec)  # the routing extras rode along
+
+    foreign = _new_job(hub_store)
+    del hub_store.jobs[foreign.id]  # the row is all a second process's job leaves here
+    rec = asyncio.run(hub.job_record(foreign.id))
+    assert rec["id"] == foreign.id and rec["status"] == "queued"
+    assert rec.get("error") is None and {"queue", "forced", "ticket"} <= set(rec)
+
+    rec = asyncio.run(hub.job_record("nosuchid"))
+    assert rec["error"] == "unknown_job" and "nosuchid" in rec["message"]
+
+
+def test_list_jobs_act_own_jobs_another_processs_job_limit(hub_store):
+    hub = core.Hub(lambda: hub_store)
+    a = _new_job(hub_store)
+    b = _new_job(hub_store)
+
+    out = asyncio.run(hub.list_jobs())
+    assert [r["id"] for r in out] == [a.id, b.id]  # newest last, as the tool answers
+    assert asyncio.run(hub.list_jobs(limit=1)) == out[-1:]
+
+    del hub_store.jobs[a.id]  # not mine any more: only all=True can see it, from the row
+    assert [r["id"] for r in asyncio.run(hub.list_jobs())] == [b.id]
+    out_all = asyncio.run(hub.list_jobs(all=True))
+    assert [r["id"] for r in out_all] == [a.id, b.id]
+    assert all("row_error" not in r for r in out_all)
+
+
+def test_job_log_act_own_job_another_processs_job_unknown_id_bad_argument(hub_store):
+    hub = core.Hub(lambda: hub_store)
+    mine = _new_job(hub_store)
+    mine.log_text("[start] the own job's line")
+    out = asyncio.run(hub.job_log(mine.id))
+    assert out["job_id"] == mine.id and out["status"] == "queued"
+    assert "the own job's line" in out["transcript"]
+    assert "note" not in out  # the directory is there: nothing to say
+
+    foreign = _new_job(hub_store)
+    foreign.log_text("[start] the other process's line")
+    del hub_store.jobs[foreign.id]
+    out = asyncio.run(hub.job_log(foreign.id))
+    assert out["job_id"] == foreign.id and out["status"] == "queued"
+    assert "the other process's line" in out["transcript"]
+
+    out = asyncio.run(hub.job_log("nosuchid"))
+    assert out["error"] == "unknown_job" and "nosuchid" in out["message"]
+
+    assert asyncio.run(hub.job_log(mine.id, tail_lines=-1))["error"] == "bad_argument"
