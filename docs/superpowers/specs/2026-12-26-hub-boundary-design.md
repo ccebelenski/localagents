@@ -74,13 +74,15 @@ checks that need the job machine's filesystem, one or two hub calls, the reply),
 (rendering), the reading of a pointer brief's file, and the git reads that feed the gates.
 
 **Shared, importable by both** (no store, no filesystem of either side): the data shapes of the
-interface, constants such as the terminal statuses, pure text helpers, and `sampling.py` (the
-sampler keys and their merge: standard library only).
+interface, constants such as the terminal statuses, pure text helpers, `sampling.py` (the
+sampler keys and their merge: standard library only) and `harnesses/tools.py` (the shared rule
+for what a tool call's row keeps; `derive.py:18` imports it today).
 
 Calibration (`router/calibrate.py`) and the router's own MCP server (`router/mcp.py`) sit on
 the hub side but contain job-side acts today (calibration runs sessions; the router's tools
 read brief files at `mcp.py:144-166` and `:235-237`). Story 7.10 turns each into a
-front over the same interface.
+front over the same interface. `monitor/smoke.py` is a front too: it runs a session through
+`runner.run_job` (`smoke.py:179`), so it is classed job side and goes through the acts in 7.10.
 
 ## The interface
 
@@ -118,11 +120,11 @@ Rules for every act:
 
 | act | replaces | notes |
 | --- | --- | --- |
-| `submit(request) -> dict` | `start_job`'s decision, record and first admission (`server.py:735-1009`, the audit's Acts 1 to 3 of `run_agent`) | `request` carries the brief text as the front resolved it (routing reads a pointer brief's file from the job's directory today, `dispatch.py:516`; the front reads it now), the cwd as a label, model/endpoint/priority/admit/tolerance, the harness and its session settings, resume and avoid ids. The reply is the job record plus `admitted`, `queued` (with position and estimate) or a refusal (`would_queue`, `not_routable`, `model_unavailable`, with today's fields). The check and the claim are one act: the lost-race drop at `server.py:958-963` goes. |
-| `wait_turn(job_id) -> dict` | `dispatch.admit_or_wait` as the job's task sees it (`server.py:719-732`) | Blocks until the job is admitted or has ended without a session. Admitted: a grant with what the session needs (relay URL, served model, context and its source, the resolved sampling as a label for the transcript). The queue's wake loop is the hub's. |
+| `submit(request) -> dict` | `start_job`'s decision, record and first admission (`server.py:735-1009`, the audit's Acts 1 to 3 of `run_agent`) | `request` carries the brief text as the front resolved it (routing reads a pointer brief's file from the job's directory today, `dispatch.py:516`; the front reads it now), the cwd as a label, model/endpoint/priority/admit/tolerance, the harness and the caller's session settings (listed under "Settled by the design review", 1), resume and avoid ids. The reply is the job record plus `admitted`, `queued` (with position and estimate) or a refusal (`would_queue`, `not_routable`, `model_unavailable`, with today's fields). The check and the claim are one act: the lost-race drop at `server.py:958-963` goes. |
+| `wait_turn(job_id) -> dict` | `dispatch.admit_or_wait` as the job's task sees it (`server.py:719-732`) | Blocks until the job is admitted or has ended without a session, and returns `{"grant": ...}` or `{"ended": <job record>}`. The grant is everything the session needs (design review, 1 and 3). The queue's wake loop is the hub's. |
 | `report(job_id, events)` | `Job.changed` (`jobs.py:283`), `record_tool_call` (`:334`), `record_tool_result` (`:355`), `log_text` (`:505`), and the session-clock fields a wait reads (`jobs.py:237-244`) | A list of typed events, applied in order: `state` (the fields a session moves: status, started_at, session_id, num_turns, compactions, last_activity, result, error, worktree), `tool_call`, `tool_result`, `log` (transcript lines), `clock` (session armed with its timeout; session over; held open by background tasks). In process each call is applied before it returns, so rows move exactly when they do today. |
-| `finish(job_id, report)` | `run_job`'s finally (`runner.py:410-429`) and `feedback.on_finish` (`feedback.py:564`) | `report`: final status, error, result, finished_at, the worktree outcome, and the raw facts of the diff (file names and the diff text, or the reason it could not be read). The hub takes the metrics delta, judges the gates from the diff facts and the brief text it kept from `submit`, writes the speed sample and the transcript row, turns the row terminal, wakes waiters and the queue. A diff over a size limit is recorded as "could not judge". |
-| `cancel(job_id) -> dict` | `cancel_job`'s store half (`server.py:1493`, `dispatch.end_queued` at `dispatch.py:866`) | A queued job is dropped in one transaction (three today). For a running job the hub marks the cancel as requested, which the wait rule reads; the front cancels its own task. Only the owning session may cancel, as today. |
+| `finish(job_id, report)` | `run_job`'s finally (`runner.py:410-429`) and `feedback.on_finish` (`feedback.py:564`) | `report`: final status, error, result, finished_at, the worktree outcome, and the raw facts of the diff (file names and the diff text, or the reason it could not be read). The hub takes the metrics delta, judges the gates from the diff facts and the brief text it kept from `submit`, writes the speed sample, turns the row terminal through the hub's one settle (which writes the transcript row; design review, 4), wakes waiters and the queue. A diff over a size limit is recorded as "could not judge". |
+| `cancel(job_id) -> dict` | `cancel_job`'s store half (`server.py:1493`, `dispatch.end_queued` at `dispatch.py:866`) | A queued job is dropped in one transaction (three today). For a running job the hub marks the cancel as requested, which the wait rule reads; the front cancels its own task. A job that was admitted and has sent no `running` event is dropped like a queued one (today `server.py:1514-1519`). Only the owning session may cancel, as today. |
 
 The metrics probes before and after a session (`runner.py:359`, `:470`) are calls to the
 endpoint, so they are the hub's: before at the first `state` event that says `running`, after
@@ -135,17 +137,88 @@ inside `finish`.
 | `job_record(job_id, include_result) -> dict` | `Job.summary` (`jobs.py:446`), `derive.summary_from_row` (`derive.py:742`), `_job_summary`, `_row_summary`, `_routing_extras` (`server.py:1330-1364`) | One builder (story 7.3). Own job or another process's: the caller cannot tell and does not ask. |
 | `list_jobs(session_id or all, include_finished, limit) -> list` | `server.py:1401` | |
 | `job_log(job_id, tail_lines, tools) -> dict` | `server.py:1437`, `Job.transcript_tail` (`jobs.py:509`) | The transcript is the hub's from the first line (it arrives as `log` events), so there is no fallback to a file on the reader's machine. |
-| `wait(job_ids, timeout_s, mode, progress) -> list` | `JobStore.wait`, `wait_many` (`jobs.py:773-863`), `_wait_foreign` (`server.py:547`), `_report_many` (`:361`) | Owns the cap rule, the queue phase and the settle hold for every job, whoever owns it. `progress` is the one non-data argument: a sink that receives a text line about once a minute, which the front turns into the MCP progress notification. A transport would carry it as a stream. |
+| `wait(job_ids, timeout_s, mode, progress) -> list` | `JobStore.wait`, `wait_many` (`jobs.py:773-863`), `_wait_foreign` (`server.py:547`), `_report_many` (`:361`) | Owns the cap rule, the queue phase and the settle hold for every job, whoever owns it. `progress` is the one non-data argument: a sink that receives `(done, total, text)` about once a minute, which the front turns into the MCP progress notification. A transport would carry it as a stream. The return's shape is under design review, 6. |
 
 ### Views
 
 | act | replaces | notes |
 | --- | --- | --- |
-| `status_view(who) -> dict` | `status.collect` (`status.py:250`) | The status line runs every few seconds in its own short process and must stay under 100 ms (`status.py:10-12`). The module that implements this act imports the standard library and the store only, so that process can call it without loading the router. |
+| `status_view() -> dict` | `status.collect` (`status.py:250`) | The status line runs every few seconds in its own short process and must stay under 100 ms (`status.py:10-12`). The module that implements this act imports the standard library, `db`, `derive` and `hub.live` only, and the status line imports it by its own module path, so that process never loads the router. Shape under design review, 7. |
 | `queue_view(...)`, `drop(job_id)`, `verdict(job_id, accepted, dimensions, brief_text)` | the router MCP tools' store halves (`router/mcp.py`, `feedback.apply_verdict` at `feedback.py:630`) | `verdict` takes the brief text from its caller for a pointer brief (today it re-reads the file at the path the job's row names, `feedback.py:687`, `:727`). |
 
-That is twenty acts. A story may find that one is cut wrong; it then stops and reports, and the
-table changes here before the code does.
+That is twenty acts, before the router's own (design review, 8). A story may find that one is
+cut wrong; it then stops and reports, and the table changes here before the code does.
+
+### Settled by the design review (2026-12-26)
+
+DeepSeek read this design against the code before any act was built (record:
+`t/REVIEW-hub-design.md` in the review worktree). Each point below was checked
+against the lines it cites and changes or sharpens the tables above.
+
+1. **The hub resolves the session's settings; the grant carries them.** The job side may not
+   load the config, and a session reads it in a dozen places (`harnesses/policy.py:38-46`,
+   `harnesses/claude_code.py:93-95`, `runner.py:340-344`, `:387`). So `submit` takes the
+   caller's values as given (permission mode, allowed tools, max turns, timeout, system prompt
+   append, setting sources, background tasks, thinking, effort, sampling, isolation, MCP
+   servers and the strict flag, the calibration flag), resolves them against the config's
+   defaults, and keeps the result in its live record. The relay applies thinking, effort and
+   sampling from there (`shim.py:146`). The grant carries the resolved policy as data, the
+   bash timeouts, the relay URL, served model, context and its source, the endpoint's name and
+   its `env` map, the sampling label and the job's log directory. It never carries the
+   endpoint's key. `harnesses/policy.py` imports nothing but the spec shape, so the resolution
+   runs in `submit` through that one function. The OpenCode refusal (`server.py:803-821`) must
+   stay a refusal before any row is written; `opencode_policy.py:129` runs git, so whether its
+   refusing part is pure is unverified: story 7.7 checks first and reports if it is not.
+2. **Resume is part of `submit`.** The hub's live record holds each job's resolved request, so
+   the three inherited values that no column holds (`server.py:1079-1084`: background tasks,
+   effort, the caller's sampling) are the hub's to copy. The front reads the earlier job's
+   record, checks that its run directory still exists (a job-side check, `server.py:1100`),
+   then submits with the resume id. The `foreign_job` refusal (`server.py:1064-1066`) and the
+   router-name rule (`:1105`) are `submit`'s.
+3. **A queued job is tied to its turn, not to a task.** Today a wait's queue phase ends when
+   the job's asyncio task dies (`jobs.py:118-119`), and the hub cannot see a task. The live
+   record holds the turn instead: `pending` from `submit`, `waiting` while a `wait_turn` call
+   is in progress, then `granted` or `ended`. A wait's queue phase lasts while the turn is
+   pending or waiting. `wait_turn` never leaves a job queued and unadmitted behind it: a
+   cancelled call drops the job as `dispatch.py:1143-1150` does today, and an error inside it
+   settles the job with that error. The front owes every pending job a `wait_turn` or a
+   `cancel`; the case to pin is a front task cancelled before its first step.
+4. **One settle.** Every path that turns a row terminal goes through one hub function that also
+   writes the transcript row and wakes the waiters: `finish`, `cancel` and `drop` of a queued
+   job, `wait_turn`'s ended and cancelled paths. Today `end_queued` and `_settle_from_row`
+   each do it by hand (`dispatch.py:858-863`, `:889-893`).
+5. **The job's log directory is the hub's.** The hub made it, so the relay's dump file
+   (`shim.py:184`) and the transcript stay where they are. The job side uses it as scratch in
+   two places (OpenCode's config home, `harnesses/opencode.py:253`; the git index for the diff,
+   `feedback.py:353-354`); in step 1 that is the same directory, named in the grant, and step 2
+   gives the job side its own. `feedback.read_diff`, `tree_diff` and their git helper move to
+   the job side in 7.9; the hub keeps the judging. `feedback.note_start` (`runner.py:351`) has
+   no reader left and goes with `on_finish`. Retention pruning (`runner.py:429`) moves to the
+   hub's tick.
+6. **`wait` returns `{"jobs": [...]}`**, one entry per id in the order asked:
+   `{"id", "settled", "record"}`, where the record is the full job record once settled and the
+   running snapshot of today otherwise (id, status, elapsed, turns; `server.py:1264-1288`). An
+   unknown id refuses the whole call before any waiting, as today (`server.py:1214-1220`).
+   Cancelling the call cancels everything it started.
+7. **`status_view()` takes no caller.** It returns `{"entries", "loads"}` for every live
+   session, each entry tagged with its owner pid and owner session, as `collect` does today.
+   The status line works out who it is (`status.py:170-176`, a walk of its own process
+   ancestry) and splits the entries itself; it needs the others for its "+n other" count.
+8. **The router's tools and calibration need acts this table does not have.** `definitions`,
+   `preflight`, `scorecard` and `explain` (`router/mcp.py:88`, `:208`, `:435`, `:527`) have no
+   act above, and `preflight` and the definitions dry run read the caller's files from the hub
+   side. Calibration both runs sessions (job side: `calibrate.py:287-309`, `:339-362`,
+   `:458-493`) and writes the scorecard (hub side). The acts for these are not cut here. Story
+   7.10 opens with a short design note that cuts them (brief text passed in as for `verdict`;
+   calibration's runner as a front using `submit` to `finish` plus a small set of scorecard
+   acts), and that note is reviewed before 7.10 is built.
+9. **Smaller points.** The relay picks its request observer from the job's harness name; the
+   counting rule moves from `harnesses/opencode.py:205` to the hub side in 7.8. A `clock` event
+   carries a duration, and the hub computes the deadline on its own clock when the event
+   arrives. `_route` (`server.py:945`) stays inside the hub between `submit` and the wake loop.
+   The relay's port (`server.py:983`) is the hub's own fact, not one of `open_session`'s. The
+   size limit of a diff is set in 7.9 and reported. Calibration's run lock has a third pid
+   reading (`calibrate.py:714`); it guards a lock file, not a session, and stays.
 
 ## Single owners
 
@@ -216,7 +289,7 @@ and "the test's list may only shrink".
 | 7.7 | `submit`, `wait_turn`, `cancel`: the decision, the record, the admission and the queue's wake loop behind three acts; the front resolves the brief text | large; admission is race-shaped |
 | 7.8 | `report`: the job side's session state apart from the hub's live record; state, tool and log events; the relay's request observer (OpenCode's compaction counter, `harnesses/opencode.py:205`) on the hub side | large |
 | 7.9 | `finish`: the diff facts read on the job side, the gates, metrics, speed sample and transcript row written by the hub in one act | medium |
-| 7.10 | The remaining fronts: the status line through `status_view`; the router's MCP tools and calibration through the interface | medium, two lanes |
+| 7.10 | The remaining fronts: the status line through `status_view`; the router's MCP tools, calibration and the monitor's smoke through the interface. Opens with a reviewed design note that cuts the router's acts (design review, 8) | medium, two lanes |
 | 7.11 | Close: the list empty, parts 2 and 3 of the boundary test on for the whole suite, docs, handoff, retrospective | coordinator |
 
 7.1 to 7.3 do not depend on the interface and can start at once. 7.4 onward run in order.
