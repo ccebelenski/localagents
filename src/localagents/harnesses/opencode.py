@@ -16,15 +16,15 @@ The stream is one JSON object per line: ``step_start`` (a turn), ``text``, ``rea
 ``retry``. There is no result or start event: the session id is any event's ``sessionID`` and the
 result is the final step's text. A step cap is silent (the last step runs without tools and ends
 ``stop``), so a session that reaches its step limit is recorded as capped (``max_turns``, the
-word the router's gates read). Compactions emit no event: the shim's request hook counts each new
-``<conversation-checkpoint>`` the session sends.
+word the router's gates read). Compactions emit no event: the hub's observer (hub/observe.py,
+7.8a) counts each new ``<conversation-checkpoint>`` the session sends through the shim's
+request hook.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
-import hashlib
 import json
 import os
 import shutil
@@ -33,8 +33,9 @@ import time
 from pathlib import Path
 from typing import Any
 
-from ..derive import activity_line
-from ..jobs import Job, state_dir
+from .lines import activity_line
+from ..jobs import Job
+from ..paths import state_dir
 from . import SessionSpec, opencode_policy, policy
 from .opencode_tools import VOCABULARY
 
@@ -45,7 +46,6 @@ MODEL_KEY = "job"
 DEFAULT_CONTEXT = 131072  # a window the probe could not read: the smallest the fleet serves
 RETRY_CAP = 6  # consecutive transport retries before the session is ended (OpenCode has no cap)
 KILL_GRACE_S = 20.0
-CHECKPOINT = "<conversation-checkpoint>"
 FOREGROUND_NOTE = (
     "Background tasks are off in this session: never pass background: true to the shell tool; run "
     "every command in the foreground and wait for it to finish, do not start watchers or background "
@@ -200,32 +200,6 @@ class Reader:
         job.log_text(f"[done] reason={self.finished} turns={job.num_turns} exit={returncode}")
 
 
-class CompactionCounter:
-    """The shim's request hook (6.6 ``Job._on_request``): each NEW checkpoint the session sends is
-    one compaction (OpenCode opens every request after a compaction with the same
-    ``<conversation-checkpoint>`` until the next one replaces it; tests/fixtures/opencode/wire/
-    compaction-signature.json)."""
-
-    def __init__(self, job: Job):
-        self.job = job
-        self.last: str | None = None
-
-    def __call__(self, path: str, body: dict[str, Any]) -> None:
-        for m in body.get("messages") or []:
-            if not isinstance(m, dict) or m.get("role") != "user":
-                continue
-            content = m.get("content")
-            text = content if isinstance(content, str) else "".join(
-                b.get("text", "") for b in content or [] if isinstance(b, dict))
-            if text.startswith(CHECKPOINT):
-                digest = hashlib.sha256(text.encode()).hexdigest()
-                if digest != self.last:
-                    self.last = digest
-                    self.job.compactions += 1
-                    self.job.log_text(f"[compact] #{self.job.compactions} (a new conversation checkpoint)")
-            return  # only the first user message can open with the checkpoint
-
-
 async def _kill(proc: asyncio.subprocess.Process) -> None:
     if proc.returncode is not None:
         return
@@ -270,7 +244,6 @@ async def run(job: Job, spec: SessionSpec) -> None:
     for line in t.stated:  # Epic 6.8: each mapping stated
         job.log_text(f"[opencode] policy: {line}")
     reader = Reader(job, steps)
-    job._on_request = CompactionCounter(job)
     proc = await asyncio.create_subprocess_exec(
         *argv, cwd=job.run_cwd, env=environment(job, home), stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, start_new_session=True,
@@ -302,6 +275,4 @@ async def run(job: Job, spec: SessionSpec) -> None:
         await asyncio.shield(_kill(proc))
         err_task.cancel()
         raise
-    finally:
-        job._on_request = None
     reader.finish(proc.returncode, "\n".join(stderr_tail))

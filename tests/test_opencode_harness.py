@@ -21,6 +21,7 @@ import pytest
 from localagents import derive, harnesses, jobs, runner, server
 from localagents.harnesses import SessionSpec
 from localagents.harnesses import opencode as oc
+from localagents.hub import observe
 from localagents.registry import Defaults, Endpoint, Registry, Resolution
 
 FIX = Path(__file__).resolve().parent / "fixtures" / "opencode"
@@ -108,13 +109,15 @@ def test_cancel_capture_has_no_result_and_a_nonzero_exit_names_itself(store):
 
 
 def test_new_checkpoints_are_compactions():
+    """The hub's observer (hub/observe.py, moved from this harness by 7.8a): a new checkpoint
+    counts once, the same checkpoint again not at all."""
     sig = json.loads((FIX / "wire" / "compaction-signature.json").read_text())
     first = sig["after_compaction_first_user"]
-    assert first.startswith(oc.CHECKPOINT)
+    assert first.startswith(observe.CHECKPOINT)
     job = jobs.Job(id="j", task="t", model="m", endpoint="e", base_url="b", cwd="/tmp", run_cwd="/tmp",
                    isolation="none", log_dir=str(Path(os.environ.get("TMPDIR", "/tmp"))))
     job.log_text = lambda text: None
-    count = oc.CompactionCounter(job)
+    count = observe.CompactionCounter(job)
     body = lambda first_user: {"messages": [{"role": "system", "content": "s"}, {"role": "user", "content": first_user}]}  # noqa: E731
     count("/v1/chat/completions", body("plain task"))
     count("/v1/chat/completions", body(first))

@@ -39,8 +39,10 @@ KNOWN: dict[str, set[str]] = {
     # story 7.7c: the grant reached the harnesses (SessionSpec.from_grant), so their imports of
     # the config went: harnesses/__init__.py violates nothing now and left the list, and
     # claude_code.py and opencode.py keep only what the session itself still reads
-    "harnesses/claude_code.py": {"localagents.derive", "localagents.jobs"},
-    "harnesses/opencode.py": {"localagents.derive", "localagents.jobs"},
+    # story 7.8a: the line shapes moved to harnesses/lines.py (this side's own), so the two
+    # harnesses' import of the readers' module went with them
+    "harnesses/claude_code.py": {"localagents.jobs"},
+    "harnesses/opencode.py": {"localagents.jobs"},
     "runner.py": {"localagents.derive", "localagents.jobs", "localagents.registry",
                   "localagents.router.feedback"},
     # story 7.7b: the queue handover moved behind the hub (wait_turn, cancel, turn_over), so

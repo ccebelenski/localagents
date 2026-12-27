@@ -16,6 +16,11 @@ import time
 
 from .harnesses import tools as harness_tools
 
+# the line shapes: pure strings, moved to harnesses/lines.py by story 7.8a so the session and
+# the runner can write them without reaching over the hub boundary. Imported, not re-derived:
+# these are the same objects, so every derive.X reader reads what it always read.
+from .harnesses.lines import TOOL_DISPLAY_CHARS, activity_line, background_tasks_named, display_input, held_open, held_open_line  # noqa: F401 -- re-exported: the hub-side readers name them on derive (7.8a)
+
 # What the tool_calls row stores is the shared vocabulary's write rule (Epic 6.5:
 # harnesses/tools.py, Vocabulary.stored_input, which every harness's reader calls): a shell
 # call's command up to COMMAND_CHARS; any other tool's input JSON up to TOOL_INPUT_CHARS (a
@@ -26,9 +31,6 @@ COMMAND_CHARS = harness_tools.COMMAND_CHARS
 # the cut a Bash command was stored at before 2026-11-15: the rows written then are at most
 # this long. History, never changed (command_may_be_cut reads it).
 COMMAND_CHARS_BEFORE = 120
-# what a reader is SHOWN of a Bash command (last_activity, last_tool and the progress lines,
-# job_log's tool list, the monitor's tool_call_log): today's form, kept when the store grew
-TOOL_DISPLAY_CHARS = 120
 
 
 def command_may_be_cut(text: str) -> bool:
@@ -39,21 +41,6 @@ def command_may_be_cut(text: str) -> bool:
     longer. Its cost: a command written later that is exactly 120 characters long reads as
     possibly cut too."""
     return len(text) == COMMAND_CHARS_BEFORE or len(text) >= COMMAND_CHARS
-
-
-def display_input(tool: str | None, text: str | None, harness: str | None = None) -> str | None:
-    """A stored input as a reader is shown it: a shell command's first TOOL_DISPLAY_CHARS,
-    any other tool's input as stored (its path, or its JSON already cut at TOOL_INPUT_CHARS).
-    ``harness`` names the vocabulary the tool name is read in (None: Claude Code's)."""
-    shell = harness_tools.vocabulary(harness).kind(tool) == "shell"
-    return text[:TOOL_DISPLAY_CHARS] if shell and text is not None else text
-
-
-def activity_line(tool: str, text: str | None, harness: str | None = None) -> str:
-    """``"<tool>: <shown input>"``, or just the tool when there is no input: the one shape of
-    last_tool and of the runner's last_activity, so job_status's two fields read alike."""
-    shown = display_input(tool, text, harness)
-    return f"{tool}: {shown}" if shown is not None else tool
 
 
 # the "look it up" default of the readers below: a caller holding the job's row passes its
@@ -72,41 +59,6 @@ def harness_of(conn: sqlite3.Connection | None, job_id: str) -> str | None:
         return None
     row = conn.execute("SELECT harness FROM jobs WHERE id = ?", (job_id,)).fetchone()
     return row[0] if row is not None else None
-
-
-# A session whose result has arrived while background tasks it started are still alive (the
-# 2026-11-15 incident): the harness waits for them and takes another turn, so the job is not
-# over. The most tasks a line names by description (the rest are counted), each description's
-# shown cut, and the prefix every held-open line starts with (held_open reads it back).
-TASKS_NAMED = 3
-TASK_DESCRIPTION_CHARS = 80
-HELD_OPEN_PREFIX = "result reported; "
-
-
-def background_tasks_named(descriptions: list[str]) -> str:
-    """``"1 background task: <d>"``, ``"2 background tasks: <a>; <b>"``, past TASKS_NAMED
-    ``"...; <c> and 2 more"``: the naming the held-open activity line and the runner's
-    timeout error share. Each description is one line, cut to TASK_DESCRIPTION_CHARS."""
-    n = len(descriptions)
-    shown = "; ".join(" ".join(d.split())[:TASK_DESCRIPTION_CHARS] or "(no description)"
-                      for d in descriptions[:TASKS_NAMED])
-    more = f" and {n - TASKS_NAMED} more" if n > TASKS_NAMED else ""
-    return f"{n} background task{'s' if n != 1 else ''}: {shown}{more}"
-
-
-def held_open_line(descriptions: list[str]) -> str:
-    """The runner's last_activity while a reported result waits on background tasks: one line
-    a coordinator reads in job_status, the progress line and the status line. With none left
-    (the last one ended; the harness takes its turn with the outcome next) it says that."""
-    if descriptions:
-        return f"{HELD_OPEN_PREFIX}waiting on {background_tasks_named(descriptions)}"
-    return f"{HELD_OPEN_PREFIX}its background tasks ended"
-
-
-def held_open(last_activity: str | None) -> bool:
-    """The activity text is a held_open_line: the progress lines show it in place of the last
-    tool (the last tool is what started the task, not what the job is doing)."""
-    return bool(last_activity) and last_activity.startswith(HELD_OPEN_PREFIX)
 
 
 def progress_activity(last_activity: str | None, last_tool: str | None) -> str | None:

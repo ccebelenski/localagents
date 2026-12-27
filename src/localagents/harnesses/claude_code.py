@@ -29,9 +29,9 @@ from claude_agent_sdk import (
     query,
 )
 
-# the write rule's list is the read rule's (files_touched); the stored cuts and the shown form
-# are derive's too (classify_call and feedback read the cut back, last_tool shows the line)
-from ..derive import activity_line, background_tasks_named, held_open, held_open_line
+# the line shapes this session writes (lines.py, story 7.8a): the shown form is the one
+# derive.last_tool shows (its write rule is the vocabulary's, Epic 6.5, harnesses/tools.py)
+from .lines import activity_line, background_tasks_named, held_open, held_open_line
 from .claude_code_tools import VOCABULARY
 from ..jobs import Job
 from . import SessionSpec
@@ -224,7 +224,7 @@ def _apply_message(job: Job, m: Any) -> None:
                 # without a path NULL, any other input's JSON at TOOL_INPUT_CHARS
                 input_text = VOCABULARY.stored_input(b.name, b.input)
                 # last_activity shows the row's text as derive.last_tool shows it (one shape,
-                # derive.activity_line: a Bash command's first TOOL_DISPLAY_CHARS): job_status
+                # lines.activity_line: a Bash command's first TOOL_DISPLAY_CHARS): job_status
                 # and the progress line read it, so a Bash call says "Bash: uv run pytest -q",
                 # never the JSON around the command (review of 1.8)
                 job.last_activity = activity_line(b.name, input_text, NAME)

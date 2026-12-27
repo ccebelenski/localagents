@@ -12,10 +12,12 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .derive import DIFF_FILES_MAX, background_tasks_named
+from .derive import DIFF_FILES_MAX
 from . import harnesses
 from .harnesses import SessionSpec
-from .jobs import Job, state_dir
+from .harnesses.lines import background_tasks_named
+from .jobs import Job
+from .paths import state_dir
 from .registry import Resolution, backend_kind, fetch_metrics, metrics_delta
 from .router import feedback
 

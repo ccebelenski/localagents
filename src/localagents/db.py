@@ -1,8 +1,9 @@
 """The localagents SQLite database: one file shared by every MCP server process on the machine.
 
 Schema and write rules: ``docs/superpowers/specs/2026-10-29-mcp-sqlite-schema.md``. Standard
-library only, because ``localagents statusline`` will read this on every status-bar refresh
-(story 1.5a) and must not pull in the server stack (see ``localagents/__init__.py``).
+library only (the one package import, ``paths``, is itself standard library only), because
+``localagents statusline`` will read this on every status-bar refresh (story 1.5a) and must not
+pull in the server stack (see ``localagents/__init__.py``).
 
 The monitor's tables (``probes``, ``probe_counters``, ``probe_hardware``, ``endpoint_events``,
 ``host_probes``; schema version 3, extended by version 4 — ``probes.state`` and the
@@ -37,47 +38,13 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable, Iterator
 
+from .paths import state_dir  # re-exported: db.state_dir is the long-standing name (7.8a moved it to paths)
 
 BUSY_TIMEOUT_MS = 5000
 
 
 class SchemaError(RuntimeError):
     """The file's schema version is one this code cannot open."""
-
-
-# story 1.15 (the 2026-10-30 22:44 incident: a lane's worktree code migrated the REAL database and
-# renamed 78 real job directories — the conftests' redirect is a convention a subprocess can drop):
-# the file this package runs from. A checkout under a `worktrees` directory — a lane's
-# `~/.local/state/localagents/worktrees/<repo>/<id>` or an Agent's `.claude/worktrees/agent-*` —
-# never opens the default state directory; it must be redirected. The operator's install (the main
-# checkout, or a wheel) has no such component and is unaffected. Module-level so a test can point it.
-PACKAGE_FILE = Path(__file__).resolve()
-WORKTREE_MARK = "worktrees"
-
-
-def _running_from_a_worktree() -> bool:
-    return WORKTREE_MARK in PACKAGE_FILE.parts
-
-
-def state_dir() -> Path:
-    """``$XDG_STATE_HOME/localagents`` (or ``~/.local/state/localagents``), created on first use.
-    Lives here because both the database's own path and the job directories derive from it, and
-    a version-9 migration step (``_v9``) needs it too; ``jobs.state_dir`` re-exports the name.
-    Story 1.15: with no ``XDG_STATE_HOME`` set, a package running from a worktree checkout refuses
-    rather than touch the real state directory — the one database and the real job directories
-    belong to the operator's install alone."""
-    base = os.environ.get("XDG_STATE_HOME")
-    if not base:
-        if _running_from_a_worktree():
-            raise RuntimeError(
-                "refusing to use the default state directory from a worktree checkout "
-                f"({PACKAGE_FILE}): a lane never opens the real database or job directories — "
-                "set XDG_STATE_HOME (and LOCALAGENTS_DB) to a directory of its own"
-            )
-        base = str(Path.home() / ".local" / "state")
-    d = Path(base) / "localagents"
-    d.mkdir(parents=True, exist_ok=True)
-    return d
 
 
 def db_path() -> Path:

@@ -16,7 +16,7 @@ from typing import Any, Callable
 
 from ..jobs import JobStore
 from ..router import dispatch
-from . import grant
+from . import grant, observe
 from .core import foreign_or_unknown
 
 
@@ -33,7 +33,8 @@ async def wait_turn(store: JobStore, job_id: str, shim_of: Callable[[], Any] | N
     the resolution the wake admitted (``job._resolution``, set just before), so a diverted job
     gets the grant of the admission its session runs on. On both granted paths the grant is
     built BEFORE ``_turn = "granted"`` is written: building must not be able to leave a job
-    granted with no answer. A call for a job whose turn is not ``pending`` is refused and
+    granted with no answer. Both install the job's request observer where they build (story
+    7.8a, hub/observe.py): a granted turn is a session that will make requests. A call for a job whose turn is not ``pending`` is refused and
     changes nothing (a job dropped between ``submit`` and this call is that case: the settle
     wrote ``ended``). A cancelled call ends the turn inside ``admit_or_wait`` as before it did;
     an error out of the loop outside the wake the loop already retries drops the job with the
@@ -52,6 +53,7 @@ async def wait_turn(store: JobStore, job_id: str, shim_of: Callable[[], Any] | N
                 "message": f"job {job_id} has no turn to wait for (its turn is {job._turn})"}
     if job._admitted.is_set():
         g = grant.build(job, shim_of().base_url_for(job_id))
+        observe.install(job)  # the job's request observer goes on the record with the grant (7.8a)
         job._turn = "granted"
         return {"turn": "granted", "grant": g}
     job._turn = "waiting"
@@ -72,6 +74,7 @@ async def wait_turn(store: JobStore, job_id: str, shim_of: Callable[[], Any] | N
         return {"turn": "ended"}
     job._resolution = res
     g = grant.build(job, shim_of().base_url_for(job_id))
+    observe.install(job)  # the job's request observer goes on the record with the grant (7.8a)
     job._turn = "granted"
     return {"turn": "granted", "grant": g}
 

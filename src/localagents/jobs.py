@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from . import db, derive
-from .db import state_dir  # re-exported: jobs.state_dir is the long-standing import (3.10f-1)
+from .paths import state_dir  # re-exported: jobs.state_dir is the long-standing import (3.10f-1; 7.8a moved the definition to paths)
 from .hub import live  # server liveness: the window and the rules, story 7.1
 
 
@@ -227,8 +227,9 @@ class Job:
     # the job's asyncio task left the record with story 7.7b (spec point 15): the front
     # keeps its tasks in server._tasks, keyed by job id, and the queue handover the waits
     # used to read the task for is the _turn field below
-    # Epic 6.6: a harness's view of each request the shim relays for this job, ``(path, body)``
-    # after the API version prepared it (6.7: OpenCode's compactions); set by the harness's run
+    # Epic 6.6: a view of each request the shim relays for this job, ``(path, body)`` after the
+    # API version prepared it (6.7: OpenCode's compactions); the hub's observer, installed at
+    # the turn's grant (hub/observe.py, 7.8a)
     _on_request: Callable[[str, dict[str, Any]], None] | None = field(default=None, repr=False)
     # router 12: set once the job's queue entry is admitted (the blocking wait's clock starts
     # there, design §7 "Accepted"); the routing context a queued routed job's wakes re-apply;

@@ -7,8 +7,8 @@ session), streams the response back, and records every forwarded request in the 
 (``/v1/messages``, Claude Code's) and shim_openai.py (``/v1/chat/completions``, OpenCode's); the
 wire they share in shim_wire.py. A request matching neither is relayed as it is, with no usage.
 The backend-facing levers (thinking, effort, sampling) are written into either API's body here;
-a job's ``on_request`` hook (a harness's, Epic 6.7) sees each parsed request body before it is
-sent.
+the hub's request observer (Epic 6.7, hub/observe.py — installed at the turn's grant since
+7.8a) sees each parsed request body before it is sent, until the job is done.
 """
 
 from __future__ import annotations
@@ -146,9 +146,11 @@ class Shim:
             applied = _apply_levers(body, job.levers, messages_api=api is shim_anthropic)
             if applied:
                 note["levers_applied"] = applied
-            hook = job._on_request
+            # the observer ends with the job (7.8a): a request that arrives after its job ended
+            # counts nothing, as the harness's removal of the hook at its process's end did
+            hook = job._on_request if not job.done else None
             if hook is not None:
-                # a harness's view of the request (Epic 6.7: OpenCode's compactions); never fails it
+                # the hub's view of the request (Epic 6.7: OpenCode's compactions); never fails it
                 try:
                     hook(path, body)
                 except Exception as e:  # noqa: BLE001

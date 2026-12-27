@@ -19,7 +19,8 @@ from pydantic import Field
 from . import clients, harnesses, jobs
 from .clients import GUIDANCE  # the text's home is clients/ (story 7.7a); the refusals carry it
 from . import sampling as sampler
-from .jobs import Job, JobStore, prune, state_dir
+from .jobs import Job, JobStore, prune
+from .paths import state_dir
 from .registry import Registry, config_path
 # the brief's pointer read moved to the front in story 7.7a: the hub never touches the file
 # system with a cwd, so resolve_brief (and its refusal dict) are called here, for every job
