@@ -10,12 +10,13 @@ import shutil
 import subprocess
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .derive import DIFF_FILES_MAX
 from . import harnesses
 from .harnesses import SessionSpec
 from .harnesses.lines import background_tasks_named
+from .harnesses.session import Session
 from .jobs import Job
 from .paths import state_dir
 from .registry import Resolution, backend_kind, fetch_metrics, metrics_delta
@@ -330,6 +331,11 @@ async def run_job(
     # the facts of the resolution the job was admitted on (hub/grant.py, spec design
     # review 1); nothing in here reads the config.
     res: Resolution,
+    # report: the hub's `report` act for this job (story 7.8b, spec design review 17). The
+    # harness works on a Session, not on the live record, and every write it makes goes
+    # through here; this runner keeps the Job for the start, the clock, the worktree and the
+    # whole ending until 7.9 moves those too.
+    report: Callable[[list[dict[str, Any]]], None],
 ) -> None:
     spec = SessionSpec.from_grant(grant)
     background = grant["policy"]["background"]
@@ -379,8 +385,22 @@ async def run_job(
         job._session_timeout_s = float(session_timeout)
         job._session_deadline = time.monotonic() + session_timeout
         # Epic 6.3: the session itself is the harness's (harnesses/); everything around it
-        # (the worktree, the clock, the status, the finish) is every harness's
-        await asyncio.wait_for(harness.run(job, spec), timeout=session_timeout)
+        # (the worktree, the clock, the status, the finish) is every harness's. Story 7.8b:
+        # the harness sees a Session built from the grant, not the live record; the run
+        # directory comes from here because the worktree step above may have moved it.
+        session = Session.from_grant(grant, run_cwd=job.run_cwd, report=report)
+        try:
+            await asyncio.wait_for(harness.run(session, spec), timeout=session_timeout)
+        finally:
+            # the one flush without a write (spec design review 17): what the harness
+            # assigned without a changed() (OpenCode's finish, above all) must be on the
+            # live record before the next line reads job.error and before the except
+            # clauses below read it and _ended_after_result reads _result_at and _tasks.
+            # Guarded: a failed flush is a transcript line, never a second failure.
+            try:
+                session.flush()
+            except Exception as e:  # noqa: BLE001
+                job._log_safe(f"[flush-error] {type(e).__name__}: {e}")
         job.status = "failed" if job.error else "succeeded"
         if job.status == "succeeded" and job.result is None:
             job.error = "session ended without a result message"

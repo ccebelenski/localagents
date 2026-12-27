@@ -125,10 +125,12 @@ def _fake_run_job(**writes):
     """A run_job that writes what a real Bash+date run would: one 200 request row, one Bash
     tool-call row with a result, status succeeded (and optionally a date line in the transcript).
     Records the grant real_job passed so the call shape is pinned (7.7c: the run's settings
-    arrive as the grant, resolved through the hub's own builders in real_job)."""
+    arrive as the grant, resolved through the hub's own builders in real_job). The ``report``
+    the smoke now passes (7.8b) is taken and unused: this fake stands for the whole runner,
+    writes land on the job directly."""
     seen = {}
 
-    async def fake(job, grant, *, res):
+    async def fake(job, grant, *, res, report):
         seen.update(grant)
         seen["args"] = (job.id, res.served_model, res.endpoint.name)
         if writes.get("request", True):
@@ -205,9 +207,9 @@ def test_transcript_date_check_ignores_the_runner_own_lines(monkeypatch, tmp_pat
     store = jobs.JobStore()
     fake, _ = _fake_run_job(transcript=False)
 
-    async def with_start_line_only(job, grant, *, res):
+    async def with_start_line_only(job, grant, *, res, report):
         job.log_text("[start] endpoint=ep via shim http://127.0.0.1:1/job/x cwd=/state/worktrees/20261029-130838-4304e120")
-        await fake(job, grant, res=res)
+        await fake(job, grant, res=res, report=report)
 
     monkeypatch.setattr(smoke, "run_job", with_start_line_only)
     checks = asyncio.run(smoke.real_job(reg, store, _FakeShim(), "ep", "served-model", 180))
@@ -236,11 +238,11 @@ def test_real_job_heartbeats_the_server_row_while_the_job_runs(monkeypatch, tmp_
     fake, _ = _fake_run_job()
     stamps: dict[str, float] = {}
 
-    async def slow(job, grant, *, res):
+    async def slow(job, grant, *, res, report):
         stamps["start"] = _server_row(store)["updated"]
         await asyncio.sleep(0.3)  # the delay the heartbeat must beat through
         stamps["during"] = _server_row(store)["updated"]
-        await fake(job, grant, res=res)
+        await fake(job, grant, res=res, report=report)
 
     monkeypatch.setattr(smoke, "run_job", slow)
 

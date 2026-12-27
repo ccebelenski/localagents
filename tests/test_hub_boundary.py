@@ -38,11 +38,12 @@ FORBIDDEN = ("sqlite3", "localagents.db", "localagents.derive", "localagents.job
 KNOWN: dict[str, set[str]] = {
     # story 7.7c: the grant reached the harnesses (SessionSpec.from_grant), so their imports of
     # the config went: harnesses/__init__.py violates nothing now and left the list, and
-    # claude_code.py and opencode.py keep only what the session itself still reads
+    # claude_code.py and opencode.py kept only what the session itself still reads
     # story 7.8a: the line shapes moved to harnesses/lines.py (this side's own), so the two
     # harnesses' import of the readers' module went with them
-    "harnesses/claude_code.py": {"localagents.jobs"},
-    "harnesses/opencode.py": {"localagents.jobs"},
+    # story 7.8b: the harnesses work on a Session (harnesses/session.py, standard library
+    # only) and report through the hub, so their import of localagents.jobs went too and both
+    # entries left the list
     "runner.py": {"localagents.derive", "localagents.jobs", "localagents.registry",
                   "localagents.router.feedback"},
     # story 7.7b: the queue handover moved behind the hub (wait_turn, cancel, turn_over), so
@@ -285,6 +286,29 @@ def test_job_log_act_own_job_another_processs_job_unknown_id_bad_argument(hub_st
     assert out["error"] == "unknown_job" and "nosuchid" in out["message"]
 
     assert asyncio.run(hub.job_log(mine.id, tail_lines=-1))["error"] == "bad_argument"
+
+
+def test_report_act_lands_on_the_live_record_and_the_rows(hub_store):
+    """Story 7.8b: the act's own call, through the data-only wrapper — the event list
+    round-trips as plain data and lands where the ``Job`` methods put it (the kinds, the
+    refusals and the copies are pinned in tests/test_hub_report.py)."""
+    hub = core.Hub(lambda: hub_store)
+    mine = _new_job(hub_store)
+    hub.report(mine.id, [
+        {"kind": "log", "text": "[assistant] through the act"},
+        {"kind": "tool_call", "t": 1.0, "tool": "Bash", "tool_use_id": "tu-1", "input": "date"},
+        {"kind": "tool_result", "tool_use_id": "tu-1", "t": 2.0, "is_error": False},
+        {"kind": "state", "write": True, "fields": {"num_turns": 2, "session_id": "s-9"}},
+    ])
+    out = asyncio.run(hub.job_log(mine.id, tools=1))
+    assert "through the act" in out["transcript"]
+    assert [r["tool"] for r in out["tool_calls"]] == ["Bash"]
+    assert (mine.num_turns, mine.session_id) == (2, "s-9")
+    row = hub_store.conn.execute("SELECT num_turns, session_id FROM jobs WHERE id = ?",
+                                 (mine.id,)).fetchone()
+    assert (row["num_turns"], row["session_id"]) == (2, "s-9")
+    with pytest.raises(KeyError, match="unknown job"):  # the store's own answer, not a reply
+        hub.report("nosuchid", [{"kind": "log", "text": "x"}])
 
 
 def test_no_hub_module_imports_the_front():

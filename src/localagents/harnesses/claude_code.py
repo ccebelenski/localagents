@@ -33,7 +33,7 @@ from claude_agent_sdk import (
 # derive.last_tool shows (its write rule is the vocabulary's, Epic 6.5, harnesses/tools.py)
 from .lines import activity_line, background_tasks_named, held_open, held_open_line
 from .claude_code_tools import VOCABULARY
-from ..jobs import Job
+from .session import Session
 from . import SessionSpec
 
 NAME = "claude-code"
@@ -95,10 +95,11 @@ def build_env(spec: SessionSpec) -> dict[str, str]:
     return env
 
 
-async def run(job: Job, spec: SessionSpec) -> None:
+async def run(session: Session, spec: SessionSpec) -> None:
     """Run the job's session to its end: the SDK's ``query`` with the options below, every
-    message applied to the job as it arrives. The caller (runner.run_job) owns the clock, the
-    status and the finish; this raises what the SDK raises."""
+    message applied to the session as it arrives (7.8b: a ``Session``, not the hub's live
+    record; its writes reach the record through the ``report`` act). The caller
+    (runner.run_job) owns the clock, the status and the finish; this raises what the SDK raises."""
     # Epic 6.8: the settings, read once at submit (hub/grant.py over harnesses/policy.py) in the
     # vocabulary Claude Code takes as it is (6.8); this module adds only what is its own (the
     # foreground rule, the env, the preset)
@@ -118,7 +119,7 @@ async def run(job: Job, spec: SessionSpec) -> None:
     opts = ClaudeAgentOptions(
         model=spec.served_model,
         env=build_env(spec),
-        cwd=job.run_cwd,
+        cwd=session.run_cwd,
         permission_mode=pol.permission_mode,  # type: ignore[arg-type]
         allowed_tools=list(pol.allowed_tools),
         disallowed_tools=disallowed,
@@ -128,14 +129,14 @@ async def run(job: Job, spec: SessionSpec) -> None:
         setting_sources=list(pol.setting_sources),  # type: ignore[arg-type]
         system_prompt={"type": "preset", "preset": "claude_code", **({"append": append} if append else {})},
         resume=spec.resume_session,
-        stderr=lambda line: job.log_text(f"[stderr] {line}"),
+        stderr=lambda line: session.log_text(f"[stderr] {line}"),
         mcp_servers=pol.mcp_servers,
         **levers,
         # None keeps the SDK's own default (the server's MCP config not filtered out)
         **({} if pol.strict_mcp_config is None else {"strict_mcp_config": pol.strict_mcp_config}),
     )
-    async for m in query(prompt=job.task, options=opts):
-        _handle_message(job, m)
+    async for m in query(prompt=session.task, options=opts):
+        _handle_message(session, m)
 
 
 # ---------------- message handling ----------------
@@ -148,24 +149,24 @@ def _msg_to_dict(m: Any) -> dict[str, Any]:
     return {"type": type(m).__name__, "repr": repr(m)}
 
 
-def _handle_message(job: Job, m: Any) -> None:
-    _apply_message(job, m)
-    job.changed()
+def _handle_message(session: Session, m: Any) -> None:
+    _apply_message(session, m)
+    session.changed()
 
 
-def _session_goes_on(job: Job) -> None:
+def _session_goes_on(session: Session) -> None:
     """A message that means more work after a ResultMessage (the harness re-invoking the
     session with a background task's outcome: its [init], an assistant turn): the session is
     not over. Read for every SDK version, task messages or not."""
-    job._after_result = False
-    job._session_over = False
-    if held_open(job.last_activity):
+    session._after_result = False
+    session._session_over = False
+    if held_open(session.last_activity):
         # the held-open line is no longer true and the progress lines would keep showing it;
         # the turn's own messages replace this one as they come
-        job.last_activity = "re-invoked after its result"
+        session.last_activity = "re-invoked after its result"
 
 
-def _track_task(job: Job, m: SystemMessage) -> None:
+def _track_task(session: Session, m: SystemMessage) -> None:
     """The SDK's task lifecycle, read from the raw payload (``m.data``, which the SDK keeps on
     its typed Task*Message subclasses too, so an SDK that emits only a plain SystemMessage is
     read the same way): ``task_started`` adds the task, a terminal status on ``task_notification``
@@ -177,9 +178,9 @@ def _track_task(job: Job, m: SystemMessage) -> None:
     data = m.data or {}
     tid = str(data.get("task_id") or "")
     if m.subtype == "task_started":
-        job._tasks[tid] = str(data.get("description") or "")
-        job._session_over = False
-        job.log_text(f"[task] started {tid} ({data.get('task_type') or '?'}): {job._tasks[tid][:200]}")
+        session.task_set(tid, str(data.get("description") or ""))
+        session._session_over = False
+        session.log_text(f"[task] started {tid} ({data.get('task_type') or '?'}): {session._tasks[tid][:200]}")
         return
     patch = data.get("patch") if isinstance(data.get("patch"), dict) else {}
     if m.subtype == "task_notification":
@@ -187,38 +188,38 @@ def _track_task(job: Job, m: SystemMessage) -> None:
     else:  # task_updated
         status, summary = patch.get("status"), patch.get("error")
         if status not in TERMINAL_TASK_STATUSES:
-            if tid in job._tasks and isinstance(patch.get("description"), str):
-                job._tasks[tid] = patch["description"]
+            if tid in session._tasks and isinstance(patch.get("description"), str):
+                session.task_set(tid, patch["description"])
             return
-        if tid not in job._tasks:
+        if tid not in session._tasks:
             return  # its notification already ended it (or its start was never seen): no second line
-    job._tasks.pop(tid, None)
-    job.log_text(f"[task] {status or 'ended'} {tid}" + (f": {str(summary)[:200]}" if summary else ""))
-    if job._after_result:
-        job.last_activity = held_open_line(list(job._tasks.values()))
+    session.task_end(tid)
+    session.log_text(f"[task] {status or 'ended'} {tid}" + (f": {str(summary)[:200]}" if summary else ""))
+    if session._after_result:
+        session.last_activity = held_open_line(list(session._tasks.values()))
 
 
-def _apply_message(job: Job, m: Any) -> None:
-    job.log_event(_msg_to_dict(m))
+def _apply_message(session: Session, m: Any) -> None:
+    session.log_event(_msg_to_dict(m))
     if isinstance(m, AssistantMessage):
-        _session_goes_on(job)
+        _session_goes_on(session)
         # 3.7h: the live turn count. One AssistantMessage is one turn, so a running job's
         # num_turns moves while it runs and the Recent jobs log can show it (the column used
         # to read 0 until the job's end). The ResultMessage below still overwrites this with
         # the harness's own count: that one is the record, this is only ever the live view.
-        job.num_turns += 1
+        session.num_turns += 1
         for b in m.content:
             if isinstance(b, TextBlock) and b.text.strip():
-                job.log_text(f"[assistant] {b.text}")
-                job.last_activity = b.text.strip()[:200]
+                session.log_text(f"[assistant] {b.text}")
+                session.last_activity = b.text.strip()[:200]
             elif isinstance(b, ThinkingBlock):
                 # the length the block really had travels with the excerpt: the transcript
                 # holds only its first 500 chars, and the facts probe measures thinking by
                 # the number, not by the tail (router M4).
-                job.log_text(f"[thinking] ({len(b.thinking)} chars) {b.thinking[:500]}")
+                session.log_text(f"[thinking] ({len(b.thinking)} chars) {b.thinking[:500]}")
             elif isinstance(b, ToolUseBlock):
                 short = json.dumps(b.input, default=str)
-                job.log_text(f"[tool] {b.name} {short[:400]}")
+                session.log_text(f"[tool] {b.name} {short[:400]}")
                 # the write rule is the shared vocabulary's (Epic 6.5, harnesses/tools.py): a Bash
                 # command whole up to COMMAND_CHARS, a path-shaped tool's path, an edit tool
                 # without a path NULL, any other input's JSON at TOOL_INPUT_CHARS
@@ -227,49 +228,49 @@ def _apply_message(job: Job, m: Any) -> None:
                 # lines.activity_line: a Bash command's first TOOL_DISPLAY_CHARS): job_status
                 # and the progress line read it, so a Bash call says "Bash: uv run pytest -q",
                 # never the JSON around the command (review of 1.8)
-                job.last_activity = activity_line(b.name, input_text, NAME)
-                job.record_tool_call(time.time(), b.name, b.id, input_text)
+                session.last_activity = activity_line(b.name, input_text, NAME)
+                session.record_tool_call(time.time(), b.name, b.id, input_text)
     elif isinstance(m, UserMessage):
         content = m.content
         if isinstance(content, list):
             for b in content:
                 if isinstance(b, ToolResultBlock):
                     txt = b.content if isinstance(b.content, str) else json.dumps(b.content, default=str)
-                    job.log_text(f"[result{' ERROR' if b.is_error else ''}] {str(txt)[:300]}")
-                    job.record_tool_result(b.tool_use_id, time.time(), b.is_error)
+                    session.log_text(f"[result{' ERROR' if b.is_error else ''}] {str(txt)[:300]}")
+                    session.record_tool_result(b.tool_use_id, time.time(), b.is_error)
     elif isinstance(m, SystemMessage):
         if m.subtype in ("task_started", "task_notification", "task_updated"):
-            _track_task(job, m)
+            _track_task(session, m)
         elif m.subtype == "init":
-            _session_goes_on(job)
-            job.session_id = m.data.get("session_id") or job.session_id
-            job.log_text(f"[init] session={job.session_id} model={m.data.get('model')} cwd={m.data.get('cwd')}")
+            _session_goes_on(session)
+            session.session_id = m.data.get("session_id") or session.session_id
+            session.log_text(f"[init] session={session.session_id} model={m.data.get('model')} cwd={m.data.get('cwd')}")
         elif m.subtype == "compact_boundary":
             # A trailing indicator of a context-tuning problem (story 1.11): the harness's
             # compact_boundary message carries compact_metadata = {trigger: manual|auto,
             # pre_tokens, ...} (verified against the claude_agent_sdk's bundled CLI)
             meta = m.data.get("compact_metadata") or {}
-            job.compactions += 1
+            session.compactions += 1
             pre_tokens = meta.get("pre_tokens")
-            job.log_text(
-                f"[compact] #{job.compactions} trigger={meta.get('trigger') or '?'}"
+            session.log_text(
+                f"[compact] #{session.compactions} trigger={meta.get('trigger') or '?'}"
                 f" pre_tokens={pre_tokens if pre_tokens is not None else '?'}"
             )
     elif isinstance(m, ResultMessage):
         # usage is not stored: it is the sum of the request rows (story 1.5b)
-        job.session_id = m.session_id or job.session_id
+        session.session_id = m.session_id or session.session_id
         # reconciliation (3.7h): the harness's count wins over the per-message increment —
         # they count the same turns from two sides and may disagree on the boundaries
-        job.num_turns = m.num_turns
+        session.num_turns = m.num_turns
         # the record follows the LATEST result (a session re-invoked by a background task's
         # outcome reports again, and its real answer is the last one): its error too
-        job.result = m.result
-        job.error = f"{m.subtype}: {m.result or ''}".strip() if m.is_error or m.subtype != "success" else None
-        job._after_result, job._result_at = True, time.time()
+        session.result = m.result
+        session.error = f"{m.subtype}: {m.result or ''}".strip() if m.is_error or m.subtype != "success" else None
+        session._after_result, session._result_at = True, time.time()
         # over only with no background task alive: the harness waits for those and takes
         # another turn with their outcome (jobs.held_at_cap reads this)
-        job._session_over = not job._tasks
-        if job._tasks:
-            job.last_activity = held_open_line(list(job._tasks.values()))
-        job.log_text(f"[done] subtype={m.subtype} turns={m.num_turns} duration={m.duration_ms}ms"
-                     + (f"; held open by {background_tasks_named(list(job._tasks.values()))}" if job._tasks else ""))
+        session._session_over = not session._tasks
+        if session._tasks:
+            session.last_activity = held_open_line(list(session._tasks.values()))
+        session.log_text(f"[done] subtype={m.subtype} turns={m.num_turns} duration={m.duration_ms}ms"
+                         + (f"; held open by {background_tasks_named(list(session._tasks.values()))}" if session._tasks else ""))

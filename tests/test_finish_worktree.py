@@ -189,6 +189,7 @@ def test_a_hung_git_lets_the_job_settle(repo, tmp_path, hanging_git, monkeypatch
     """Through run_job: the finish's git hangs, the job still settles with the tree kept."""
     from localagents.registry import Defaults, Endpoint, Resolution
     from grants import make_grant
+    from sessions import report_to
 
     async def no_metrics(*a, **kw):
         return None
@@ -213,7 +214,8 @@ def test_a_hung_git_lets_the_job_settle(repo, tmp_path, hanging_git, monkeypatch
     async def go():
         await asyncio.wait_for(runner.run_job(
             j, make_grant(Defaults(job_retention_days=0), res, timeout_s=10,
-                          relay_url="http://127.0.0.1:1/job/x"), res=res), 15)
+                          relay_url="http://127.0.0.1:1/job/x"), res=res,
+            report=report_to(j)), 15)
 
     asyncio.run(go())
     assert j._done.is_set() and j.worktree["kept"] is True

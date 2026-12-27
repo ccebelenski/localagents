@@ -53,13 +53,15 @@ def test_the_harness_module_owns_its_session():
 
 
 def test_run_job_hands_the_session_to_the_harness(monkeypatch, tmp_path):
-    """The core calls ``harness.run(job, spec)`` once, inside its clock, with the grant's
-    resolved settings; the status follows what the harness left on the job."""
+    """The core calls ``harness.run(session, spec)`` once, inside its clock, with the grant's
+    resolved settings; the status follows what the harness left behind — since 7.8b the
+    harness writes to a ``Session``, and the result reaches the live record through the
+    runner's flush after the session ends (the write-false state event)."""
     calls = []
 
-    async def fake_run(job, spec):
+    async def fake_run(session, spec):
         calls.append(spec)
-        job.result = "ok"
+        session.result = "ok"
 
     async def nothing(*a, **kw):
         return None
@@ -83,10 +85,11 @@ def test_run_job_hands_the_session_to_the_harness(monkeypatch, tmp_path):
     monkeypatch.setattr(job, "record_transcript", lambda: None)
     monkeypatch.setattr(job, "changed", lambda: None)
     from grants import make_grant
+    from sessions import report_to
     asyncio.run(runner.run_job(
         job, make_grant(defaults, res, permission_mode="plan", max_turns=7, allowed_tools=None,
                         system_prompt_append="x", resume_session=None, timeout_s=5,
-                        relay_url="http://shim"), res=res))
+                        relay_url="http://shim"), res=res, report=report_to(job)))
     assert job.status == "succeeded" and job.result == "ok"
     assert len(calls) == 1
     spec = calls[0]
@@ -94,3 +97,67 @@ def test_run_job_hands_the_session_to_the_harness(monkeypatch, tmp_path):
     assert (spec.policy.permission_mode, spec.policy.max_turns, spec.policy.caller_append,
             spec.policy.background, spec.relay_url) == ("plan", 7, "x", False, "http://shim")
     assert not hasattr(spec, "defaults")  # 7.7c: the spec is grant data, not the config object
+
+
+def _job_with_runner_fakes(monkeypatch, tmp_path):
+    """The plumbing ``test_run_job_hands_the_session_to_the_harness`` sets up around a bare
+    job: no metrics, no feedback, no transcript row. Returns (job, the grant)."""
+    from localagents.jobs import Job
+    from grants import make_grant
+
+    async def nothing(*a, **kw):
+        return None
+
+    monkeypatch.setattr(runner, "fetch_metrics", nothing)
+    monkeypatch.setattr(runner.feedback, "note_start", lambda job: None)
+    monkeypatch.setattr(runner, "_finish", nothing)
+    ep = Endpoint(name="e", base_url="http://e:8080", backend="llama.cpp")
+    res = Resolution(endpoint=ep, served_model="m")
+    job = Job(id="j", task="t", model="m", endpoint="e", base_url=ep.url, cwd=str(tmp_path),
+              run_cwd=str(tmp_path), isolation="none", log_dir=str(tmp_path / "log"))
+    Path(job.log_dir).mkdir()
+    monkeypatch.setattr(job, "record_transcript", lambda: None)
+    return job, make_grant(Defaults(job_retention_days=0), res, timeout_s=5,
+                           relay_url="http://shim"), res
+
+
+def test_the_flush_lands_an_assigned_field_before_the_except_runs(monkeypatch, tmp_path):
+    """Story 7.8b (spec design review 17, "One flush without a write"): a harness that
+    assigns a field and raises WITHOUT a changed() still reaches the live record — the
+    runner's flush runs in the finally, before the except clause and the ending read the
+    record, exactly as the direct write did today."""
+    from sessions import report_to
+
+    async def dying_run(session, spec):
+        session.result = "reported then died"
+        raise RuntimeError("the harness died")
+
+    monkeypatch.setattr(claude_code, "run", dying_run)
+    job, grant, res = _job_with_runner_fakes(monkeypatch, tmp_path)
+    asyncio.run(runner.run_job(job, grant, res=res, report=report_to(job)))
+    assert job.status == "failed" and job.error == "RuntimeError: the harness died"
+    assert job.result == "reported then died"  # on the record while the except ran
+    assert job.done and job.finished_at is not None
+
+
+def test_a_transcript_write_that_fails_inside_the_harness_fails_the_job(monkeypatch, tmp_path):
+    """Story 7.8b (spec design review 17, "Failures as today"): a transcript line now rides
+    a report event to the ``Job`` method, which raises — and the raise reaches the harness
+    and fails the job, as the direct write did. (The transcript path is a directory here:
+    the open fails, as on a broken disk. run_job's own ``[error]`` line rides the same
+    broken write and escapes the runner — its behavior here is today's, unchanged: the job
+    failed and settled before it.)"""
+    from sessions import report_to
+
+    async def logging_run(session, spec):
+        session.log_text("[assistant] this write dies")
+        raise AssertionError("not reached: the log_text above must raise")
+
+    monkeypatch.setattr(claude_code, "run", logging_run)
+    job, grant, res = _job_with_runner_fakes(monkeypatch, tmp_path)
+    (Path(job.log_dir) / "transcript.txt").mkdir()  # the append open fails
+    with pytest.raises(IsADirectoryError):
+        asyncio.run(runner.run_job(job, grant, res=res, report=report_to(job)))
+    assert job.status == "failed"
+    assert job.error.startswith("IsADirectoryError")  # the harness failed with the write error
+    assert job.done and job.finished_at is not None  # and it settled, as it did today

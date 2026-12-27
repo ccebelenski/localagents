@@ -17,6 +17,7 @@ from localagents.hub import submit as hub_submit
 from localagents.registry import Defaults, Endpoint, Registry
 from localagents.harnesses import claude_code
 from grants import make_grant
+from sessions import report_to, session_for
 
 SERVING = {"first": ["default-model"], "second": ["big-model"]}
 
@@ -96,7 +97,7 @@ def test_pass_throughs_reach_the_options(reg, monkeypatch):
     maps thinking onto the SDK's config from there)."""
     seen = {}
 
-    async def record_run(job, grant, *, res):
+    async def record_run(job, grant, *, res, report):
         seen.update(grant["policy"])
 
     monkeypatch.setattr(server, "run_job", record_run)
@@ -184,7 +185,7 @@ def test_run_job_maps_the_levers_onto_the_sdk_options(monkeypatch, tmp_path, thi
     asyncio.run(runner.run_job(
         job, make_grant(Defaults(job_retention_days=0), res, timeout_s=5,
                         relay_url="http://127.0.0.1:1/job/x", thinking=thinking, effort="high"),
-        res=res,
+        res=res, report=report_to(job),
     ))
     assert captured["mcp_servers"] == {}
     if expected is None:  # None leaves the field unset rather than passing None through
@@ -206,7 +207,7 @@ def test_runner_logs_the_thinking_length(tmp_path):
                     backend="llama.cpp", host="local", cwd=str(tmp_path), run_cwd=str(tmp_path),
                     isolation="none")
     thinking = "x" * 700
-    claude_code._apply_message(job, AssistantMessage(
+    claude_code._apply_message(session_for(job), AssistantMessage(
         content=[ThinkingBlock(thinking=thinking, signature="")], model="m"))
     line = (Path(job.log_dir) / "transcript.txt").read_text()
     assert line == f"[thinking] ({len(thinking)} chars) {thinking[:500]}\n"

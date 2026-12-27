@@ -15,6 +15,7 @@ import pytest
 from localagents import db, derive, jobs, server
 from localagents.hub import waits  # story 7.4b: the wait machinery moved behind the hub
 from localagents.harnesses import claude_code
+from sessions import report_to, session_for
 
 
 def _store(monkeypatch, tmp_path):
@@ -167,10 +168,12 @@ def test_compact_boundary_counts_the_compaction(monkeypatch, tmp_path):
     msg = SystemMessage(subtype="compact_boundary", data={
         "compact_metadata": {"trigger": "auto", "pre_tokens": 150000},
     })
-    claude_code._apply_message(job, msg)
-    claude_code._apply_message(job, msg)
+    session = session_for(job)
+    claude_code._apply_message(session, msg)
+    claude_code._apply_message(session, msg)
+    assert session.compactions == 2  # the session's own count between sends
+    session.changed()  # the send of a message's handling: the field lands, and the row follows
     assert job.compactions == 2
-    job.changed()
     assert _row(store, job)["compactions"] == 2
     tail = job.transcript_tail().splitlines()
     assert "[compact] #1 trigger=auto pre_tokens=150000" in tail
@@ -810,6 +813,7 @@ def test_run_job_writes_the_worktree_before_the_first_message(monkeypatch, tmp_p
     asyncio.run(runner.run_job(
         job, make_grant(Defaults(job_retention_days=0), res, timeout_s=5,
                         relay_url="http://127.0.0.1:1/job/x"), res=res,
+        report=report_to(job),
     ))
     assert seen["worktree"] is not None and json.loads(seen["worktree"]) == wt
     assert seen["run_cwd"] == "/wt/sub"
@@ -856,6 +860,7 @@ def test_a_metrics_failure_in_the_finally_cannot_strand_the_job(monkeypatch, tmp
     asyncio.run(runner.run_job(
         job, make_grant(Defaults(job_retention_days=0), res, timeout_s=5,
                         relay_url="http://127.0.0.1:1/job/x"), res=res,
+        report=report_to(job),
     ))
     assert job._done.is_set() and calls["finish_worktree"] == 1
     row = _row(store, job)

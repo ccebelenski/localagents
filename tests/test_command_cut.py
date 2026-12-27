@@ -23,6 +23,7 @@ from localagents import derive, jobs, server
 from localagents.monitor import read
 from localagents.router import feedback
 from localagents.harnesses import claude_code
+from sessions import session_for
 
 FIXTURE = json.loads((Path(__file__).parent / "fixtures" / "bash_reads.json").read_text())
 WHOLE = FIXTURE["whole"]
@@ -44,9 +45,13 @@ def _new(store):
 
 
 def _bash(job, command, uid):
-    """The runner's write path: one Bash ToolUseBlock through claude_code._apply_message."""
-    claude_code._apply_message(job, AssistantMessage(content=[
+    """The runner's write path: one Bash ToolUseBlock through claude_code._apply_message on
+    the job's session, flushed so the state the message assigned reaches the live record the
+    way the harness's ``changed()`` sends it (7.8b); the tool row arrives with the event."""
+    session = session_for(job)
+    claude_code._apply_message(session, AssistantMessage(content=[
         ToolUseBlock(id=uid, name="Bash", input={"command": command, "description": "x"})], model="m"))
+    session.flush()
 
 
 def _stored(store, uid):

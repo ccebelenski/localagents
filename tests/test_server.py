@@ -11,6 +11,7 @@ from localagents.registry import Defaults, Endpoint, Registry
 from localagents.harnesses import claude_code
 from localagents.hub import submit as hub_submit  # 7.7c: the relay port's record lives here now
 from localagents.hub import tick as hub_tick, waits  # story 7.4b: the wait machinery moved
+from sessions import session_for
 # behind the hub; story 7.5: one tick of the sampler's work did too (t/PINS-7.5.md)
 
 SERVING = {"first": ["default-model"], "second": ["big-model"]}
@@ -216,10 +217,12 @@ def test_progress_tail_shows_the_bash_command_the_runner_recorded(reg):
 
     job = _prev_job()
     job.status = "running"
-    claude_code._apply_message(job, AssistantMessage(content=[
+    session = session_for(job)
+    claude_code._apply_message(session, AssistantMessage(content=[
         ToolUseBlock(id="tu-1", name="Bash", input={"command": "uv run pytest -q", "description": "Run tests"}),
     ], model="m"))
-    claude_code._apply_message(job, UserMessage(content=[ToolResultBlock(tool_use_id="tu-1", content="1 failed", is_error=True)]))
+    claude_code._apply_message(session, UserMessage(content=[ToolResultBlock(tool_use_id="tu-1", content="1 failed", is_error=True)]))
+    session.flush()  # 7.8b: the turn the two messages assigned reaches the record the reporter reads
     row = server.store.conn.execute("SELECT input FROM tool_calls WHERE job_id = ?", (job.id,)).fetchone()
     assert row["input"] == "uv run pytest -q"
     ctx = _Ctx()

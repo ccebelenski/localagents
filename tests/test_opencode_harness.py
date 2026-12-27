@@ -23,6 +23,7 @@ from localagents.harnesses import SessionSpec
 from localagents.harnesses import opencode as oc
 from localagents.hub import observe
 from localagents.registry import Defaults, Endpoint, Registry, Resolution
+from sessions import session_for
 
 FIX = Path(__file__).resolve().parent / "fixtures" / "opencode"
 
@@ -44,9 +45,19 @@ def _job(store, cwd="/tmp"):
 
 
 def _feed(job, name, steps=40):
-    r = oc.Reader(job, steps)
+    """Reader per capture, on a session for the job (7.8b: the harness writes to a Session).
+    The real run() sends state after every line; these tests read the record right after
+    finish, so call ``_finish`` — it finishes and flushes, the send the next line would
+    have carried."""
+    r = oc.Reader(session_for(job), steps)
     for line in _events(name):
         r.feed(line)
+    return r
+
+
+def _finish(r, returncode, stderr_tail=""):
+    r.finish(returncode, stderr_tail)
+    r.session.flush()
     return r
 
 
@@ -57,8 +68,7 @@ def _rows(job):
 
 def test_a_captured_job_becomes_the_record(store):
     job = _job(store)
-    r = _feed(job, "strata-tools")
-    r.finish(0, "")
+    r = _finish(_feed(job, "strata-tools"), 0)
     events = [json.loads(x) for x in _events("strata-tools")]
     assert job.session_id == events[0]["sessionID"]
     assert job.num_turns == sum(e["type"] == "step_start" for e in events)
@@ -76,7 +86,7 @@ def test_a_captured_job_becomes_the_record(store):
 
 def test_a_tool_error_is_an_error_row(store):
     job = _job(store)
-    _feed(job, "tool-error").finish(0, "")
+    _finish(_feed(job, "tool-error"), 0)
     rows = _rows(job)
     assert [x["is_error"] for x in rows if x["tool"] == "read"] == [1]
     assert derive.error_count(job._conn, job.id) == 1
@@ -85,7 +95,7 @@ def test_a_tool_error_is_an_error_row(store):
 def test_the_silent_step_cap_is_recorded_as_capped(store):
     """step-cap.jsonl ran with steps: 3; its last step had no tools and ended `stop`, exit 0."""
     job = _job(store)
-    _feed(job, "step-cap", steps=3).finish(0, "")
+    _finish(_feed(job, "step-cap", steps=3), 0)
     assert job.num_turns == 3
     assert job.error and "max_turns" in job.error and "3 steps" in job.error
     assert job.result and "Maximum steps" in job.result  # its own summary, kept
@@ -93,18 +103,18 @@ def test_the_silent_step_cap_is_recorded_as_capped(store):
 
 def test_reasoning_and_retries_and_a_cut_stream(store):
     job = _job(store)
-    _feed(job, "llamacpp-thinking").finish(0, "")
+    _finish(_feed(job, "llamacpp-thinking"), 0)
     assert "[thinking] (" in (Path(job.log_dir) / "transcript.txt").read_text()
     job2 = _job(store)
     r = _feed(job2, "overflow-strata-retry")
     assert r.retries == 3  # the capture ends on three transport retries (its proxy was gone)
-    r.finish(None, "")
+    _finish(r, None)
     assert job2.result is None  # no final step: no result
 
 
 def test_cancel_capture_has_no_result_and_a_nonzero_exit_names_itself(store):
     job = _job(store)
-    _feed(job, "cancel").finish(143, "terminated")
+    _finish(_feed(job, "cancel"), 143, "terminated")
     assert job.result is None and job.error.startswith("opencode exited 143")
 
 
@@ -140,7 +150,8 @@ def test_the_generated_config_and_environment(tmp_path, monkeypatch):
     from localagents.harnesses import opencode_policy
 
     pol = spec.policy
-    cfg = oc.config(job, spec, pol, opencode_policy.translate(pol), ["/x/CLAUDE.md"])
+    session = session_for(job)  # 7.8b: config and environment read the Session
+    cfg = oc.config(session, spec, pol, opencode_policy.translate(pol), ["/x/CLAUDE.md"])
     prov = cfg["providers"]["localagents"]
     assert prov["settings"]["baseURL"] == "http://127.0.0.1:9/job/j/v1" and prov["settings"]["apiKey"] == "local"
     model = prov["models"]["job"]
@@ -155,7 +166,7 @@ def test_the_generated_config_and_environment(tmp_path, monkeypatch):
     # are switched off by plugin, a deny does not reach them (checked live)
     assert {"-opencode.tools", "-opencode.tools.mcp-resources"} <= set(cfg["plugins"])
     assert all(p.startswith("-opencode.") for p in cfg["plugins"])
-    env = oc.environment(job, tmp_path / "cfg")
+    env = oc.environment(session, tmp_path / "cfg")
     assert env["PWD"] == str(tmp_path) and env["XDG_CONFIG_HOME"] == str(tmp_path / "cfg")
     assert env["OPENCODE_DISABLE_CLAUDE_CODE"] == "1"
     assert "OPENCODE" not in env and "OPENCODE_SESSION_ID" not in env
@@ -199,6 +210,7 @@ if mode == "hang":
 for line in open(os.environ["FAKE_OPENCODE_EVENTS"]):
     sys.stdout.write(line)
 sys.stdout.flush()
+sys.exit(int(os.environ.get("FAKE_OPENCODE_EXIT", "0")))  # 7.8b test: a clean stream, a failed exit
 '''
 
 
@@ -257,6 +269,20 @@ def test_a_job_runs_in_opencode_end_to_end(live, tmp_path):
     second = _calls(live)[1]
     i = second["argv"].index("--session")
     assert second["argv"][i + 1] == out["session_id"]
+
+
+def test_the_runners_ending_sees_what_finish_assigns_after_the_last_line(live, monkeypatch):
+    """Story 7.8b (spec design review 17, "One flush without a write"): OpenCode's
+    ``Reader.finish`` assigns the result and the error after the stream's last line, past
+    the last ``changed()``. The runner's flush sends them before the ending reads them, so
+    the record ends exactly as it did when the harness wrote the ``Job`` directly: failed
+    with the exit error, the final step's text kept as the result."""
+    monkeypatch.setenv("FAKE_OPENCODE_EXIT", "7")
+    out = asyncio.run(server.run_agent(task="fix it", model="served-model", harness="opencode",
+                                       wait_s=30))
+    assert out["status"] == "failed", out
+    assert out["error"] == "opencode exited 7"
+    assert out["result"], out  # the finish's result reaches the record through the flush
 
 
 def test_only_what_has_no_equivalent_is_refused(live, tmp_path):

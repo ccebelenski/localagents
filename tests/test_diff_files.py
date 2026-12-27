@@ -271,6 +271,7 @@ def test_run_job_hands_back_the_list_through_every_reader(repo, monkeypatch):
     from localagents import runner, server
     from localagents.registry import Defaults, Endpoint, Resolution
     from grants import make_grant
+    from sessions import report_to
 
     async def no_metrics(*a, **kw):
         return None
@@ -295,7 +296,8 @@ def test_run_job_hands_back_the_list_through_every_reader(repo, monkeypatch):
     async def go():
         task = asyncio.create_task(runner.run_job(
             j, make_grant(Defaults(job_retention_days=0), res, timeout_s=10,
-                          relay_url="http://127.0.0.1:1/job/x"), res=res))
+                          relay_url="http://127.0.0.1:1/job/x"), res=res,
+            report=report_to(j)))
         got = await store.wait(j.id, 30)
         await task
         return got.summary(), await server.job_status(j.id)

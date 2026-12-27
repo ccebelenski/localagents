@@ -2,10 +2,12 @@
 
 runner.run_job owns everything every harness shares — the worktree, the metrics, the session's
 clock, the status, the cancel and the finish — and hands the session itself to the harness:
-``await harness.run(job, spec)`` runs it to its end, applying what it does to the job
-(transcript lines, turns, tool calls and results, the session id, the result or error) through
-the Job's own methods, and raises what its session raises. ``spec`` carries the job's resolved
-settings; a harness translates the ones it has and states the ones it has not (6.8).
+``await harness.run(session, spec)`` runs it to its end, applying what it does (transcript
+lines, turns, tool calls and results, the session id, the result or error) through the
+``Session`` the runner built it on (harnesses/session.py, story 7.8b): the harness never sees
+the hub's live record, and every write reaches it through the ``report`` act. It raises what
+its session raises. ``spec`` carries the job's resolved settings; a harness translates the
+ones it has and states the ones it has not (6.8).
 
 Since 7.7c the spec is the job side's typed view of the grant (hub/grant.py, built by
 ``from_grant``): the config is read once at submit and nothing here reads it — the spec carries

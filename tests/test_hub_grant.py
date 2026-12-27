@@ -28,11 +28,15 @@ def _res(**kw) -> Resolution:
 
 def _job(**over) -> SimpleNamespace:
     """The live record build reads: a session resolved from the real Defaults, a resolution with
-    a keyed endpoint, levers with a sampling entry, a log directory."""
+    a keyed endpoint, levers with a sampling entry, a log directory, and the three facts of the
+    ``job`` entry (7.8b)."""
     over.setdefault("_session", grant.session_settings(Defaults(), timeout_s=30))
     over.setdefault("_resolution", _res())
     over.setdefault("levers", {"sampling": {"temperature": 0.2}})
     over.setdefault("log_dir", "/state/jobs/j1")
+    over.setdefault("id", "j1")
+    over.setdefault("task", "the brief")
+    over.setdefault("log_events", False)
     return SimpleNamespace(**over)
 
 
@@ -114,6 +118,7 @@ def test_build_carries_the_resolution_facts_and_passes_json_dumps():
     assert g["context"] == 131_072 and g["context_source"] == "probe"
     assert g["log_dir"] == "/state/jobs/j1"
     assert g["sampling_label"] == sampling.describe({"temperature": 0.2})
+    assert g["job"] == {"id": "j1", "task": "the brief", "log_events": False}  # 7.8b
     assert g["timeout_s"] == 30  # the session's part rode along
     assert g["policy"]["permission_mode"] == Defaults().permission_mode
     assert json.loads(json.dumps(g)) == g  # JSON types only, end to end

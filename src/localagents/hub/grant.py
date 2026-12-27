@@ -9,8 +9,11 @@ The act stores the result on the live record (``job._session``); nothing else re
 
 ``build`` — that, plus the facts of the resolution the job was *admitted* on (a wake may have
 diverted it between record and turn): the endpoint's name, url and ``env`` map, the served model,
-the context and its source, the relay URL, the job's log directory and the ``[start]`` line's
-sampling label. ``wait_turn`` answers it on both granted paths (hub/turn.py).
+the context and its source, the relay URL, the job's log directory, the ``[start]`` line's
+sampling label, and the ``job`` entry: the three facts of the live record the session reads
+(id, task, ``log_events``) and never sees the object for (story 7.8b — the harness works on a
+``harnesses/session.py`` ``Session`` built from this grant, not on the ``Job``).
+``wait_turn`` answers it on both granted paths (hub/turn.py).
 
 The grant carries JSON types only and NEVER the endpoint's key (``Endpoint.api_key``: the key is
 swapped in by the relay, never handed to the session), and never an ``Endpoint``, ``Resolution``,
@@ -81,4 +84,5 @@ def build(job: Any, relay_url: str) -> dict[str, Any]:
         "served_model": res.served_model,
         "context": res.context,
         "context_source": res.context_source,
+        "job": {"id": job.id, "task": job.task, "log_events": job.log_events},
     }

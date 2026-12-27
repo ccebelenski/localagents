@@ -22,6 +22,7 @@ from claude_agent_sdk._internal.message_parser import parse_message
 from localagents import runner, server
 from localagents.registry import Defaults, Endpoint, Registry
 from localagents.harnesses import claude_code
+from sessions import session_for
 
 SERVING = {"e": ["served-model"]}
 
@@ -321,8 +322,15 @@ def _bare_job():
 
 
 def _feed(job, *msgs):
+    """7.8b: the messages arrive as one harness's, to a ``Session`` (not the live record).
+    The session is the job's, kept on it so a test's later ``_feed`` calls continue the
+    same session — its ``_after_result`` and ``_tasks`` are what the next message reads,
+    exactly as within one running harness."""
+    session = getattr(job, "_test_session", None)
+    if session is None:
+        session = job._test_session = session_for(job)
     for m in msgs:
-        claude_code._handle_message(job, m)
+        claude_code._handle_message(session, m)
     return job
 
 
@@ -488,6 +496,34 @@ def test_the_activity_line_says_what_holds_a_reported_result_open():
     assert job.last_activity == "re-invoked after its result"
     _feed(job, text("All 12 passed."))
     assert job.last_activity == "All 12 passed."
+
+
+def test_the_session_replaces_a_hubs_last_activity_write_by_assigning_its_text_again(live, monkeypatch):
+    """Story 7.8b (spec design review 17, "State is what was assigned"): state events carry
+    what the session assigned, whether or not the value moved. The hub writes
+    ``last_activity`` on the live record between two messages, the way the stall scan does;
+    the session's next assignment of the SAME text must replace it, as the direct write did.
+    A send of only the changed fields would leave the stall notice on the record — the
+    stamped memory, read after the run, is what this pins."""
+
+    def fake_query(prompt, options):
+        async def msgs():
+            job = next(iter(server.store.jobs.values()))
+            yield text("the same words")
+            # the hub's write, between the messages (the stall scan's shape, set by hand)
+            job.last_activity = "stalled: no progress for 300 s"
+            yield text("the same words")
+            yield result("done")
+
+        return msgs()
+
+    monkeypatch.setattr(claude_code, "query", fake_query)
+    out = asyncio.run(server.run_agent(task="t", model="served-model", wait_s=5, timeout_s=5))
+    assert out["status"] == "succeeded", out
+    job = server.store.get(out["id"])
+    assert job.last_activity == "the same words"  # the re-assignment replaced the hub's write
+    row = server.store.conn.execute("SELECT last_activity FROM jobs WHERE id = ?", (out["id"],)).fetchone()
+    assert row["last_activity"] == "the same words"
 
 
 def test_the_line_counts_and_cuts_like_the_error():

@@ -733,6 +733,28 @@ class Hub:
         from . import turn as _turn
         _turn.turn_over(self._store_of(), job_id)
 
+    # ----- report (story 7.8b) -----
+
+    @data_only
+    def report(self, job_id: str, events: list[dict[str, Any]]) -> None:
+        """What a session wrote during its job, in one act (spec "Settled by the design
+        review", 17): a list of typed events — ``log`` (a transcript line), ``event`` (a raw
+        SDK message), ``tool_call`` and ``tool_result`` (the two rows, with the job side's
+        wall-clock time) and ``state`` (the fields the session assigned, under the wire names
+        of ``hub.report.STATE_FIELDS``; ``write`` says whether the row is rewritten as
+        ``Job.changed()`` does) — checked whole, then applied in order through the ``Job``
+        methods that own those writes. In process each call is applied before it returns, so
+        rows, the transcript and every in-process reader see what they saw today, in order.
+
+        A plain call, like the session acts: the runner makes it mid-session on the event
+        loop, and step 2's client may join calls. An unknown job raises the store's
+        ``KeyError``, an unknown kind or field ``ValueError`` — a caller's bug, never a
+        reply. A store failure on a row or a tool call is swallowed into the ``[db-error]``
+        line those methods already write; a failing transcript write raises, as it did at the
+        harness. The act does not look at the job's status. The body is ``report.report``."""
+        from . import report as _report
+        _report.report(self._store_of(), job_id, events)
+
     def live(self, job_id: str) -> Job:
         """THE transitional accessor (spec "Settled by the design review", 10): the hub's live
         record — the ``Job`` object — for a job id this store holds. Not an act: no

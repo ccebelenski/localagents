@@ -237,7 +237,11 @@ async def _queue_then_run(job: Job) -> None:
     turn = await hub.wait_turn(job.id)
     if turn.get("turn") != "granted":
         return
-    await run_job(job, turn["grant"], res=job._resolution)
+    # report (7.8b): the hub's act, aimed at this job — everything the session's harness
+    # writes (transcript lines, tool rows, state) arrives there; the front stays the runner's
+    # caller and never touches the live record's methods itself.
+    await run_job(job, turn["grant"], res=job._resolution,
+                  report=lambda events: hub.report(job.id, events))
 
 
 async def start_job(

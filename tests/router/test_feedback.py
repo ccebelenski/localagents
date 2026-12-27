@@ -23,6 +23,7 @@ from localagents.router import definitions, feedback, scorecard
 from localagents.router.decision import BriefScores
 from localagents.harnesses import claude_code
 from grants import make_grant
+from sessions import report_to
 
 
 # --- helpers ---------------------------------------------------------------------------------
@@ -367,7 +368,7 @@ def test_on_finish_failure_never_fails_the_job(conn, tmp_path, monkeypatch):
                    backend="llama.cpp", host="e")
     asyncio.run(runner.run_job(
         sj, make_grant(Defaults(job_retention_days=0), res, timeout_s=10,
-                       relay_url="http://127.0.0.1:1/job/x"), res=res))
+                       relay_url="http://127.0.0.1:1/job/x"), res=res, report=report_to(sj)))
     assert sj.status == "failed" and sj.error == "session ended without a result message"
     row = store.conn.execute("SELECT status, error FROM jobs WHERE id = ?", (sj.id,)).fetchone()
     assert (row["status"], row["error"]) == ("failed", "session ended without a result message")

@@ -34,7 +34,7 @@ from pathlib import Path
 from typing import Any
 
 from .lines import activity_line
-from ..jobs import Job
+from .session import Session
 from ..paths import state_dir
 from . import SessionSpec, opencode_policy, policy
 from .opencode_tools import VOCABULARY
@@ -63,8 +63,8 @@ def data_dirs() -> tuple[Path, Path]:
     return data, state
 
 
-def config(job: Job, spec: SessionSpec, pol: policy.Policy, t: opencode_policy.Translation,
-           instructions: list[str]) -> dict[str, Any]:
+def config(session: Session, spec: SessionSpec, pol: policy.Policy,
+           t: opencode_policy.Translation, instructions: list[str]) -> dict[str, Any]:
     """The job's whole OpenCode configuration: the provider at the relay, the model's window, the
     translated policy (opencode_policy.py: permissions, plugins switched off, MCP servers) and
     the instruction files. Window and served id come from the job's spec (the grant, 7.7c)."""
@@ -96,7 +96,7 @@ def config(job: Job, spec: SessionSpec, pol: policy.Policy, t: opencode_policy.T
     return cfg
 
 
-def environment(job: Job, config_home: Path) -> dict[str, str]:
+def environment(session: Session, config_home: Path) -> dict[str, str]:
     data, state = data_dirs()
     env = dict(os.environ)
     # the server's own client markers (a server started by OpenCode) must not reach the job
@@ -106,17 +106,17 @@ def environment(job: Job, config_home: Path) -> dict[str, str]:
         "XDG_CONFIG_HOME": str(config_home),
         "XDG_DATA_HOME": str(data),
         "XDG_STATE_HOME": str(state),
-        "PWD": job.run_cwd,  # OpenCode works in $PWD, not the process's directory (6.2)
+        "PWD": session.run_cwd,  # OpenCode works in $PWD, not the process's directory (6.2)
         "OPENCODE_DISABLE_CLAUDE_CODE": "1",
     })
     return env
 
 
 class Reader:
-    """The JSON event stream applied to the job: one ``feed`` per line."""
+    """The JSON event stream applied to the session: one ``feed`` per line."""
 
-    def __init__(self, job: Job, steps: int):
-        self.job = job
+    def __init__(self, session: Session, steps: int):
+        self.session = session
         self.steps = steps
         self.text: str | None = None  # the latest assistant text: the final step's is the result
         self.finished: str | None = None  # the latest step_finish reason
@@ -126,33 +126,33 @@ class Reader:
         line = line.strip()
         if not line:
             return
-        job = self.job
+        session = self.session
         try:
             e = json.loads(line)
         except json.JSONDecodeError:
-            job.log_text(f"[stdout] {line[:300]}")
+            session.log_text(f"[stdout] {line[:300]}")
             return
         if not isinstance(e, dict):
             return
         sid = e.get("sessionID")
-        if isinstance(sid, str) and sid and job.session_id != sid:
-            job.session_id = sid
-            job.log_text(f"[init] session={sid}")
+        if isinstance(sid, str) and sid and session.session_id != sid:
+            session.session_id = sid
+            session.log_text(f"[init] session={sid}")
         kind = e.get("type")
         part = e.get("part") if isinstance(e.get("part"), dict) else {}
         if kind != "retry":
             self.retries = 0
         if kind == "step_start":
-            job.num_turns += 1
+            session.num_turns += 1
         elif kind == "text":
             text = str(part.get("text") or "")
             if text.strip():
                 self.text = text
-                job.log_text(f"[assistant] {text}")
-                job.last_activity = text.strip()[:200]
+                session.log_text(f"[assistant] {text}")
+                session.last_activity = text.strip()[:200]
         elif kind == "reasoning":
             text = str(part.get("text") or "")
-            job.log_text(f"[thinking] ({len(text)} chars) {text[:500]}")
+            session.log_text(f"[thinking] ({len(text)} chars) {text[:500]}")
         elif kind == "tool_use":
             self._tool(part)
         elif kind == "step_finish":
@@ -160,12 +160,12 @@ class Reader:
         elif kind == "retry":
             self.retries += 1
             err = e.get("error") if isinstance(e.get("error"), dict) else {}
-            job.log_text(f"[retry] attempt {e.get('attempt')}: {err.get('type')}: {str(err.get('message'))[:200]}")
+            session.log_text(f"[retry] attempt {e.get('attempt')}: {err.get('type')}: {str(err.get('message'))[:200]}")
         else:
-            job.log_text(f"[event] {json.dumps(e, default=str)[:400]}")
+            session.log_text(f"[event] {json.dumps(e, default=str)[:400]}")
 
     def _tool(self, part: dict[str, Any]) -> None:
-        job = self.job
+        session = self.session
         name = str(part.get("tool") or "?")
         call_id = str(part.get("id") or part.get("partID") or "")
         state = part.get("state") if isinstance(part.get("state"), dict) else {}
@@ -174,30 +174,30 @@ class Reader:
         start, end = times.get("start"), times.get("end")
         t0 = start / 1000 if isinstance(start, (int, float)) else None
         t1 = end / 1000 if isinstance(end, (int, float)) else t0
-        job.log_text(f"[tool] {name} {json.dumps(tool_input, default=str)[:400]}")
+        session.log_text(f"[tool] {name} {json.dumps(tool_input, default=str)[:400]}")
         stored = VOCABULARY.stored_input(name, tool_input)
-        job.last_activity = activity_line(name, stored, NAME)
-        job.record_tool_call(t0 if t0 is not None else time.time(), name, call_id, stored)
+        session.last_activity = activity_line(name, stored, NAME)
+        session.record_tool_call(t0 if t0 is not None else time.time(), name, call_id, stored)
         status = state.get("status")
         if status in ("completed", "error"):
             failed = status == "error"
             out = state.get("error") if failed else state.get("output")
-            job.log_text(f"[result{' ERROR' if failed else ''}] {str(out)[:300]}")
-            job.record_tool_result(call_id, t1 if t1 is not None else time.time(), failed)
+            session.log_text(f"[result{' ERROR' if failed else ''}] {str(out)[:300]}")
+            session.record_tool_result(call_id, t1 if t1 is not None else time.time(), failed)
 
     def finish(self, returncode: int | None, stderr_tail: str) -> None:
         """The record once the process has exited: the result is the final step's text; a
         session that reached its step limit is capped; a non-zero exit is an error naming it."""
-        job = self.job
+        session = self.session
         if self.text is not None and self.finished == "stop":
-            job.result = self.text
+            session.result = self.text
         if returncode not in (0, None):
-            job.error = (f"opencode exited {returncode}" + (f": {stderr_tail[-300:]}" if stderr_tail else ""))
-        elif self.steps and job.num_turns >= self.steps:
+            session.error = (f"opencode exited {returncode}" + (f": {stderr_tail[-300:]}" if stderr_tail else ""))
+        elif self.steps and session.num_turns >= self.steps:
             # the last step ran without tools and was told to summarise (OpenCode's cap): the
             # session did not finish its work; `max_turns` is the word the router's gates read
-            job.error = f"max_turns: the session reached its step limit ({self.steps} steps)"
-        job.log_text(f"[done] reason={self.finished} turns={job.num_turns} exit={returncode}")
+            session.error = f"max_turns: the session reached its step limit ({self.steps} steps)"
+        session.log_text(f"[done] reason={self.finished} turns={session.num_turns} exit={returncode}")
 
 
 async def _kill(proc: asyncio.subprocess.Process) -> None:
@@ -213,17 +213,17 @@ async def _kill(proc: asyncio.subprocess.Process) -> None:
         await proc.wait()
 
 
-async def run(job: Job, spec: SessionSpec) -> None:
+async def run(session: Session, spec: SessionSpec) -> None:
     """Run the job's OpenCode session to its end; the caller (runner.run_job) owns the clock, the
     status and the finish. A cancel (a timeout, cancel_job) ends the process group."""
     exe = shutil.which("opencode")
     if exe is None:
         raise RuntimeError("opencode is not on PATH")
     pol = spec.policy  # resolved at submit (hub/grant.py); the refusal check ran there too
-    t = opencode_policy.translate(pol, job.run_cwd)
+    t = opencode_policy.translate(pol, session.run_cwd)
     if t.refused:  # start_job refuses these before the job exists; a guard, never reached
         raise RuntimeError("the opencode harness cannot honour: " + "; ".join(t.refused))
-    home = Path(job.log_dir) / "opencode-config"
+    home = Path(session.log_dir) / "opencode-config"
     (home / "opencode").mkdir(parents=True, exist_ok=True)
     parts = [pol.config_append, *(() if pol.background else (FOREGROUND_NOTE,)), pol.caller_append]
     appended = "\n\n".join(p for p in parts if p)
@@ -233,19 +233,19 @@ async def run(job: Job, spec: SessionSpec) -> None:
         f.write_text(appended + "\n")
         instructions.append(str(f))
     steps = pol.max_turns
-    (home / "opencode" / "opencode.json").write_text(json.dumps(config(job, spec, pol, t, instructions), indent=1))
+    (home / "opencode" / "opencode.json").write_text(json.dumps(config(session, spec, pol, t, instructions), indent=1))
     argv = [exe, "run", "--standalone", "--format", "json", "--auto", "--archived",
-            "--model", f"{PROVIDER}/{MODEL_KEY}", "--agent", "job", "--title", f"localagents {job.id[:8]}"]
+            "--model", f"{PROVIDER}/{MODEL_KEY}", "--agent", "job", "--title", f"localagents {session.id[:8]}"]
     if spec.resume_session:
         argv += ["--session", spec.resume_session]
-    argv.append(job.task)
-    job.log_text(f"[opencode] {exe} steps={steps} instructions={len(instructions)} cwd={job.run_cwd}"
-                 + (f" resume={spec.resume_session}" if spec.resume_session else ""))
+    argv.append(session.task)
+    session.log_text(f"[opencode] {exe} steps={steps} instructions={len(instructions)} cwd={session.run_cwd}"
+                     + (f" resume={spec.resume_session}" if spec.resume_session else ""))
     for line in t.stated:  # Epic 6.8: each mapping stated
-        job.log_text(f"[opencode] policy: {line}")
-    reader = Reader(job, steps)
+        session.log_text(f"[opencode] policy: {line}")
+    reader = Reader(session, steps)
     proc = await asyncio.create_subprocess_exec(
-        *argv, cwd=job.run_cwd, env=environment(job, home), stdin=asyncio.subprocess.DEVNULL,
+        *argv, cwd=session.run_cwd, env=environment(session, home), stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, start_new_session=True,
         limit=64 * 1024 * 1024)
     stderr_tail: list[str] = []
@@ -257,16 +257,16 @@ async def run(job: Job, spec: SessionSpec) -> None:
             if line:
                 stderr_tail.append(line)
                 del stderr_tail[:-20]
-                job.log_text(f"[stderr] {line[:500]}")
+                session.log_text(f"[stderr] {line[:500]}")
 
     err_task = asyncio.create_task(errs())
     try:
         assert proc.stdout is not None
         async for raw in proc.stdout:
             reader.feed(raw.decode(errors="replace"))
-            job.changed()
+            session.changed()
             if reader.retries >= RETRY_CAP:
-                job.log_text(f"[opencode] {RETRY_CAP} transport retries in a row: ending the session")
+                session.log_text(f"[opencode] {RETRY_CAP} transport retries in a row: ending the session")
                 await _kill(proc)
                 raise RuntimeError(f"the backend could not be reached ({RETRY_CAP} retries in a row)")
         await proc.wait()

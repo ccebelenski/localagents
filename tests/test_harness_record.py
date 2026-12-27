@@ -141,6 +141,7 @@ def test_a_job_naming_an_unknown_harness_fails_and_settles(monkeypatch, tmp_path
     import asyncio as aio
     from pathlib import Path
 
+    import sessions
     from localagents.jobs import Job
     from localagents.registry import Resolution
     from grants import make_grant
@@ -159,7 +160,8 @@ def test_a_job_naming_an_unknown_harness_fails_and_settles(monkeypatch, tmp_path
     monkeypatch.setattr(job, "changed", lambda: None)
     res = Resolution(endpoint=ep, served_model="m")
     aio.run(runner.run_job(job, make_grant(_reg().defaults, res, timeout_s=5,
-                                           relay_url="http://shim"), res=res))
+                                           relay_url="http://shim"), res=res,
+                           report=sessions.report_to(job)))
     assert job.status == "failed", job.status
     assert "not-installed" in (job.error or "")
     assert job.done and job.finished_at is not None

@@ -14,6 +14,7 @@ from claude_agent_sdk import AssistantMessage, ResultMessage, TextBlock, ToolRes
 
 from localagents import derive, jobs, runner
 from localagents.harnesses import claude_code
+from sessions import session_for
 
 
 def _store(monkeypatch, tmp_path):
@@ -69,12 +70,16 @@ def _messages():
 
 
 def _feed(store, monkeypatch, job, times):
-    """claude_code._apply_message per message, with its module's time.time pinned to ``times[i]``."""
+    """claude_code._apply_message per message on the job's session (7.8b), with its module's
+    time.time pinned to ``times[i]``. Tool rows arrive with each message's events; the state
+    the messages assigned is flushed to the record at the end, as the harness's last send."""
     clock = _Clock()
     monkeypatch.setattr(claude_code, "time", clock)
+    session = session_for(job)
     for m, t in zip(_messages(), times):
         clock.now = t
-        claude_code._apply_message(job, m)
+        claude_code._apply_message(session, m)
+    session.flush()
 
 
 def _rows(store, job):
@@ -137,8 +142,10 @@ def test_last_activity_shows_the_same_text_as_the_row(monkeypatch, tmp_path):
         (ToolUseBlock(id="tu-4", name="Custom", input={"command": ["ls", "-la"]}),
          'Custom: {"command": ["ls", "-la"]}', '{"command": ["ls", "-la"]}'),
     ]
+    session = session_for(job)
     for block, activity, row_input in cases:
-        claude_code._apply_message(job, AssistantMessage(content=[block], model="m"))
+        claude_code._apply_message(session, AssistantMessage(content=[block], model="m"))
+        session.flush()  # the send a message's changed() does: the record shows it to readers
         assert job.last_activity == activity
         row = store.conn.execute("SELECT input FROM tool_calls WHERE tool_use_id = ?", (block.id,)).fetchone()
         assert row["input"] == row_input
@@ -173,9 +180,11 @@ def test_path_shaped_tools_store_their_path(monkeypatch, tmp_path):
         (ToolUseBlock(id="tu-pattern", name="Grep", input={"pattern": "needle"}),
          'Grep: {"pattern": "needle"}', '{"pattern": "needle"}'),
     ]
+    session = session_for(job)
     for block, activity, row_input in cases:
         clock.now += 1.0
-        claude_code._apply_message(job, AssistantMessage(content=[block], model="m"))
+        claude_code._apply_message(session, AssistantMessage(content=[block], model="m"))
+        session.flush()
         assert job.last_activity == activity
         row = store.conn.execute("SELECT input FROM tool_calls WHERE tool_use_id = ?", (block.id,)).fetchone()
         assert row["input"] == row_input
@@ -205,7 +214,7 @@ def test_orphan_result_is_ignored(monkeypatch, tmp_path):
     job = _new(store)
     _feed(store, monkeypatch, job, [1000.0, 1001.0, 1002.0, 1003.0])
     before = _row_vals(store, job)
-    claude_code._apply_message(job, UserMessage(content=[
+    claude_code._apply_message(session_for(job), UserMessage(content=[
         ToolResultBlock(tool_use_id="tu-never-sent", content="who dis", is_error=True),
     ]))
     assert _row_vals(store, job) == before
@@ -218,14 +227,16 @@ def test_turns_count_live_and_the_result_reconciles(monkeypatch, tmp_path):
     count still overwrites the running figure — the harness's number is the record."""
     store = _store(monkeypatch, tmp_path)
     job = _new(store)
+    session = session_for(job)
     for i in range(3):
-        claude_code._apply_message(job, AssistantMessage(content=[TextBlock(text=f"turn {i}")], model="m"))
-    assert job.num_turns == 3  # live, before any result
-    claude_code._apply_message(job, ResultMessage(
+        claude_code._apply_message(session, AssistantMessage(content=[TextBlock(text=f"turn {i}")], model="m"))
+    assert session.num_turns == 3  # live, before any result: the session counts its own turns
+    claude_code._apply_message(session, ResultMessage(
         subtype="success", duration_ms=5, duration_api_ms=4, is_error=False, num_turns=7,
         session_id="sess-1", usage=None, result="done",
     ))
-    assert job.num_turns == 7  # the result's count wins
+    session.flush()
+    assert job.num_turns == 7  # the result's count wins on the record too
 
 
 def test_result_message_usage_stays_off_the_job(monkeypatch, tmp_path):
@@ -233,10 +244,12 @@ def test_result_message_usage_stays_off_the_job(monkeypatch, tmp_path):
     longer parked on the Job (it counts the same traffic from the other side and differs)."""
     store = _store(monkeypatch, tmp_path)
     job = _new(store)
-    claude_code._apply_message(job, ResultMessage(
+    session = session_for(job)
+    claude_code._apply_message(session, ResultMessage(
         subtype="success", duration_ms=5, duration_api_ms=4, is_error=False, num_turns=2,
         session_id="sess-1", usage={"input_tokens": 999, "output_tokens": 7}, result="done",
     ))
+    session.flush()
     assert not hasattr(job, "usage")
     assert job.result == "done" and job.num_turns == 2 and job.session_id == "sess-1"
 
@@ -264,7 +277,7 @@ def test_db_error_does_not_break_tool_recording(monkeypatch, tmp_path):
         yield  # unreachable; makes this a context manager
 
     monkeypatch.setattr(jobs.db, "immediate", boom)
-    claude_code._apply_message(job, AssistantMessage(content=[
+    claude_code._apply_message(session_for(job), AssistantMessage(content=[
         ToolUseBlock(id="tu-boom", name="Bash", input={"command": "ls"}),
     ], model="m"))
     assert _row_vals(store, job) == []  # nothing inserted, no pending rowid remembered

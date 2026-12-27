@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import functools
 import os
 import re
 import sys
@@ -27,6 +28,7 @@ import httpx
 from .. import db, derive, server
 from ..harnesses import tools as harness_tools
 from ..hub import grant as hub_grant
+from ..hub import report as hub_report
 from ..jobs import JobStore
 from ..registry import Endpoint, ModelUnavailable, Registry, backend_kind, classify_connect_failure
 from ..runner import run_job
@@ -183,9 +185,12 @@ async def real_job(
     job._resolution = res
     job._background_tasks = job._session["policy"]["background"]
     grant = hub_grant.build(job, shim.base_url_for(job.id))
+    # report (7.8b): the smoke records the job on this store itself, so the session's events
+    # apply to that same live record through the act's own body (this command drives none of
+    # the other acts — the grant above was built the same way, spec design review 17)
     heart = asyncio.create_task(_beat())
     try:
-        await run_job(job, grant, res=res)
+        await run_job(job, grant, res=res, report=functools.partial(hub_report.apply, job))
     finally:
         heart.cancel()
         with contextlib.suppress(asyncio.CancelledError):
