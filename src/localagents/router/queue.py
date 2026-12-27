@@ -15,7 +15,7 @@ these functions are never called inside another transaction (the store's one sha
 cannot nest).
 
 Stale owners: an entry whose server stopped, or whose heartbeat is older than the liveness
-window ``mark_lost_jobs`` uses (``jobs.SERVER_LIVE_S``), is skipped by every admission, and
+window ``mark_lost_jobs`` uses (``hub.live.SERVER_LIVE_S``), is skipped by every admission, and
 the admission that notices marks its still-queued job ``lost`` (§7: "a closed session at the
 head of a queue blocks nothing"). A dead owner's running session stops counting but is not
 swept here: ``mark_lost_jobs`` decides that, heartbeat AND pid.
@@ -34,7 +34,7 @@ import sys
 import time
 
 from localagents import db
-from localagents.jobs import SERVER_LIVE_S
+from localagents.hub import live
 from localagents.router.capacity import Capacity
 
 PRIORITY_RANK = {"urgent": 0, "normal": 1, "background": 2}
@@ -44,29 +44,17 @@ PRIORITY_RANK = {"urgent": 0, "normal": 1, "background": 2}
 DROPPED_BY_QUEUE_TOOL = "dropped by the queue tool"
 LOST_WHILE_QUEUED = "its server stopped beating while the job was queued"
 
-# a live owner, with ``s`` the mcp_servers row and one parameter: now - SERVER_LIVE_S. Every
-# term is a definite boolean (a NULL heartbeat is dead, never unknown), so NOT (...) is too.
-_LIVE = "(s.stopped IS NULL AND s.updated IS NOT NULL AND s.updated >= ?)"
+# the live-owner predicate, the jobs-driven FROM, and the waiting and session condition sets
+# are owned by ``hub.live`` (story 7.1); every statement here builds from its fragments and
+# passes ``now - live.SERVER_LIVE_S`` beside the ids.
 
-# Live entries are read FROM THE JOBS SIDE (fix wave 3, P1): entries persist after their jobs
-# end (ruling 184), so a read driven from queue_entries walks the endpoint's whole history; the
-# jobs still queued or running are a seek of ``jobs_status_finished_at``, and each one's entry
-# and owner are primary-key lookups. CROSS JOIN fixes that loop order (SQLite never reorders
-# across it) and INDEXED BY names the status index, whatever ANALYZE's statistics say (stat1
-# averages rows per status, so after ANALYZE the planner reads 'queued' as half the history and
-# scans; the live statuses are in truth a handful). ``j``, ``q``, ``s`` as everywhere here.
-LIVE_FROM = (" FROM jobs j INDEXED BY jobs_status_finished_at"
-             " CROSS JOIN queue_entries q ON q.job_id = j.id"
-             " CROSS JOIN mcp_servers s ON s.id = q.owner_server")
-
-# an endpoint's waiting entries in queue order: unadmitted, job still queued, owner live.
-# Parameters: endpoint_id, now - SERVER_LIVE_S. tests/test_query_plans.py pins its plan (driven
-# from the queued jobs, never a scan of queue_entries; the sort is over the waiting few).
+# an endpoint's waiting entries in queue order (``live.WAITING_WHERE``, ``live.WAITING_ORDER_BY``
+# over ``live.LIVE_FROM``). Parameters: endpoint_id, now - SERVER_LIVE_S.
+# tests/test_query_plans.py pins its plan (driven from the queued jobs, never a scan of
+# queue_entries; the sort is over the waiting few).
 _WAITING_SQL = (
     "SELECT q.job_id, q.endpoint_id, q.owner_server, q.priority_rank, q.enqueued, q.blocked_by,"
-    " q.rowid AS entry_rowid" + LIVE_FROM +
-    " WHERE j.status = 'queued' AND q.endpoint_id = ? AND q.admitted IS NULL AND " + _LIVE +
-    " ORDER BY q.priority_rank, q.enqueued, q.rowid"
+    " q.rowid AS entry_rowid" + live.LIVE_FROM + live.WAITING_WHERE + live.WAITING_ORDER_BY
 )
 
 _ENTRY_SQL = (
@@ -143,11 +131,11 @@ def pool_blocked_ahead(conn: sqlite3.Connection, pool_ids: list[int], key: tuple
     if not pool_ids:
         return False
     return conn.execute(
-        "SELECT 1" + LIVE_FROM +
-        f" WHERE j.status = 'queued' AND q.endpoint_id IN ({_marks(pool_ids)}) AND q.job_id IS NOT ?"
-        " AND q.admitted IS NULL AND q.blocked_by = 'pool'"
-        f" AND {_LIVE} AND (q.priority_rank, q.enqueued, q.rowid) < (?, ?, ?) LIMIT 1",
-        (*pool_ids, exclude_job, now - SERVER_LIVE_S, *key),
+        "SELECT 1" + live.LIVE_FROM +
+        f" WHERE q.endpoint_id IN ({_marks(pool_ids)}) AND q.job_id IS NOT ?"
+        " AND q.blocked_by = 'pool' AND " + live.WAITING +
+        f" AND (q.priority_rank, q.enqueued, q.rowid) < (?, ?, ?) LIMIT 1",
+        (*pool_ids, exclude_job, now - live.SERVER_LIVE_S, *key),
     ).fetchone() is not None
 
 
@@ -163,29 +151,30 @@ def arrival_key(conn: sqlite3.Connection, job_id: str | None, priority: str,
 
 
 def live_owner(conn: sqlite3.Connection, server_id: str, now: float) -> bool:
-    """The server has not written ``stopped`` and beat within ``SERVER_LIVE_S`` (inclusive)."""
-    row = conn.execute(f"SELECT 1 FROM mcp_servers s WHERE s.id = ? AND {_LIVE}",
-                       (server_id, now - SERVER_LIVE_S)).fetchone()
-    return row is not None
+    """The server has not written ``stopped`` and beat within ``live.SERVER_LIVE_S``
+    (inclusive): the queue's rule, ``live.beats``, over the row (no row is not live)."""
+    row = conn.execute("SELECT stopped, updated FROM mcp_servers WHERE id = ?",
+                       (server_id,)).fetchone()
+    return row is not None and live.beats(row["stopped"], row["updated"], now)
 
 
 def _occupancy_sql(n: int) -> str:
-    """``occupancy``'s statement over ``n`` endpoint ids (pinned in tests/test_query_plans.py).
-    Parameters: the ids, now - SERVER_LIVE_S."""
-    return ("SELECT COUNT(*)" + LIVE_FROM +
-            f" WHERE j.status IN ('queued', 'running') AND q.endpoint_id IN ({', '.join('?' * n)})"
-            f" AND q.admitted IS NOT NULL AND {_LIVE}")
+    """``occupancy``'s statement over ``n`` endpoint ids (pinned in tests/test_query_plans.py):
+    the session set (``live.SESSIONS``), this module's own IN-list. Parameters: the ids,
+    now - SERVER_LIVE_S."""
+    return ("SELECT COUNT(*)" + live.LIVE_FROM +
+            f" WHERE q.endpoint_id IN ({', '.join('?' * n)}) AND " + live.SESSIONS)
 
 
 def _stale_sql(n: int) -> str:
     """``_mark_stale``'s statement over ``n`` endpoint ids (pinned in tests/test_query_plans.py):
-    a LEFT JOIN, so an owner with no mcp_servers row at all reads as not live. Parameters: the
-    ids, now - SERVER_LIVE_S."""
+    a LEFT JOIN, so an owner with no mcp_servers row at all reads as not live (the predicate's
+    terms are definite, so ``NOT`` of it is too). Parameters: the ids, now - SERVER_LIVE_S."""
     return ("SELECT q.job_id, q.owner_server FROM jobs j INDEXED BY jobs_status_finished_at"
             " CROSS JOIN queue_entries q ON q.job_id = j.id"
             " LEFT JOIN mcp_servers s ON s.id = q.owner_server"
             f" WHERE j.status = 'queued' AND q.endpoint_id IN ({', '.join('?' * n)})"
-            f" AND NOT {_LIVE}")
+            f" AND NOT {live.LIVE_OWNER}")
 
 
 def occupancy(conn: sqlite3.Connection, endpoint_ids: list[int], now: float) -> int:
@@ -194,7 +183,7 @@ def occupancy(conn: sqlite3.Connection, endpoint_ids: list[int], now: float) -> 
     ids = list(dict.fromkeys(endpoint_ids))
     if not ids:
         return 0
-    row = conn.execute(_occupancy_sql(len(ids)), (*ids, now - SERVER_LIVE_S)).fetchone()
+    row = conn.execute(_occupancy_sql(len(ids)), (*ids, now - live.SERVER_LIVE_S)).fetchone()
     return row[0]
 
 
@@ -227,7 +216,7 @@ def _mark_stale(conn: sqlite3.Connection, endpoint_ids: list[int], now: float) -
     """Inside the caller's transaction: every still-queued job on these endpoints whose owner
     is not live becomes ``lost``, with a line on stderr naming it (§7 stale owners)."""
     rows = conn.execute(_stale_sql(len(endpoint_ids)),
-                        (*endpoint_ids, now - SERVER_LIVE_S)).fetchall()
+                        (*endpoint_ids, now - live.SERVER_LIVE_S)).fetchall()
     for r in rows:
         conn.execute(
             "UPDATE jobs SET status = 'lost', error = ?, finished_at = ?, updated = ?"
@@ -235,7 +224,7 @@ def _mark_stale(conn: sqlite3.Connection, endpoint_ids: list[int], now: float) -
             (LOST_WHILE_QUEUED, now, now, r["job_id"]),
         )
         print(f"localagents: job {r['job_id']}: its queue owner {r['owner_server']} has no "
-              f"heartbeat within {SERVER_LIVE_S:g} s; marked lost", file=sys.stderr)
+              f"heartbeat within {live.SERVER_LIVE_S:g} s; marked lost", file=sys.stderr)
 
 
 def try_admit(conn: sqlite3.Connection, job_id: str, capacity: Capacity, now: float, *,
@@ -268,7 +257,7 @@ def try_admit(conn: sqlite3.Connection, job_id: str, capacity: Capacity, now: fl
             return me["status"] in ("queued", "running")
         if me["status"] != "queued":
             return False
-        waiting = conn.execute(_WAITING_SQL, (endpoint, now - SERVER_LIVE_S)).fetchall()
+        waiting = conn.execute(_WAITING_SQL, (endpoint, now - live.SERVER_LIVE_S)).fetchall()
         is_head = bool(waiting) and waiting[0]["job_id"] == job_id
         priority = priority_name(me["priority_rank"])
         ours = occupancy(conn, [endpoint], now)
@@ -310,7 +299,7 @@ def estimate_of(conn: sqlite3.Connection, job_id: str) -> float | None:
 def waiting(conn: sqlite3.Connection, endpoint_id: int, now: float) -> list[sqlite3.Row]:
     """The endpoint's waiting entries in queue order (rows of ``_WAITING_SQL``): what
     ``list_models`` counts as the endpoint's queue (router 14a)."""
-    return conn.execute(_WAITING_SQL, (endpoint_id, now - SERVER_LIVE_S)).fetchall()
+    return conn.execute(_WAITING_SQL, (endpoint_id, now - live.SERVER_LIVE_S)).fetchall()
 
 
 def ahead(conn: sqlite3.Connection, job_id: str, now: float) -> list[sqlite3.Row]:
@@ -322,7 +311,7 @@ def ahead(conn: sqlite3.Connection, job_id: str, now: float) -> list[sqlite3.Row
         raise KeyError(f"job {job_id} has no queue entry")
     if me["admitted"] is not None or me["status"] != "queued":
         return []
-    waiting = conn.execute(_WAITING_SQL, (me["endpoint_id"], now - SERVER_LIVE_S)).fetchall()
+    waiting = conn.execute(_WAITING_SQL, (me["endpoint_id"], now - live.SERVER_LIVE_S)).fetchall()
     return [r for r in waiting if _key(r) < _key(me)]
 
 

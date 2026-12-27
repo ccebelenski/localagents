@@ -31,7 +31,8 @@ from typing import Any
 import httpx
 
 from localagents import db
-from localagents.jobs import SERVER_LIVE_S, Job, JobStore
+from localagents.hub import live
+from localagents.jobs import Job, JobStore
 from localagents.registry import Endpoint, Registry, Resolution, backend_kind
 from localagents.router import definitions, queue, scorecard
 from localagents.router.capacity import (Capacity, context_load_tokens, from_probe, load_capacity,
@@ -239,27 +240,26 @@ def _band(scores_text: str | None) -> int | None:
 
 
 def _sessions(conn: sqlite3.Connection, endpoint_id: int, now: float) -> list[Session]:
-    """Our sessions on the endpoint (queue.occupancy's set) with their start and ticket band."""
+    """Our sessions on the endpoint (``live.SESSIONS_WHERE``, queue.occupancy's set) with their
+    start and ticket band."""
     rows = conn.execute(
-        "SELECT j.started_at, q.admitted, t.scores" + queue.LIVE_FROM +
+        "SELECT j.started_at, q.admitted, t.scores" + live.LIVE_FROM +
         " LEFT JOIN router_tickets t ON t.job_id = q.job_id"
-        " WHERE j.status IN ('queued', 'running') AND q.endpoint_id = ? AND q.admitted IS NOT NULL"
-        f" AND {queue._LIVE} ORDER BY q.admitted",
-        (endpoint_id, now - SERVER_LIVE_S)).fetchall()
+        + live.SESSIONS_WHERE + " ORDER BY q.admitted",
+        (endpoint_id, now - live.SERVER_LIVE_S)).fetchall()
     return [Session(r["started_at"] if r["started_at"] is not None else r["admitted"], _band(r["scores"]))
             for r in rows]
 
 
 def _waiting(conn: sqlite3.Connection, endpoint_id: int, now: float) -> list[sqlite3.Row]:
-    """The endpoint's waiting entries in queue order (queue._WAITING_SQL's set and order) with
-    their tickets' scores."""
+    """The endpoint's waiting entries in queue order (``live.WAITING_WHERE`` and
+    ``live.WAITING_ORDER_BY``, queue._WAITING_SQL's set and order) with their tickets' scores."""
     return conn.execute(
         "SELECT q.job_id, q.priority_rank, q.enqueued, q.blocked_by, q.rowid AS entry_rowid,"
-        " q.est_wait_s AS entry_est, t.scores, t.est_wait_s" + queue.LIVE_FROM +
+        " q.est_wait_s AS entry_est, t.scores, t.est_wait_s" + live.LIVE_FROM +
         " LEFT JOIN router_tickets t ON t.job_id = q.job_id"
-        f" WHERE j.status = 'queued' AND q.endpoint_id = ? AND q.admitted IS NULL AND {queue._LIVE}"
-        " ORDER BY q.priority_rank, q.enqueued, q.rowid",
-        (endpoint_id, now - SERVER_LIVE_S)).fetchall()
+        + live.WAITING_WHERE + live.WAITING_ORDER_BY,
+        (endpoint_id, now - live.SERVER_LIVE_S)).fetchall()
 
 
 def _entry_key(r: sqlite3.Row) -> tuple:
@@ -271,7 +271,7 @@ def _entry_key(r: sqlite3.Row) -> tuple:
 # non-calibration jobs of one endpoint x served id (select.HISTORY_N, HISTORY_STATUSES). Walks
 # schema v13's jobs_endpoint_model_finished backwards from the newest finish and stops at the
 # LIMIT; the rows the filter skips (calibration probes, other statuses) are the only extra
-# reads. INDEXED BY as in queue.LIVE_FROM: whatever ANALYZE's statistics say. Parameters:
+# reads. INDEXED BY as in live.LIVE_FROM: whatever ANALYZE's statistics say. Parameters:
 # endpoint_id, served_id, the limit. tests/test_query_plans.py pins its plan.
 _HISTORY_SQL = (
     "SELECT j.started_at, j.finished_at, t.scores"
@@ -1173,10 +1173,9 @@ async def queue_view(reg: Registry, conn: sqlite3.Connection, ep: Endpoint,
     if f.endpoint_id is not None:
         for r in conn.execute(
                 "SELECT q.job_id, q.admitted, q.forced, j.status, j.started_at, j.priority,"
-                " m.served_id" + queue.LIVE_FROM + " LEFT JOIN models m ON m.id = j.model_id"
-                " WHERE j.status IN ('queued', 'running') AND q.endpoint_id = ?"
-                f" AND q.admitted IS NOT NULL AND {queue._LIVE} ORDER BY q.admitted",
-                (f.endpoint_id, now - SERVER_LIVE_S)).fetchall():
+                " m.served_id" + live.LIVE_FROM + " LEFT JOIN models m ON m.id = j.model_id"
+                + live.SESSIONS_WHERE + " ORDER BY q.admitted",
+                (f.endpoint_id, now - live.SERVER_LIVE_S)).fetchall():
             running.append({"job_id": r["job_id"], "status": r["status"], "model": r["served_id"],
                             "priority": r["priority"], "admitted": r["admitted"],
                             "started_at": r["started_at"], "forced": bool(r["forced"])})

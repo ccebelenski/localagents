@@ -445,7 +445,8 @@ def test_status_line_shows_queued_count(monkeypatch, tmp_path):
     The sampler's stored text carries no token: the line counts the queue when it renders."""
     from localagents.router import queue
 
-    assert status.QUEUE_LIVE_S == jobs.SERVER_LIVE_S  # restated: status.py never imports jobs
+    # (the QUEUE_LIVE_S == jobs.SERVER_LIVE_S assert this opened with pinned the restatement;
+    # story 7.1 gave the window one owner in hub.live, tested in tests/test_live.py)
     assert status.load_summary({"slots": {"total": 1, "busy": 1}}, queued=2) == "1/1 slots q2"
     assert status.load_summary({"slots": {"total": 1, "busy": 1}, "load": {"requests_waiting": 3}},
                                queued=1) == "1/1 slots 3 wait q1"
@@ -798,17 +799,14 @@ def test_old_format_and_stale_samples_in_the_table(monkeypatch, tmp_path):
 
 
 def test_session_count_is_the_queues_occupancy(monkeypatch, tmp_path):
-    """The header's session count is router/queue.py's occupancy set, restated (status.py
-    never imports the queue): the two FROM/liveness fragments are pinned equal to queue.py's,
-    and over a store with every kind of entry the per-name counts equal queue.occupancy per
-    endpoint: admitted running and admitted-not-started count, forced included; a waiting
-    entry, a finished job, a job with no entry and an entry whose owner stopped or stopped
-    beating do not."""
+    """The header's session count is the session set hub.live owns: queue builds its
+    occupancy statement from the same fragments status builds its per-name count from
+    (``live.SESSIONS`` over ``live.LIVE_FROM``, story 7.1 — the three cross-module fragment-
+    equality asserts this opened with pin one owner to itself now), so over a store with every
+    kind of entry the per-name counts equal queue.occupancy per endpoint: admitted running and
+    admitted-not-started count, forced included; a waiting entry, a finished job, a job with no
+    entry and an entry whose owner stopped or stopped beating do not."""
     from localagents.router import queue
-
-    assert status._LIVE_FROM == queue.LIVE_FROM
-    assert status._LIVE == queue._LIVE
-    assert status.QUEUE_LIVE_S == queue.SERVER_LIVE_S
 
     store = _store(monkeypatch, tmp_path)
     now = time.time()
@@ -838,7 +836,9 @@ def test_session_count_is_the_queues_occupancy(monkeypatch, tmp_path):
     st.changed()
     stopped.conn.execute("UPDATE mcp_servers SET stopped = ? WHERE id = ?", (now, stopped.server_id))
 
-    got = {r["name"]: r["n"] for r in store.conn.execute(status._SESSIONS_SQL, (now - status.QUEUE_LIVE_S,))}
+    from localagents.hub import live
+
+    got = {r["name"]: r["n"] for r in store.conn.execute(status._SESSIONS_SQL, (now - live.SERVER_LIVE_S,))}
     want = {name: queue.occupancy(store.conn, [eid], now)
             for name, eid in (("a", a_run.endpoint_id), ("b", b_run.endpoint_id))}
     assert got == want == {"a": 2, "b": 1}

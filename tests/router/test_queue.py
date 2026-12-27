@@ -13,6 +13,7 @@ import time
 import pytest
 
 from localagents import db, jobs
+from localagents.hub import live
 from localagents.router import queue
 from localagents.router.capacity import Capacity
 
@@ -180,11 +181,11 @@ def test_admitted_counts_until_the_job_finishes(conn, e1):
 
 def test_stale_owner_entry_is_skipped_and_marked_lost(conn, e1, capsys):
     """§7 stale owners: an entry whose server's heartbeat is older than the store's liveness
-    window (``jobs.SERVER_LIVE_S``, the one ``mark_lost_jobs`` uses) blocks nothing: the head
+    window (``live.SERVER_LIVE_S``, the one ``mark_lost_jobs`` uses) blocks nothing: the head
     of a closed session is skipped and its job marked ``lost`` by the process that noticed,
     with a line on stderr. A dead owner's admitted running session stops counting, but its
     job is not swept: ``mark_lost_jobs`` owns that call (heartbeat AND pid)."""
-    _server(conn, "dead", updated=NOW - jobs.SERVER_LIVE_S - 1)
+    _server(conn, "dead", updated=NOW - live.SERVER_LIVE_S - 1)
     _queued(conn, "run", e1, server="dead", at=NOW - 50, forced=True)
     _set_status(conn, "run", "running")
     _queued(conn, "head", e1, server="dead", at=NOW - 40)
@@ -200,11 +201,12 @@ def test_stale_owner_entry_is_skipped_and_marked_lost(conn, e1, capsys):
 
 
 def test_live_owner_reads_the_heartbeat_window(conn):
-    """The window is ``jobs.SERVER_LIVE_S`` (imported, not redefined), inclusive at its edge;
-    a server that wrote ``stopped`` is gone whatever its last beat; an unknown id is not live."""
-    assert queue.SERVER_LIVE_S is jobs.SERVER_LIVE_S
-    _server(conn, "edge", updated=NOW - jobs.SERVER_LIVE_S)
-    _server(conn, "old", updated=NOW - jobs.SERVER_LIVE_S - 0.001)
+    """The window is ``hub.live.SERVER_LIVE_S``, the one owner (story 7.1), inclusive at its
+    edge; a server that wrote ``stopped`` is gone whatever its last beat; an unknown id is not
+    live. (The identity assert this test opened with pinned two names on one number; with one
+    owner there is nothing left to pin equal — tests/test_live.py tests the rule itself.)"""
+    _server(conn, "edge", updated=NOW - live.SERVER_LIVE_S)
+    _server(conn, "old", updated=NOW - live.SERVER_LIVE_S - 0.001)
     _server(conn, "stopped", updated=NOW, stopped=NOW)
     assert queue.live_owner(conn, "edge", NOW) is True
     assert queue.live_owner(conn, "old", NOW) is False

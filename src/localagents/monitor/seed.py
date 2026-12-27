@@ -32,6 +32,7 @@ from datetime import datetime
 from pathlib import Path
 
 from .. import db
+from ..hub import live
 from ..registry import classify_connect_failure, parse_metrics, parse_strata_extra, parse_strata_metrics
 from . import rates, read, rows
 from .collect import _event
@@ -69,7 +70,6 @@ class SeedRefused(RuntimeError):
 REFUSED_SENTENCE = (
     "the database already holds jobs or probes rows; pass --force to replace them"
 )
-LIVE_SERVER_S = 60.0  # a server's heartbeat is fresh this long (status.collect's rule)
 COLLECTOR_LIVE_S = 120.0  # a collector's newest probe is fresh this long
 
 
@@ -100,15 +100,15 @@ def _collector_age(conn: sqlite3.Connection, now_wall: float) -> int | None:
 
 
 def _live_server_pid(conn: sqlite3.Connection, now_wall: float) -> int | None:
-    """The pid of a running localagents server on this database, or None: ``stopped IS NULL``,
-    a heartbeat within the last 60 s, and the pid alive (the status line's liveness rule,
-    heartbeat first because pids are reused). Runs on the WALL clock: a server is live now or
-    not, whatever world clock ``--now`` names (ruling E)."""
+    """The pid of a running localagents server on this database, or None: the status line's
+    liveness rule, ``live.beat_then_pid_alive`` (the heartbeat narrows the read, pid second
+    because pids are reused). Runs on the WALL clock: a server is live now or not, whatever
+    world clock ``--now`` names (ruling E)."""
     for row in conn.execute(
-        "SELECT pid FROM mcp_servers WHERE stopped IS NULL AND updated >= ? AND pid IS NOT NULL",
-        (now_wall - LIVE_SERVER_S,),
+        f"SELECT pid, stopped, updated FROM mcp_servers s WHERE {live.LIVE_OWNER}",
+        (now_wall - live.SERVER_LIVE_S,),
     ).fetchall():
-        if db.pid_alive(row["pid"]):
+        if live.beat_then_pid_alive(row["stopped"], row["updated"], row["pid"], now_wall):
             return row["pid"]
     return None
 

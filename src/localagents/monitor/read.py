@@ -15,6 +15,7 @@ from collections import deque
 from typing import Any
 
 from .. import db, derive, status
+from ..hub import live
 from ..registry import Endpoint, backend_kind
 from . import jobs as monitor_jobs
 from . import rates, state
@@ -23,7 +24,6 @@ from .rows import COUNTER_COLUMNS, HARDWARE_COLUMNS
 EVENTS_LIMIT = 20  # the overview's newest endpoint events
 TRANSCRIPT_LINES = 80  # job detail's transcript tail (job_log's default)
 JOBS_LIMIT = 500  # /api/jobs: the newest jobs created in the range, at most this many
-SERVER_LIVE_S = 60.0  # a server's heartbeat is fresh this long (status.collect's rule)
 # story 3.2a row 5: the snapshot's running-job rows carry the status bar's display form of the
 # tool text, on the page's wider row than the status line's 60 (status.MAX_ACTIVITY)
 SNAPSHOT_ACTIVITY_LIMIT = 120
@@ -187,11 +187,11 @@ def _pair_rates(prev: sqlite3.Row | None, cur: sqlite3.Row | None, kind: str) ->
 
 
 def _server_live(row: sqlite3.Row, now: float) -> bool:
-    """The job's server is alive: not stopped, a heartbeat within 60 s, its pid alive (the
-    status line's liveness rule, heartbeat first because pids are reused)."""
-    if row["server_stopped"] is not None or row["server_updated"] is None or row["server_pid"] is None:
-        return False
-    return row["server_updated"] >= now - SERVER_LIVE_S and db.pid_alive(row["server_pid"])
+    """The job's server is alive: the status line's liveness rule, ``live.beat_then_pid_alive``
+    (the heartbeat first, then the lenient pid, because pids are reused), over the job row's
+    own ``server_*`` columns (a LEFT JOIN: all NULL when the row names no server)."""
+    return live.beat_then_pid_alive(row["server_stopped"], row["server_updated"],
+                                    row["server_pid"], now)
 
 
 # story 3.7g: the snapshot's jobs list is the page's Recent jobs log — live jobs first, then a

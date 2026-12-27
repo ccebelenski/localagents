@@ -16,6 +16,7 @@ from typing import Any, Awaitable, Callable
 
 from . import db, derive
 from .db import state_dir  # re-exported: jobs.state_dir is the long-standing import (3.10f-1)
+from .hub import live  # server liveness: the window and the rules, story 7.1
 
 
 # A job directory is named by the job's id (a uuid, since 3.10f-1) or by the old
@@ -96,11 +97,9 @@ SETTLE_BACKSTOP_S = 120.0
 # ``error`` names the cause and ``started_at`` stays null.
 TERMINAL_STATUSES = ("succeeded", "failed", "cancelled", "timeout", "lost", "dropped")
 
-# A server's heartbeat (``mcp_servers.updated``) is fresh this long: the spec's Liveness window.
-# ``mark_lost_jobs`` reads it, and so does the router queue's stale-owner rule (design §7: "the
-# store's liveness window (the one mark_lost_jobs uses)"), which imports it rather than keep a
-# second 60. status.collect and monitor.read keep their own copies of the same number.
-SERVER_LIVE_S = 60.0
+# Server liveness — the heartbeat window and the three rules — is owned by ``hub.live``
+# (story 7.1): the lost sweep's candidates are the rows NOT ``live.LIVE_OWNER`` and dead ones
+# are ``live.sweep_is_dead``; the queue and the views read the same owner.
 
 
 def oldest_first(job: "Job") -> tuple[bool, float]:
@@ -674,8 +673,10 @@ class JobStore:
 
     def mark_lost_jobs(self, now: float | None = None) -> int:
         """The spec's startup rule, heartbeat first and pid second like ``status.collect``: a
-        candidate server (``stopped`` set, or no heartbeat for 60 s) is dead — and its unfinished
-        jobs become ``lost`` — only when its pid is gone too. A stale heartbeat with a live pid is
+        candidate server (one that is NOT ``live.LIVE_OWNER``: ``stopped`` set, or no heartbeat
+        for ``live.SERVER_LIVE_S``) is dead — and its unfinished jobs become ``lost`` — only
+        when ``live.sweep_is_dead`` says so, its strict pid reading. A stale heartbeat with a
+        live pid is
         a stalled server (a loop wedged on something), not a dead one: sweeping its running jobs
         would lie about work that may still finish. A ``stopped`` row was written by the server
         itself exiting, so its pid is not consulted. This is the only status write to another
@@ -689,13 +690,13 @@ class JobStore:
             dead = [
                 (now, now, r["id"])
                 for r in self.conn.execute(
-                    "SELECT DISTINCT s.id, s.pid, s.stopped FROM mcp_servers s"
+                    "SELECT DISTINCT s.id, s.pid, s.stopped, s.updated FROM mcp_servers s"
                     " JOIN jobs j ON j.mcp_server_id = s.id"
                     " WHERE j.status IN ('queued', 'running')"
-                    "   AND (s.stopped IS NOT NULL OR s.updated IS NULL OR s.updated < ?)",
-                    (now - SERVER_LIVE_S,),
+                    f"   AND NOT {live.LIVE_OWNER}",
+                    (now - live.SERVER_LIVE_S,),
                 ).fetchall()
-                if r["stopped"] is not None or r["pid"] is None or not db.pid_alive(r["pid"], strict=True)
+                if live.sweep_is_dead(r["stopped"], r["updated"], r["pid"], now)
             ]
             if not dead:
                 return 0

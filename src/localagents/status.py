@@ -8,7 +8,8 @@ jobs run on, one indented row per job (mark, model, elapsed, calls, files, ctx, 
 compactions, last activity), a trailing line for other sessions' jobs. The
 ``localagents statusline`` command runs ``render_lines()`` by default and ``render()`` under
 ``--one-line``, and nothing else, so it stays fast enough for every status-line refresh:
-stdlib plus ``db``/``derive`` only, under 100 ms, and it never creates or fails on the
+stdlib plus ``db``/``derive`` and the hub's one liveness module (``hub.live``, which itself
+loads nothing but ``db``) only, under 100 ms, and it never creates or fails on the
 database (no live servers or no database yet prints the empty line).
 """
 
@@ -21,12 +22,13 @@ import time
 from typing import Any
 
 from . import db, derive
+from .hub import live
 
 KEEP_FINISHED_S = 120.0  # a finished job stays on the line this long
 MAX_ACTIVITY = 60
-# jobs.SERVER_LIVE_S (the queue's liveness window): this module imports stdlib plus db/derive
-# only, so the value is restated here and tests/test_status.py pins the two equal
-QUEUE_LIVE_S = 60.0
+# an endpoint LOAD SAMPLE (endpoint_load.updated) is read this long after it was written: the
+# sampler's own freshness window, not a server's liveness (hub.live owns that, story 7.1)
+LOAD_SAMPLE_FRESH_S = 60.0
 
 
 def short_model(served_id: str) -> str:
@@ -206,29 +208,22 @@ def _job_root(j: sqlite3.Row) -> str | None:
     return j["cwd"]
 
 
-# the waiting entries per endpoint name (router/queue.py's _WAITING_SQL set, counted): one
-# parameter, now - QUEUE_LIVE_S
+# the waiting entries per endpoint name: the waiting set (``live.WAITING``, router/queue.py's
+# _WAITING_SQL set) counted over plain joins. One parameter, now - live.SERVER_LIVE_S
 _QUEUED_SQL = (
     "SELECT e.name, COUNT(*) AS n FROM queue_entries q JOIN jobs j ON j.id = q.job_id"
     " JOIN mcp_servers s ON s.id = q.owner_server JOIN endpoints e ON e.id = q.endpoint_id"
-    " WHERE q.admitted IS NULL AND j.status = 'queued'"
-    " AND s.stopped IS NULL AND s.updated IS NOT NULL AND s.updated >= ?"
+    " WHERE " + live.WAITING +
     " GROUP BY e.name"
 )
 
-# our admitted sessions per endpoint name: router/queue.py's occupancy set (``_occupancy_sql``:
-# admitted entries whose job is queued or running and whose owner beats), grouped by name.
-# Restated, not imported (stdlib plus db/derive only); tests/test_status.py pins both fragments
-# equal to queue.py's LIVE_FROM and _LIVE and the counts equal to queue.occupancy's. One
-# parameter, now - QUEUE_LIVE_S. The endpoints join is a CROSS JOIN too, so the planner keeps
-# the jobs-driven order instead of scanning endpoints outermost (tests/test_query_plans.py).
-_LIVE_FROM = (" FROM jobs j INDEXED BY jobs_status_finished_at"
-              " CROSS JOIN queue_entries q ON q.job_id = j.id"
-              " CROSS JOIN mcp_servers s ON s.id = q.owner_server")
-_LIVE = "(s.stopped IS NULL AND s.updated IS NOT NULL AND s.updated >= ?)"
+# our admitted sessions per endpoint name: the session set (``live.SESSIONS`` over
+# ``live.LIVE_FROM``, router/queue.py's occupancy set) grouped by name. The endpoints join is a
+# CROSS JOIN too, so the planner keeps the jobs-driven order instead of scanning endpoints
+# outermost (tests/test_query_plans.py). One parameter, now - live.SERVER_LIVE_S.
 _SESSIONS_SQL = (
-    "SELECT e.name, COUNT(*) AS n" + _LIVE_FROM + " CROSS JOIN endpoints e ON e.id = q.endpoint_id"
-    " WHERE j.status IN ('queued', 'running') AND q.admitted IS NOT NULL AND " + _LIVE +
+    "SELECT e.name, COUNT(*) AS n" + live.LIVE_FROM + " CROSS JOIN endpoints e ON e.id = q.endpoint_id"
+    " WHERE " + live.SESSIONS +
     " GROUP BY e.name"
 )
 
@@ -253,8 +248,9 @@ def collect(now: float | None = None, conn: sqlite3.Connection | None = None) ->
     endpoint header map, name -> ``sessions_text`` (spec "Access patterns": the status line's
     budget).
 
-    Live = ``stopped IS NULL`` and a heartbeat within 60 s, checked before the pid because pids
-    are reused. Their jobs are queued/running or finished within KEEP_FINISHED_S; the metrics
+    Live is the status line's rule, ``live.beat_then_pid_alive``: the heartbeat checked in the
+    read first, then the lenient pid, because pids are reused. Their jobs are queued/running or
+    finished within KEEP_FINISHED_S; the metrics
     are the spec's read-time derivations. Nothing is deleted here: rows are history. A machine
     with no database yet gets empty maps and no file created.
     """
@@ -266,12 +262,12 @@ def collect(now: float | None = None, conn: sqlite3.Connection | None = None) ->
         conn = db.open_db()
     try:
         servers = [
-            s for s in conn.execute(
-                "SELECT id, pid, owner FROM mcp_servers"
-                " WHERE stopped IS NULL AND updated >= ? AND pid IS NOT NULL",
-                (now - 60.0,),
+            s for s in conn.execute(  # the heartbeat narrows the read, hub.live owns the rule
+                "SELECT id, pid, owner, stopped, updated FROM mcp_servers s"
+                f" WHERE {live.LIVE_OWNER}",
+                (now - live.SERVER_LIVE_S,),
             ).fetchall()
-            if db.pid_alive(s["pid"])  # heartbeat first, pid second (spec Liveness)
+            if live.beat_then_pid_alive(s["stopped"], s["updated"], s["pid"], now)
         ]
         out: list[dict[str, Any]] = []
         for s in servers:
@@ -324,16 +320,16 @@ def collect(now: float | None = None, conn: sqlite3.Connection | None = None) ->
             for r in conn.execute(
                 "SELECT e.name, l.load FROM endpoint_load l JOIN endpoints e ON e.id = l.endpoint_id"
                 " WHERE l.updated >= ?",
-                (now - 60.0,),
+                (now - LOAD_SAMPLE_FRESH_S,),
             ).fetchall()
         }
         # status-sessions: our admitted sessions per endpoint name, any live session's (the
         # queue's occupancy set), counted when the line renders, so never a sample old
-        ours = {r["name"]: r["n"] for r in conn.execute(_SESSIONS_SQL, (now - QUEUE_LIVE_S,)).fetchall()}
+        ours = {r["name"]: r["n"] for r in conn.execute(_SESSIONS_SQL, (now - live.SERVER_LIVE_S,)).fetchall()}
         # router 14a: the jobs waiting in our queue per endpoint name, any live session's (the
         # queue's own waiting set: not admitted, job still queued, owner beating), counted here
         # so the token is as fresh as the line
-        queued = {r["name"]: r["n"] for r in conn.execute(_QUEUED_SQL, (now - QUEUE_LIVE_S,)).fetchall()}
+        queued = {r["name"]: r["n"] for r in conn.execute(_QUEUED_SQL, (now - live.SERVER_LIVE_S,)).fetchall()}
         loads: dict[str, str] = {}
         for name in dict.fromkeys([*samples, *ours, *queued]):
             text = sessions_text(samples.get(name), ours.get(name, 0), queued.get(name, 0))
