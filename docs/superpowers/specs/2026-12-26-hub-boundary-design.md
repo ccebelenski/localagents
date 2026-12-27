@@ -249,7 +249,12 @@ against the lines it cites and changes or sharpens the tables above.
     they move into `facts` in step 2. `beat` writes the heartbeat and makes sure the hub's
     own tick is running: the load sample, the stall scan and the repair of settled drops.
     The lost-job sweep is not part of the tick today (it runs at startup and inside a wait
-    on another process's job), and that does not change.
+    on another process's job), and that does not change. One deliberate change came with the
+    split (review of 7.5): the tick is no longer inside the heartbeat's loop, so a heartbeat
+    that starts failing no longer stops the load sample and the stall scan, and cancelling
+    the server's beat task does not stop the hub's tick. Before any `open_session` the hub's
+    session id is None and None is accepted as that session: calibration and the router's
+    tools start the beat loop without opening a session.
 13. **Fleet and config acts, as 7.6 builds them.** `fleet_view` leaves out `server_cwd` and
     also `guidance`: the guidance text is the MCP front's own prose, like a tool description.
     A tool's argument checks stay in the front when they need no config (`local_complete`'s
