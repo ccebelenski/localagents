@@ -739,42 +739,109 @@ def _truncate(task: str | None) -> str | None:
     return task if task is None or len(task) < 300 else task[:300] + "…"
 
 
-def summary_from_row(conn: sqlite3.Connection, row: sqlite3.Row, include_result: bool = True,
-                     now: float | None = None) -> dict:
-    """The full ``job_status`` dict for a ``jobs`` row read from the database — any server's
-    job: every column under its Job field name, the lookup ids resolved to model/endpoint/
-    base_url, worktree parsed from its JSON, metrics rebuilt from the seven columns or None,
-    plus every read-time derivation. Storage details (mcp_server_id, endpoint_id, model_id)
-    stay out; the id identifies the job (3.10f-1 dropped ``name``). Same keys as
-    ``Job.summary()`` for the same job.
+def elapsed_span(started_at: float | None, created_at: float | None,
+                 finished_at: float | None = None,
+                 now: float | None = None) -> float | None:
+    """The seconds a job spans — the one rule (story 7.3; spec "Single owners": a job's
+    elapsed time, one function where the code had seven). Its start is ``started_at``, or
+    ``created_at`` before it started; the span runs to ``finished_at`` when that is set, else
+    to ``now``, the caller's clock (``time.time()`` when none is given). None when no start is
+    known: showing "no start" is the caller's own choice (0, 0.0, None), as is rounding."""
+    start = started_at or created_at
+    if start is None:
+        return None
+    end = finished_at if finished_at is not None else (time.time() if now is None else now)
+    return end - start
+
+
+def summary_from_row(conn: sqlite3.Connection | None, row: sqlite3.Row | dict[str, Any],
+                     include_result: bool = True, now: float | None = None) -> dict:
+    """The full ``job_status`` dict for one job — the ONE builder of the job record (story 7.3;
+    spec "Single owners": the job record). ``row`` is any mapping carrying the ``jobs`` column
+    names: a ``sqlite3.Row`` read from the database (any server's job), or a live Job's own
+    mapping (``Job.row_mapping``, jobs.py) — which carries five keys no column holds, and each
+    is read from the mapping when present and derived when absent (the branches below, each
+    with its reason). Every column under its Job field name, the
+    lookup ids resolved to model/endpoint/base_url, worktree parsed from its JSON, metrics
+    rebuilt from the seven columns or None, plus every read-time derivation. Storage details
+    (mcp_server_id, endpoint_id, model_id) stay out; the id identifies the job (3.10f-1
+    dropped ``name``).
 
     A running job's ``elapsed_s`` is computed against ``now``, the caller's clock (a route passes
     its own; the seed's world runs on ``--now``), and only against ``time.time()`` when no clock
-    is given. A finished job's elapsed is its own span either way."""
+    is given. A finished job's elapsed is its own span either way.
+
+    ``conn is None``: a caller with no database — the Job built outside ``JobStore.new``. The
+    derived keys come back empty, the same keys and values ``Job.summary`` has always handed
+    out for one (the one branch below)."""
     from .db import state_dir  # lazy: the statusline path keeps this module light
 
     job_id = row["id"]
-    model = (
-        conn.execute("SELECT served_id FROM models WHERE id = ?", (row["model_id"],)).fetchone()
-        if row["model_id"] is not None else None
-    )
-    ep = (
-        conn.execute("SELECT name, base_url FROM endpoints WHERE id = ?", (row["endpoint_id"],)).fetchone()
-        if row["endpoint_id"] is not None else None
-    )
+    mem = set(row.keys())  # a Job's mapping carries keys a `jobs` row never has (story 7.3)
+    if "model" in mem:
+        # memory holds the names the job was submitted with; a row knows only its ids. Memory
+        # may lead the row's answer: a hand-built Job has no ids to resolve (names, not None),
+        # and a row whose name row was pruned resolves to None while the job still running in
+        # some process answers its own names. One branch for the trio: one resolution.
+        model_name, endpoint_name, base_url = row["model"], row["endpoint"], row["base_url"]
+    else:
+        model = (
+            conn.execute("SELECT served_id FROM models WHERE id = ?", (row["model_id"],)).fetchone()
+            if conn is not None and row["model_id"] is not None else None
+        )
+        ep = (
+            conn.execute("SELECT name, base_url FROM endpoints WHERE id = ?", (row["endpoint_id"],)).fetchone()
+            if conn is not None and row["endpoint_id"] is not None else None
+        )
+        model_name = model["served_id"] if model is not None else None
+        endpoint_name = ep["name"] if ep is not None else None
+        base_url = ep["base_url"] if ep is not None else None
     worktree = json.loads(row["worktree"]) if row["worktree"] is not None else None
     # the schema has no NOT NULL: name, created_at and worktree.path are read defensively
     wt_path = worktree.get("path") if isinstance(worktree, dict) else None
-    start = row["started_at"] or row["created_at"]
-    usage = usage_totals(conn, job_id)
+    if conn is not None:
+        # the spec's read-time derivations (the in-memory duplicates story 1.5b removed from
+        # Job): the job's own requests/tool_calls rows
+        usage = usage_totals(conn, job_id)
+        derived = {
+            "tool_calls": tool_call_count(conn, job_id),
+            "tool_counts": tool_counts(conn, job_id),
+            "tool_mix": tool_mix(conn, job_id, usage["output_tokens"], row["harness"]),
+            "errors": error_count(conn, job_id),
+            "last_tool": last_tool(conn, job_id, row["harness"]),
+            "files_touched": files_touched(conn, job_id, row["harness"]),
+            "ctx_tokens": ctx_tokens(conn, job_id),
+            "gen_tps": gen_tps(conn, job_id),
+            "prefill_tps": prefill_tps(conn, job_id),
+            "server_version": server_version(conn, row["mcp_server_id"]),
+        }
+    else:
+        # the one no-database branch (story 7.3, was Job.summary's): the same keys, empty
+        usage = None
+        derived = {
+            "tool_calls": 0,
+            "tool_counts": {},
+            "tool_mix": tool_mix(None, job_id, 0, row["harness"]),
+            "errors": 0,
+            "last_tool": None,
+            "files_touched": [],
+            "ctx_tokens": None,
+            "gen_tps": None,
+            "prefill_tps": None,
+            "server_version": None,
+        }
     d: dict = {
         "id": job_id,
         "task": _truncate(row["task"]),
-        "model": model["served_id"] if model is not None else None,
-        "endpoint": ep["name"] if ep is not None else None,
-        "base_url": ep["base_url"] if ep is not None else None,
+        "model": model_name,
+        "endpoint": endpoint_name,
+        "base_url": base_url,
         "cwd": row["cwd"],
-        "run_cwd": wt_path or row["cwd"],
+        # no column holds run_cwd: the runner moves a live job's to the worktree path when the
+        # worktree is made (runner.py:312), and run_agent/resume can name a run directory that
+        # is neither cwd nor a worktree path — memory may answer what the derivation (the row's
+        # worktree.path, else its cwd) cannot
+        "run_cwd": row["run_cwd"] if "run_cwd" in mem else (wt_path or row["cwd"]),
         "isolation": row["isolation"],
         "status": row["status"],
         "created_at": row["created_at"],
@@ -788,32 +855,28 @@ def summary_from_row(conn: sqlite3.Connection, row: sqlite3.Row, include_result:
         "worktree": summary_worktree(worktree),
         "diff_files": diff_files(worktree),
         "last_activity": row["last_activity"],
-        "log_dir": str(state_dir() / "jobs" / job_id),
+        # log_dir was never a column: a live job names the directory its store made, the row
+        # reader derives the conventional path from its own state_dir — a second server on a
+        # shared database with another state directory answers a different path
+        "log_dir": row["log_dir"] if "log_dir" in mem else str(state_dir() / "jobs" / job_id),
         "dump": bool(row["dump"]),
         "log_events": bool(row["log_events"]),
         "context": row["context"],
-        # router 12: shown on both sides (Job._SUMMARY_HIDDEN no longer hides them)
+        # router 12: shown on both sides (the record's key set is this builder's, and it
+        # includes them)
         "priority": row["priority"],
         "calibration": bool(row["calibration"]),
         "routed_by": json.loads(row["routed_by"]) if row["routed_by"] is not None else None,
         "harness": row["harness"],  # Epic 6.4
         "owner_session": row["owner_session"],
         "metrics": None if all(row[c] is None for c in _METRICS_COLUMNS) else {c: row[c] for c in _METRICS_COLUMNS},
-        # the spec's read-time derivations (the in-memory duplicates story 1.5b removed from Job)
         "usage": usage,
-        "tool_calls": tool_call_count(conn, job_id),
-        "tool_counts": tool_counts(conn, job_id),
-        "tool_mix": tool_mix(conn, job_id, usage["output_tokens"], row["harness"]),
-        "errors": error_count(conn, job_id),
-        "last_tool": last_tool(conn, job_id, row["harness"]),
-        "files_touched": files_touched(conn, job_id, row["harness"]),
-        "ctx_tokens": ctx_tokens(conn, job_id),
-        "gen_tps": gen_tps(conn, job_id),
-        "prefill_tps": prefill_tps(conn, job_id),
-        "server_version": server_version(conn, row["mcp_server_id"]),
+        **derived,
     }
-    end = row["finished_at"] if row["finished_at"] is not None else (time.time() if now is None else now)
-    d["elapsed_s"] = round(end - start, 1) if start is not None else 0
+    # the clock is read here, after the derive reads, as before story 7.3 (the caller's
+    # `now` when one is given; only a live job's span uses time.time() itself)
+    span = elapsed_span(row["started_at"], row["created_at"], row["finished_at"], now)
+    d["elapsed_s"] = round(span, 1) if span is not None else 0
     if not include_result:
         d.pop("result")
     return d

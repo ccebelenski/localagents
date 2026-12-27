@@ -260,8 +260,12 @@ def _job_entry(conn: sqlite3.Connection, j: sqlite3.Row, now: float, frozen: boo
     if frozen and j["finished_at"] is None:
         elapsed = None
     else:
-        clock = j["finished_at"] if frozen else now
-        elapsed = round(clock - start, 1) if start is not None else None
+        # derive's one elapsed rule (story 7.3); this entry's own form is left here: the
+        # frozen row reads its finish (the run's length, static), a live row counts to now,
+        # and no start is shown as None
+        span = derive.elapsed_span(j["started_at"], j["created_at"],
+                                   j["finished_at"] if frozen else None, now)
+        elapsed = round(span, 1) if span is not None else None
     ctx = derive.ctx_tokens(conn, jid)
     tps = derive.gen_tps(conn, jid)
     prefill = derive.prefill_tps(conn, jid)

@@ -10,7 +10,7 @@ import shutil
 import sqlite3
 import sys
 import time
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
@@ -264,13 +264,13 @@ class Job:
     # first three decide the NULL-on-reset rule
     _METRIC_COLUMNS = derive._METRICS_COLUMNS
     _METRIC_COUNTERS = _METRIC_COLUMNS[:3]  # generated_tokens, prompt_tokens_processed, prompt_tokens_cached
-    # storage details: summary()/job_status shows the job, and the id identifies it; the id
-    # columns resolve to model/endpoint/base_url there (DeepSeek review of 1.2). gates stays
-    # hidden (the scorecard's evidence, not the job's state) and levers is runtime-only.
-    # priority, calibration and routed_by are shown since router 12 (the phase-2 deferral:
-    # derive.summary_from_row reads them too, so the parity contract
-    # test_summary_and_summary_from_row_agree pins still holds).
-    _SUMMARY_HIDDEN = ("mcp_server_id", "endpoint_id", "model_id", "gates", "levers")
+    # the columns _row_update writes, in the statement's order — values from row_mapping().
+    # What the job record shows is derive.summary_from_row's key set, not a list here: the id
+    # columns resolve to model/endpoint/base_url there, and gates (the scorecard's evidence,
+    # not the job's state) and levers (runtime-only) are simply not builder keys.
+    _ROW_UPDATE_COLUMNS = ("status", "started_at", "finished_at", "updated", "session_id",
+                           "result", "error", "last_activity", "num_turns", "compactions",
+                           "context", *derive._METRICS_COLUMNS, "worktree", "gates", "routed_by")
 
     @property
     def held_open(self) -> bool:
@@ -302,29 +302,70 @@ class Job:
                 out[i] = int(round(out[i]))
         return out
 
+    def row_mapping(self) -> dict[str, Any]:
+        """This job's row as a mapping keyed by the ``jobs`` column names, each value exactly
+        as the column would hold it (story 7.3, spec "Single owners": the job record): JSON
+        text for ``worktree``, ``gates`` and ``routed_by``; the seven metric columns from
+        ``_metric_values()``; ``model_id``, ``endpoint_id`` and ``mcp_server_id`` as they
+        are; ``updated`` fresh for this call.
+
+        One mapping, three readers: ``_row_update`` builds its UPDATE parameters from it,
+        ``JobStore.new`` builds its INSERT, and ``Job.summary`` hands it to
+        ``derive.summary_from_row`` — so the writes and the record can never read different
+        values.
+
+        It also carries the five keys no ``jobs`` column holds — ``run_cwd``, ``log_dir``,
+        ``model``, ``endpoint``, ``base_url`` — which ``summary_from_row`` reads from the
+        mapping when present and derives when absent (a row read from the database never has
+        them). Why memory may differ there is said at each branch in the builder."""
+        return {
+            "id": self.id,
+            "mcp_server_id": self.mcp_server_id,
+            "endpoint_id": self.endpoint_id,
+            "model_id": self.model_id,
+            "task": self.task,
+            "cwd": self.cwd,
+            "isolation": self.isolation,
+            "status": self.status,
+            "created_at": self.created_at,
+            "started_at": self.started_at,
+            "finished_at": self.finished_at,
+            "updated": time.time(),
+            "session_id": self.session_id,
+            "result": self.result,
+            "error": self.error,
+            "last_activity": self.last_activity,
+            "num_turns": self.num_turns,
+            "compactions": self.compactions,
+            "context": self.context,
+            **dict(zip(self._METRIC_COLUMNS, self._metric_values())),
+            "worktree": json.dumps(self.worktree) if self.worktree is not None else None,
+            "gates": json.dumps(self.gates) if self.gates is not None else None,
+            "routed_by": json.dumps(self.routed_by) if self.routed_by is not None else None,
+            "dump": 1 if self.dump else 0,
+            "log_events": 1 if self.log_events else 0,
+            "priority": self.priority,
+            "calibration": 1 if self.calibration else 0,
+            "harness": self.harness,
+            "owner_session": self.owner_session,
+            # keys a `jobs` row does not have (docstring):
+            "run_cwd": self.run_cwd,
+            "log_dir": self.log_dir,
+            "model": self.model,
+            "endpoint": self.endpoint,
+            "base_url": self.base_url,
+        }
+
     def _row_update(self) -> None:
         if self._conn is None:
             return  # a Job built outside JobStore.new has no row
-        met = self._metric_values()
+        m = self.row_mapping()
         try:
             with db.immediate(self._conn):
                 self._conn.execute(
-                    """UPDATE jobs SET status = ?, started_at = ?, finished_at = ?, updated = ?,
-                       session_id = ?, result = ?, error = ?, last_activity = ?, num_turns = ?,
-                       compactions = ?, context = ?, generated_tokens = ?,
-                       prompt_tokens_processed = ?,
-                       prompt_tokens_cached = ?, cache_hit_ratio = ?, prompt_tps = ?,
-                       generate_tps = ?, spec_decode_acceptance = ?, worktree = ?, gates = ?,
-                       routed_by = ?
-                       WHERE id = ?""",
-                    (self.status, self.started_at, self.finished_at, time.time(), self.session_id,
-                     self.result, self.error, self.last_activity, self.num_turns,
-                     self.compactions, self.context,
-                     *met,
-                     json.dumps(self.worktree) if self.worktree is not None else None,
-                     json.dumps(self.gates) if self.gates is not None else None,
-                     json.dumps(self.routed_by) if self.routed_by is not None else None,
-                     self.id),
+                    f"UPDATE jobs SET {', '.join(f'{c} = ?' for c in self._ROW_UPDATE_COLUMNS)}"
+                    " WHERE id = ?",
+                    [m[c] for c in self._ROW_UPDATE_COLUMNS] + [m["id"]],
                 )
         except sqlite3.Error as e:
             # the database observes the job; a locked or broken db must never fail the job itself
@@ -443,54 +484,13 @@ class Job:
         return self._done.is_set()
 
     def summary(self, include_result: bool = True) -> dict[str, Any]:
-        d = {
-            f.name: getattr(self, f.name)
-            for f in fields(self)
-            if not f.name.startswith("_") and f.name not in self._SUMMARY_HIDDEN
-        }
-        # a copy: the caller must not hold the job's own dict (story 1.9 item 1); its file list
-        # rides once, as diff_files (derive's two helpers, which summary_from_row calls too)
-        d["diff_files"] = derive.diff_files(self.worktree)
-        if d["worktree"] is not None:
-            d["worktree"] = derive.summary_worktree(d["worktree"])
-        if d["routed_by"] is not None:  # the same copy rule (router 12)
-            d["routed_by"] = dict(d["routed_by"])
-        start = self.started_at or self.created_at  # None only for a hand-built Job: 0, as summary_from_row
-        d["elapsed_s"] = round((self.finished_at or time.time()) - start, 1) if start is not None else 0
-        d["task"] = derive._truncate(self.task)  # the row summary's own cut
-        met = self._metric_values()  # the row's rule, as derive.summary_from_row reads it back
-        d["metrics"] = None if all(v is None for v in met) else dict(zip(self._METRIC_COLUMNS, met))
-        if not include_result:
-            d.pop("result", None)
-        # the duplicated values come from the rows (spec "Derivations"); a Job built outside
-        # JobStore.new has no rows: the same keys, empty. derive.summary_from_row builds these
-        # same keys for a job read straight from the database.
-        conn = self._conn
-        if conn is not None:
-            d["usage"] = derive.usage_totals(conn, self.id)
-            d["tool_calls"] = derive.tool_call_count(conn, self.id)
-            d["tool_counts"] = derive.tool_counts(conn, self.id)
-            d["tool_mix"] = derive.tool_mix(conn, self.id, d["usage"]["output_tokens"], self.harness)
-            d["errors"] = derive.error_count(conn, self.id)
-            d["last_tool"] = derive.last_tool(conn, self.id, self.harness)
-            d["files_touched"] = derive.files_touched(conn, self.id, self.harness)
-            d["ctx_tokens"] = derive.ctx_tokens(conn, self.id)
-            d["gen_tps"] = derive.gen_tps(conn, self.id)
-            d["prefill_tps"] = derive.prefill_tps(conn, self.id)
-            d["server_version"] = derive.server_version(conn, self.mcp_server_id)
-        else:
-            d["usage"] = None
-            d["tool_calls"] = 0
-            d["tool_counts"] = {}
-            d["tool_mix"] = derive.tool_mix(None, self.id, 0, self.harness)
-            d["errors"] = 0
-            d["last_tool"] = None
-            d["files_touched"] = []
-            d["ctx_tokens"] = None
-            d["gen_tps"] = None
-            d["prefill_tps"] = None
-            d["server_version"] = None
-        return d
+        """The job's record: the one builder (``derive.summary_from_row``, story 7.3) fed with
+        this job's own mapping — so an in-process job reports what memory knows, even when its
+        last row write failed (the swallowed-write rule above), and every copy and cut the
+        summary has always made (story 1.9 item 1: never the job's own dict) is the builder's
+        JSON round trip. A Job built outside ``JobStore.new`` (``_conn is None``) gets the
+        same keys with the same empty derivations, the builder's one no-database branch."""
+        return derive.summary_from_row(self._conn, self.row_mapping(), include_result=include_result)
 
     # ----- logging -----
     def log_event(self, obj: Any) -> None:
@@ -529,6 +529,14 @@ class JobStore:
     # describable by describe_server(): server attributes the status line needs that are not known
     # at process start. Names never reach SQL unchecked; pid/owner/started are set by _open alone.
     _SERVER_COLS = ("config", "transport", "shim_port")
+
+    # the columns a job row is born with (the INSERT in new, values from Job.row_mapping —
+    # story 7.3, like the UPDATE). The rest (started_at, compactions, the metrics…) stay at
+    # their NULL defaults today and must stay out: they have no value at birth.
+    _INSERT_COLUMNS = ("id", "mcp_server_id", "endpoint_id", "model_id", "task", "cwd",
+                       "isolation", "status", "created_at", "updated", "dump", "log_events",
+                       "worktree", "context", "num_turns", "last_activity", "priority",
+                       "calibration", "routed_by", "harness", "owner_session")
 
     def __init__(self) -> None:
         self.jobs: dict[str, Job] = {}
@@ -581,7 +589,7 @@ class JobStore:
         at all, so no job row can exist without its entry (a job without its entry would be
         counted by nothing and admitted by nothing)."""
         jid = db.new_uuid()
-        created_at = kw.setdefault("created_at", time.time())
+        kw.setdefault("created_at", time.time())  # the field; the INSERT writes it via row_mapping
         # open the database (and this server's row) before anything is made on disk: a failed
         # first open must leave no job directory behind (review of 1.7, finding 7)
         server_id, conn = self.server_id, self.conn
@@ -600,19 +608,11 @@ class JobStore:
                 )
                 model_id = db.lookup_id(self.conn, "models", served_id=job.model)
                 job.endpoint_id, job.model_id = endpoint_id, model_id
+                vals = job.row_mapping()  # the one mapping (story 7.3): the row is born from it
                 self.conn.execute(
-                    """INSERT INTO jobs (id, mcp_server_id, endpoint_id, model_id, task, cwd,
-                                         isolation, status, created_at, updated, dump, log_events, worktree,
-                                         context, num_turns, last_activity, priority, calibration,
-                                         routed_by, harness, owner_session)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (jid, self.server_id, endpoint_id, model_id, job.task, job.cwd, job.isolation,
-                     job.status, created_at, time.time(), 1 if job.dump else 0, 1 if job.log_events else 0,
-                     json.dumps(job.worktree) if job.worktree is not None else None,
-                     job.context, job.num_turns, job.last_activity,
-                     job.priority, 1 if job.calibration else 0,
-                     json.dumps(job.routed_by) if job.routed_by is not None else None,
-                     job.harness, job.owner_session),
+                    f"INSERT INTO jobs ({', '.join(self._INSERT_COLUMNS)})"
+                    f" VALUES ({', '.join('?' for _ in self._INSERT_COLUMNS)})",
+                    [vals[c] for c in self._INSERT_COLUMNS],
                 )
                 if on_insert is not None:
                     on_insert(self.conn, job)

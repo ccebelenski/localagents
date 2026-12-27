@@ -302,10 +302,14 @@ async def set_sampling(
 
 
 def _elapsed(job: Job) -> float:
-    """Seconds since the job started: 0.0 when neither started_at nor created_at is set, the
-    rule summary() already follows for a hand-built Job (story 1.9 item 2)."""
-    start = job.started_at or job.created_at
-    return round(time.time() - start, 1) if start is not None else 0.0
+    """Seconds the job spans, derive.elapsed_span over its own timestamps: a job whose
+    finished_at is set reports its own span and no longer grows (spec "Deliberate changes",
+    2: a progress line for a job that has finished and not yet settled stops counting at its
+    finish). 0.0 when neither started_at nor created_at is set, the rule summary() already
+    follows for a hand-built Job (story 1.9 item 2); the 0.0 and the rounding are this
+    line's own."""
+    span = derive.elapsed_span(job.started_at, job.created_at, job.finished_at)
+    return round(span, 1) if span is not None else 0.0
 
 
 def _progress_reporter(ctx: Context | None):
@@ -349,10 +353,11 @@ def _progress_reporter(ctx: Context | None):
 
 
 def _progress_rows(job_ids: list[str]) -> dict[str, Any]:
-    """The rows _report_many's line reads for another server's jobs (None: no such row)."""
+    """The rows _report_many's line reads for another server's jobs (None: no such row).
+    finished_at rides because the line's span stops at it (spec "Deliberate changes", 2)."""
     return {
         jid: store.conn.execute(
-            "SELECT status, started_at, created_at, num_turns FROM jobs WHERE id = ?", (jid,)
+            "SELECT status, started_at, created_at, finished_at, num_turns FROM jobs WHERE id = ?", (jid,)
         ).fetchone()
         for jid in job_ids
     }
@@ -409,8 +414,9 @@ async def _report_many(ctx: Context, job_ids: list[str]) -> None:
                 parts.append(f"{jid}: ?")  # the read failed, or the row is gone (the wait answers that)
             else:
                 row = rows[jid]
-                start = row["started_at"] or row["created_at"]  # summary_from_row's elapsed rule
-                elapsed = int(time.time() - start) if start is not None else 0
+                # the one elapsed rule, finish included (spec "Deliberate changes", 2)
+                span = derive.elapsed_span(row["started_at"], row["created_at"], row["finished_at"])
+                elapsed = int(span) if span is not None else 0
                 line = waiting(jid, None) if row["status"] == "queued" else None
                 plain = f"{row['status']} {elapsed}s, {row['num_turns']} turns"
                 parts.append(f"{jid}: {line or plain}")
@@ -590,8 +596,9 @@ async def _wait_foreign(job_id: str, timeout_s: float, ctx: Context | None) -> d
             store.mark_lost_jobs()  # the spec's sweep, this time driven by the wait itself
             next_sweep += sweep_s
         if ctx is not None and time.monotonic() >= next_progress:
-            start = row["started_at"] or row["created_at"]  # summary_from_row's elapsed rule
-            elapsed = int(time.time() - start) if start is not None else 0
+            # the one elapsed rule, finish included (spec "Deliberate changes", 2)
+            span = derive.elapsed_span(row["started_at"], row["created_at"], row["finished_at"])
+            elapsed = int(span) if span is not None else 0
             msg = queued or f"{row['status']}: {elapsed}s, {row['num_turns']} turns"
             try:
                 conn = store.conn
@@ -1279,11 +1286,15 @@ async def wait_jobs(
                 if row["status"] in _TERMINAL_STATUSES:
                     done.append(_row_summary(row))
                 else:
-                    # the same entry keys an in-process running entry carries, read off the row
-                    start = row["started_at"] or row["created_at"]
+                    # the same entry keys an in-process running entry carries, read off the
+                    # row. The span is asked without the finish: this dict entry is stopped by
+                    # the wait seeing the status turn terminal, not at finished_at — the
+                    # deliberate-change list (spec "Deliberate changes", 2) is the progress
+                    # lines, which the in-process sibling's _elapsed belongs to.
+                    span = derive.elapsed_span(row["started_at"], row["created_at"])
                     running.append({
                         "id": row["id"], "status": row["status"],
-                        "elapsed_s": round(time.time() - start, 1) if start is not None else 0.0,
+                        "elapsed_s": round(span, 1) if span is not None else 0.0,
                         "num_turns": row["num_turns"],
                     })
     except (sqlite3.Error, db.SchemaError) as e:

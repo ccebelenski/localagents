@@ -7,6 +7,7 @@ so do the waits (row-polling); only cancel_job and run_agent(resume_job=) still 
 import asyncio
 import json
 import re
+import sqlite3
 import time
 
 import pytest
@@ -193,13 +194,37 @@ def test_summary_from_row_without_metrics_or_worktree(monkeypatch, tmp_path):
     assert s["files_touched"] == [] and s["ctx_tokens"] is None and s["gen_tps"] is None
 
 
-def test_summary_and_summary_from_row_agree_for_the_same_job(monkeypatch, tmp_path):
-    """The in-process summary() and the row-derived summary_from_row produce the same dict."""
+def test_a_failed_row_write_leaves_the_record_reading_memory(monkeypatch, tmp_path):
+    """Story 7.3 (replaces test_summary_and_summary_from_row_agree_for_the_same_job, which by
+    then compared one builder with itself): the record of a live job is never stale. A job
+    whose row write FAILED still reports its in-memory state in job.summary(), and
+    summary_from_row over the stored row reports the stored one — one builder, two mappings.
+
+    Built, not mocked: the job's connection is wrapped so every jobs UPDATE fails the way a
+    locked database does (_row_update's swallowed-write rule keeps the job alive through it);
+    the transaction control, the reads and the requests/tool_calls rows pass through to the
+    store's own connection, so the two views differ only by that one failed UPDATE."""
     store = _store(monkeypatch, tmp_path)
     job = _new(store, context=131072)
+
+    class LockedJobs:
+        """A connection whose jobs-UPDATE always fails; everything else is the real one."""
+
+        def __init__(self, conn):
+            self._conn = conn
+
+        def execute(self, sql, parameters=()):
+            if sql.lstrip().upper().startswith("UPDATE JOBS"):
+                raise sqlite3.OperationalError("database is locked")
+            return self._conn.execute(sql, parameters)
+
+        def __getattr__(self, name):
+            return getattr(self._conn, name)
+
+    job._conn = LockedJobs(store.conn)
     job.status, job.started_at, job.finished_at = "succeeded", 1000.0, 1060.0
     job.result, job.num_turns, job.session_id, job.last_activity = "all done", 3, "sess-1", "Edit /a.py"
-    job.changed()
+    job.changed()  # the UPDATE fails and is swallowed; memory is now ahead of the row
     job.record_request({
         "t": 1050.0, "path": "/v1/messages", "status": 200, "ms": 2000,
         "usage": {"input_tokens": 100, "output_tokens": 80, "cache_read_input_tokens": 900},
@@ -207,8 +232,16 @@ def test_summary_and_summary_from_row_agree_for_the_same_job(monkeypatch, tmp_pa
     job.record_tool_call(1052.0, "Edit", "u1", "/a.py")
     job.record_tool_result("u1", 1053.0, False)
     row = store.conn.execute("SELECT * FROM jobs WHERE id = ?", (job.id,)).fetchone()
-    assert job.summary() == derive.summary_from_row(store.conn, row)
-    assert job.summary(include_result=False) == derive.summary_from_row(store.conn, row, include_result=False)
+
+    mem = job.summary()
+    assert mem["status"] == "succeeded" and mem["result"] == "all done"
+    assert mem["num_turns"] == 3 and mem["elapsed_s"] == 60.0
+    stored = derive.summary_from_row(store.conn, row)
+    assert stored["status"] == "queued" and stored["result"] is None
+    assert stored["num_turns"] == 0 and stored["finished_at"] is None
+    # the rows the UPDATE could not carry still ride both views (they were real writes)
+    assert mem["tool_calls"] == stored["tool_calls"] == 1
+    assert "result" not in job.summary(include_result=False)
 
 
 def test_summary_hands_out_a_copy_of_the_worktree(monkeypatch, tmp_path):
@@ -1059,6 +1092,22 @@ def test_wait_jobs_running_elapsed_survives_a_job_with_no_timestamps(monkeypatch
     out = asyncio.run(server.wait_jobs([job.id], timeout_s=0.01))
     assert out["outcome"] == "timeout"
     assert out["running"][0]["elapsed_s"] == 0.0
+
+
+def test_a_finished_unsettled_job_stops_counting_at_its_finish(monkeypatch, tmp_path):
+    """Deliberate changes, 2 (docs/superpowers/specs/2026-12-26-hub-boundary-design.md): a
+    progress line for a job that has finished and not yet settled stops counting at its
+    finish. Story 7.3 gave the span one owner and taught it the finish: _elapsed reads
+    finished_at - started_at whatever the wall clock says, and so does the wait's running
+    entry built from it. Before story 7.3 both ignored finished_at and grew with the clock.
+    """
+    job = _new(server.store)
+    job.status, job.started_at, job.finished_at = "succeeded", 1000.0, 1060.0
+    assert not job.settled  # exactly the state the deliberate change names
+    assert server._elapsed(job) == 60.0
+    out = asyncio.run(server.wait_jobs([job.id], timeout_s=0.01))
+    assert out["outcome"] == "timeout"
+    assert out["running"][0]["elapsed_s"] == 60.0
 
 
 def test_a_running_entrys_elapsed_is_a_float_on_both_paths(monkeypatch, tmp_path):

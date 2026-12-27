@@ -395,10 +395,19 @@ def _cal_mark(e: dict[str, Any]) -> str:
     return ("cal " if e.get("calibration") else "") + ("" if harness == DEFAULT_HARNESS else f"{harness} ")
 
 
+def _head_elapsed(e: dict[str, Any], now: float) -> str:
+    """The head's elapsed text, shared by render_entry and _job_row: derive's one span rule
+    (story 7.3). The entry's ``started_at`` is already started_at-or-created_at (collect's
+    reduction, :297 above), so the line passes `now` as the rule's second start candidate: an
+    entry with no start at all counts from now, exactly as these heads did before the span
+    had one owner, and `or None` keeps the finished_at-or-now fallback identical."""
+    span = derive.elapsed_span(e.get("started_at"), now, e.get("finished_at") or None, now)
+    return fmt_elapsed(span)
+
+
 def render_entry(e: dict[str, Any], now: float) -> str:
-    end = e.get("finished_at") or now
     head = (f"{MARK.get(e.get('status', ''), '?')} {_cal_mark(e)}"
-            f"{short_model(e.get('model', ''))} {fmt_elapsed(end - (e.get('started_at') or now))}")
+            f"{short_model(e.get('model', ''))} {_head_elapsed(e, now)}")
     bits = _entry_bits(e)
     if not bits:
         return head
@@ -408,9 +417,8 @@ def render_entry(e: dict[str, Any], now: float) -> str:
 def _job_row(e: dict[str, Any], now: float) -> str:
     """One indented multi-line row (story 1.11): the same head as render_entry, the row's
     bits joined by ` · `."""
-    end = e.get("finished_at") or now
     head = (f"  {MARK.get(e.get('status', ''), '?')} {_cal_mark(e)}"
-            f"{short_model(e.get('model', ''))} {fmt_elapsed(end - (e.get('started_at') or now))}")
+            f"{short_model(e.get('model', ''))} {_head_elapsed(e, now)}")
     bits = _row_bits(e)
     if not bits:
         return head
