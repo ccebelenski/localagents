@@ -536,13 +536,17 @@ against the lines it cites and changes or sharpens the tables above.
 
 ## Deliberate changes
 
-Everything else behaves as before. These three do not, and each is pinned by a test that names
-this section:
+Everything else behaves as before. These do not, and each is pinned by a test that names
+this section (the fourth gets its test in 7.9):
 
 1. A queued job's cancel is one transaction (the audit's `cancel_job` Act B).
 2. A progress line for a job that has finished and not yet settled stops counting at its
    finish (`server.py:304-308` ignores `finished_at`).
 3. Two concurrent `register_endpoint` or `set_sampling` calls no longer lose an update.
+4. A session re-invoked after its result, whose held-open line the stall scan had overwritten
+   with its notice, shows "re-invoked after its result". Before 7.8b the notice stayed until
+   the next message that wrote an activity. The harness now reads its own record, not the
+   hub's, and the session is no longer stalled at that point (review of 7.8b, 2026-12-27).
 
 ## The boundary test
 
