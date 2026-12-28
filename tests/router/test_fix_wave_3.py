@@ -359,8 +359,8 @@ def test_a_diverted_queued_job_returns_to_the_best_row_when_it_frees(two_rows, m
     async def go():
         router = reg.endpoints["auto"]
         router.divert_after_min = 120.0
-        routed = await dispatch.route(reg, store.conn, router, "build it", "/w", "normal",
-                                      brief_text="build it")
+        routed = await dispatch.route(reg, store.conn, router,
+                                      "normal", brief_text="build it")
         job = _routed_job(routed)
         enqueued = _entry(job.id)["enqueued"]
         router.divert_after_min = 10.0   # the next wake diverts to second, where the race waits
@@ -398,8 +398,8 @@ def test_an_admitted_entry_never_moves(two_rows):
         router = reg.endpoints["auto"]
         occ = _occupant(reg, "first", "model-a")
         router.divert_after_min = 0.0   # best busy: the decision diverts to second at once
-        routed = await dispatch.route(reg, store.conn, router, "build it", "/w", "normal",
-                                      brief_text="build it")
+        routed = await dispatch.route(reg, store.conn, router,
+                                      "normal", brief_text="build it")
         assert routed.decision.divert and routed.resolution.endpoint.name == "second"
         job = _routed_job(routed)
         with db.immediate(store.conn):   # admitted on second (its wake's return not yet seen)
@@ -660,7 +660,7 @@ def _stalled_pair(reg):
     async def go():
         out = []
         for _ in range(2):
-            routed = await dispatch.route(reg, store.conn, reg.endpoints["auto"], "build it", "/w",
+            routed = await dispatch.route(reg, store.conn, reg.endpoints["auto"],
                                           "normal", brief_text="build it")
             job = _routed_job(routed)
             job.status, job.started_at = "running", time.time() - 1200
@@ -789,8 +789,8 @@ def test_garbled_ticket_flags_never_raise_on_the_admission_path(two_rows):
         occ = _occupant(reg, "first", "model-a")
         router = reg.endpoints["auto"]
         router.divert_after_min = 120.0
-        routed = await dispatch.route(reg, store.conn, router, "build it", "/w", "normal",
-                                      brief_text="build it")
+        routed = await dispatch.route(reg, store.conn, router,
+                                      "normal", brief_text="build it")
         job = _routed_job(routed)
         with db.immediate(store.conn):
             store.conn.execute("UPDATE router_tickets SET flags = '{not json' WHERE job_id = ?", (job.id,))

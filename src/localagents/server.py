@@ -11,7 +11,6 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Any
 
-import httpx
 from mcp.server.mcpserver import Context, MCPServer
 from pydantic import Field
 
@@ -431,7 +430,7 @@ async def local_complete(
                                "sampling": call})
 
 
-def _startup_writes(store, transport: str) -> dict[str, Any]:
+def _startup_writes(transport: str) -> dict[str, Any]:
     """The session opens here (story 7.5): the hub's ``open_session`` fills the row the status
     line hangs its jobs on (transport; the config path too, which the hub reads from the
     registry itself since 7.10a) and, on this first call, sweeps the jobs a crashed server
@@ -440,8 +439,8 @@ def _startup_writes(store, transport: str) -> dict[str, Any]:
     broken database costs the write that failed, never the server (story 1.7 item 4,
     finding 11). Returns the act's ``{"session_id": ...}`` for main's atexit.
     Factor of main(), so a test can drive it without mcp.run(); the hub reaches the store
-    through ``store_of`` (``boot.store``), so a test that passes its own store binds it as
-    ``boot.store`` first."""
+    through ``store_of`` (``boot.store``), so a test that needs its own store binds it as
+    ``boot.store`` first (the store parameter went with story 7.11: the body never read it)."""
     session = hub.open_session({"transport": transport})
     # story 1.7 item 6: the pre-1.5a status/<pid>.json files are dead weight — the tables and
     # the heartbeat replaced them, and no code reads or writes that directory any more
@@ -492,7 +491,7 @@ def main() -> None:
     # server's jobs), and marks the row stopped at exit through the hub's close act. Retention
     # needs no startup call of its own since 7.10a: the hub tick prunes on its first sweep
     # (hub/tick.py, _prune_if_due), which the beat loop starts as soon as this serves.
-    _startup_writes(boot.store, a.transport)
+    _startup_writes(a.transport)
     atexit.register(_close_session)
     if a.client:
         clients.apply(mcp, a.client)

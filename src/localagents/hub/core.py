@@ -30,7 +30,7 @@ from ..jobs import Job, JobStore, TERMINAL_STATUSES, oldest_first, state_dir
 from ..registry import Registry, config_path
 from ..router import dispatch
 from ..router import queue as router_queue
-from . import fleet, tick, waits
+from . import fleet, live, tick, waits
 
 # tests/conftest.py flips this true for the whole suite (the boundary test, 3).
 CHECK_DATA = False
@@ -192,14 +192,15 @@ def _row_summary(conn: Any, row: Any, include_result: bool = True) -> dict[str, 
 
 
 # list_jobs(all=True), keyed by include_finished; module-level so tests/test_query_plans.py
-# pins their EXPLAIN QUERY PLAN (3.9E audit). The live-only filter is the status IN form —
-# the same set as NOT IN ``_TERMINAL_STATUSES`` under db.py's status CHECK, but the IN form is
+# pins their EXPLAIN QUERY PLAN (3.9E audit). The live-only filter is the status IN form
+# (``live.LIVE_STATUS_IN``, built from ``live.LIVE_STATUSES``, story 7.11) — the same set as
+# NOT IN ``jobs.TERMINAL_STATUSES`` under db.py's status CHECK, but the IN form is
 # the one whose plan seeks jobs(status, finished_at) instead of walking jobs(created_at).
 _LIST_JOBS_SQL = {
     True: "SELECT * FROM (SELECT *, rowid AS _rowid FROM jobs"
           " ORDER BY created_at DESC, rowid DESC LIMIT ?) ORDER BY created_at, _rowid",
     False: "SELECT * FROM (SELECT *, rowid AS _rowid FROM jobs"
-           " WHERE status IN ('queued', 'running')"
+           f" WHERE status {live.LIVE_STATUS_IN}"
            " ORDER BY created_at DESC, rowid DESC LIMIT ?) ORDER BY created_at, _rowid",
 }
 
@@ -424,11 +425,11 @@ class Hub:
         # it first) and first in ASC (so the outer re-sort puts it at the oldest end) — no
         # `created_at IS NULL` term needed, and none wanted: it would break the index scan the
         # inner query relies on (review of 1.8). The live-only branch's predicate (3.9E finding
-        # E3) is `status IN ('queued', 'running')`, not the same-set `NOT IN` over
-        # ``_TERMINAL_STATUSES``: under ``_V1``'s status CHECK both select the live jobs, but only
-        # the IN form's plan is a seek of jobs(status, finished_at) — the NOT IN form walks the
-        # whole jobs_created_at index over every job ever run (tests/test_query_plans.py pins both
-        # plans).
+        # E3) is the live-status IN form (``live.LIVE_STATUS_IN``, story 7.11), not the same-set
+        # ``NOT IN`` over ``jobs.TERMINAL_STATUSES``: under ``_V1``'s status CHECK both select the
+        # live jobs, but only the IN form's plan is a seek of jobs(status, finished_at) — the
+        # NOT IN form walks the whole jobs_created_at index over every job ever run (tests/
+        # test_query_plans.py pins both plans).
         try:
             rows = store.conn.execute(
                 _LIST_JOBS_SQL[include_finished],

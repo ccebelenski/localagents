@@ -285,3 +285,85 @@ def test_events_that_are_not_dicts_lack_a_key_or_misjudge_write_raise(hub_store)
         with pytest.raises(ValueError):
             hub_report.apply(job, [{"kind": "log", "text": "not applied"}, ev])
     assert _transcript(job) == ""  # every refusal applied none of its list
+
+
+# --- story 7.11 (b): the state fields and the row (the spec's "one owner or a test that they agree")
+#
+# STATE_FIELDS (hub/report.py) and _ROW_UPDATE_COLUMNS (jobs.py) are different lists on purpose:
+# not every state field is a column (``tasks``, ``after_result``, ``result_at``, ``session_over``
+# live in memory; ``run_cwd`` rides no jobs row — row_mapping says so). What IS true, and what
+# these tests pin so a rename or a new field cannot drift past: every STATE_FIELDS value is an
+# attribute a fresh Job has; every value that is ALSO a jobs column is written by the row update
+# (or named here with its reason); and each such field, reported with a row write, lands in the
+# row — the pattern tests/test_hub_boundary.py's test_report_act_lands_on_the_live_record_and_the_rows
+# holds, over the store's own report.
+
+# one value per column-backed state field, for the landing test below, keyed by the wire name
+_STATE_VALUES = {
+    "session_id": "s-9",
+    "result": "the result",
+    "error": "an error",
+    "num_turns": 3,
+    "compactions": 2,
+    "last_activity": "[assistant] hi",
+    "worktree": {"repo": "/r", "root": "/r", "path": "/r/p", "branch": "b", "base": "c"},
+}
+
+
+def _jobs_columns(store) -> set[str]:
+    """The jobs table's columns, read from the fresh database's own table_info, never restated."""
+    return {r[1] for r in store.conn.execute("PRAGMA table_info(jobs)")}
+
+
+def _column_backed(store) -> dict[str, str]:
+    """wire name -> Job attribute, for the STATE_FIELDS entries whose attribute is a jobs column."""
+    columns = _jobs_columns(store)
+    return {w: a for w, a in hub_report.STATE_FIELDS.items() if a in columns}
+
+
+def test_every_state_field_value_is_an_attribute_of_a_fresh_job():
+    """A renamed attribute cannot leave a dead wire name: every STATE_FIELDS value names an
+    attribute a fresh Job has. (The harnesses' copy of the wire names is pinned in
+    tests/test_session.py; this is the record's side of the same agreement.)"""
+    job = jobs.Job(id="x", task="t", model="m", endpoint="e", base_url="u", cwd="c",
+                   run_cwd="c", isolation="none")
+    for wire, attr in sorted(hub_report.STATE_FIELDS.items()):
+        assert hasattr(job, attr), (f"STATE_FIELDS[{wire!r}] names {attr!r}, "
+                                    "and a fresh Job has no such attribute")
+
+
+def test_every_column_backed_state_field_is_written_by_the_row_update(hub_store):
+    """A state field with a column cannot be assigned and never written: every column-backed
+    STATE_FIELDS value is in _ROW_UPDATE_COLUMNS. An exception would be named here with its
+    reason — there is none today: the seven column-backed fields are all written."""
+    backed = _column_backed(hub_store)
+    exceptions: dict[str, str] = {}  # attribute -> why the row update need not write it
+    missing = set(backed.values()) - set(jobs.Job._ROW_UPDATE_COLUMNS) - set(exceptions)
+    assert not missing, f"these column-backed state fields are assigned and never written: {sorted(missing)}"
+
+
+def test_the_state_landing_parameters_are_exactly_the_column_backed_fields(hub_store):
+    """The drift guard on the landing test below: the fields it is parametrised over are exactly
+    the column-backed STATE_FIELDS entries — a new state field with a column fails here (give it
+    a value in _STATE_VALUES) until the landing test covers it too."""
+    backed = _column_backed(hub_store)
+    assert set(backed) == set(_STATE_VALUES), (
+        "the column-backed state fields changed: give each new one a value in _STATE_VALUES "
+        f"(or it has no column any more): {sorted(set(backed) ^ set(_STATE_VALUES))}")
+
+
+@pytest.mark.parametrize("wire", sorted(_STATE_VALUES))
+def test_a_state_field_report_with_a_row_write_lands_its_value_in_the_row(hub_store, wire):
+    """For each column-backed state field: a report of that field with ``write: True`` lands the
+    value in the row, and the live record took it."""
+    job = _new_job(hub_store)
+    value = _STATE_VALUES[wire]
+    hub_report.report(hub_store, job.id,
+                      [{"kind": "state", "write": True, "fields": {wire: value}}])
+    attr = hub_report.STATE_FIELDS[wire]
+    assert getattr(job, attr) == value  # the live record took it
+    row = _row(hub_store, job.id)  # the changed() the write says to perform
+    if attr == "worktree":  # the column holds the JSON text (row_mapping's rule)
+        assert json.loads(row[attr]) == value
+    else:
+        assert row[attr] == value

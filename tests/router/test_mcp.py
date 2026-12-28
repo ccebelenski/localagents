@@ -590,8 +590,8 @@ def test_explain_returns_the_ticket_and_routed_by(monkeypatch):
     _row(store.conn, "second", "model-b", _STRONG)
 
     async def go():
-        routed = await dispatch.route(reg, store.conn, reg.endpoints["auto"], "t", "/w", "normal",
-                                      brief_text="t")
+        routed = await dispatch.route(reg, store.conn, reg.endpoints["auto"],
+                                      "normal", brief_text="t")
         res = routed.resolution
         job = dispatch.new_job(store, priority="normal", routed=routed, task="t",
                                model=res.served_model, endpoint=res.endpoint.name,

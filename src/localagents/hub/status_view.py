@@ -10,9 +10,10 @@ nothing but ``db``) and NOTHING else of the package: never ``hub.core``, ``jobs`
 ``registry``, ``router/`` or ``hub/boot.py``, directly or through another module (the ``hub``
 package itself imports nothing; tests/test_hub_boundary.py holds the set). ``status.py``
 imports from here BY NAME every name it or an outside caller uses, so ``status.collect``,
-``status._job_root``, ``status.read_sample`` and the rest keep resolving for the tick, the
-monitor and the tests — and this module never imports ``status.py`` back (a name import both
-ways fails at load).
+``status._job_root``, ``status.read_sample`` and the rest keep resolving for the tick and the
+tests — and this module never imports ``status.py`` back (a name import both ways fails at
+load). Since story 7.11 the monitor reads ``_job_root`` from here directly, not through
+status.py's re-export.
 """
 
 from __future__ import annotations
@@ -214,7 +215,7 @@ def collect(now: float | None = None, conn: sqlite3.Connection | None = None) ->
                 " FROM jobs j LEFT JOIN models m ON m.id = j.model_id"
                 " LEFT JOIN endpoints e ON e.id = j.endpoint_id"
                 " LEFT JOIN queue_entries qe ON qe.job_id = j.id"
-                " WHERE j.mcp_server_id = ? AND (j.status IN ('queued', 'running') OR j.finished_at >= ?)",
+                f" WHERE j.mcp_server_id = ? AND (j.status {live.LIVE_STATUS_IN} OR j.finished_at >= ?)",
                 (s["id"], now - KEEP_FINISHED_S),
             ).fetchall():
                 ctx = derive.ctx_tokens(conn, j["id"])

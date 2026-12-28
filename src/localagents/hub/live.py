@@ -6,6 +6,12 @@ be live is decided here and nowhere else. The window is one constant, the SQL th
 one predicate and the jobs-driven FROM, and the three rules code applies to a row are the three
 named functions below, each naming its users.
 
+The job side's half of the same fact lives here too since story 7.11: ``LIVE_STATUSES`` — the
+two statuses a job holds while its server owns it — and the one ``IN (...)`` fragment built from
+it. ``jobs.py`` owns ``TERMINAL_STATUSES`` and imports THIS module (the sweep's rules), so the
+live tuple cannot live beside it there without a cycle: jobs.py re-exports it, and the owner is
+here, where every reader of the fragment already imports.
+
 This module imports the standard library and ``localagents.db`` only: the status line loads it
 every few seconds and stays under 100 ms and out of the router's import graph (the ``hub``
 package itself imports nothing; tests/test_hub_boundary.py).
@@ -17,6 +23,19 @@ from .. import db
 
 # A server's heartbeat (``mcp_servers.updated``) is fresh this long: the spec's Liveness window.
 SERVER_LIVE_S = 60.0
+
+# The job is live (story 7.11): the two statuses a job holds while its server owns it — the
+# complement of jobs.py's TERMINAL_STATUSES within the schema's status CHECK. The owner is here
+# and not beside TERMINAL_STATUSES because of the import direction: jobs.py imports this module
+# at its top (the sweep's rules), so this module importing jobs back is a cycle — a process that
+# imports jobs or hub.core first dies at load (verified by experiment for this story), and jobs.py
+# takes no NEW name from hub/ for the fact either: it re-exports the tuple from the ``live`` name
+# it already imports. LIVE_STATUS_IN is the one SQL fragment every "the job is live" statement
+# uses, built from the tuple; each statement's final text is byte-identical to the literal it
+# replaced. tests/test_jobs.py pins the two tuples against the schema's CHECK read from a fresh
+# database, and scans src/ for the literal's text.
+LIVE_STATUSES = ("queued", "running")
+LIVE_STATUS_IN = "IN (" + ", ".join(f"'{s}'" for s in LIVE_STATUSES) + ")"
 
 # --- the SQL reads ----------------------------------------------------------------------------
 
@@ -47,7 +66,7 @@ WAITING_ORDER_BY = " ORDER BY q.priority_rank, q.enqueued, q.rowid"
 
 # Our admitted sessions on an endpoint: admitted (forced entries count), the job queued or
 # running, the owner live. The same two readings and parameters as the waiting set.
-SESSIONS = "j.status IN ('queued', 'running') AND q.admitted IS NOT NULL AND " + LIVE_OWNER
+SESSIONS = f"j.status {LIVE_STATUS_IN} AND q.admitted IS NOT NULL AND " + LIVE_OWNER
 SESSIONS_WHERE = " WHERE q.endpoint_id = ? AND " + SESSIONS
 
 

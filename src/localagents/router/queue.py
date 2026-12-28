@@ -254,7 +254,7 @@ def try_admit(conn: sqlite3.Connection, job_id: str, capacity: Capacity, now: fl
         _mark_stale(conn, pool_ids or [endpoint], now)
         me = conn.execute(_ENTRY_SQL, (job_id,)).fetchone()
         if me["admitted"] is not None:
-            return me["status"] in ("queued", "running")
+            return me["status"] in live.LIVE_STATUSES
         if me["status"] != "queued":
             return False
         waiting = conn.execute(_WAITING_SQL, (endpoint, now - live.SERVER_LIVE_S)).fetchall()
@@ -366,7 +366,7 @@ def drop(conn: sqlite3.Connection, job_id: str, *, now: float | None = None) -> 
     with db.immediate(conn):
         removed = conn.execute(
             "DELETE FROM queue_entries WHERE job_id = ? AND job_id IN"
-            " (SELECT id FROM jobs WHERE id = ? AND status IN ('queued', 'running'))",
+            f" (SELECT id FROM jobs WHERE id = ? AND status {live.LIVE_STATUS_IN})",
             (job_id, job_id)).rowcount > 0
         if removed:
             _drop_job(conn, job_id, DROPPED_BY_QUEUE_TOOL, now)

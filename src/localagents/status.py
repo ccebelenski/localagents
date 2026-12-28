@@ -21,8 +21,9 @@ from typing import Any
 
 from . import shared
 # The store read and the helpers both sides use (story 7.10c): BY NAME, so status.collect,
-# status._job_root, status.read_sample and the rest keep resolving for the tick, the monitor
-# and the tests while the definitions live on the hub side. `collect` is bound here too:
+# status._job_root, status.read_sample and the rest keep resolving for the tick and the tests
+# while the definitions live on the hub side (since story 7.11 the monitor reads _job_root
+# from its owner, hub/status_view.py, directly). `collect` is bound here too:
 # render and render_lines call the bare name, so a test patching status.collect reaches them.
 from .hub.status_view import (  # noqa: F401 -- re-exported for the callers that name them on status
     KEEP_FINISHED_S, _SESSIONS_SQL, _job_root, _n, collect, load_sample, read_sample,

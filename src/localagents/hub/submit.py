@@ -1,11 +1,12 @@
 """The body of the ``submit`` act (Epic 7, story 7.7a).
 
-The whole of ``server.start_job``'s decision side, moved behind the boundary: the five
-argument checks, the OpenCode policy refusal, the router guards and the routing (or the named
-resolution), the admission facts, the record with its queue entry and ticket, the first
-admission and the ``admit='now'`` lost-race drop, and the levers and resolution kept on the
-live record the hub hands its task. Like every hub module this may import the store side
-freely; the job side reaches it only through the hub (the boundary test, 1).
+What was ``server.start_job``'s decision side — the function lives in ``launch.py`` since
+7.10a — moved behind the boundary: the five argument checks, the OpenCode policy refusal,
+the router guards and the routing (or the named resolution), the admission facts, the record
+with its queue entry and ticket, the first admission and the ``admit='now'`` lost-race drop,
+and the levers and resolution kept on the live record the hub hands its task. Like every hub
+module this may import the store side freely; the job side reaches it only through the hub
+(the boundary test, 1).
 
 A refusal is the exact dict ``JobRefused`` carried before this moved; ``launch.start_job``
 re-raises the act's reply as one, so its callers (``run_agent``, calibration) see the same
@@ -40,7 +41,7 @@ from ..jobs import JobStore
 from ..registry import ModelUnavailable, Registry
 from ..router import dispatch
 from ..router import queue as router_queue
-from ..router.decision import BriefUnresolved, DecisionUnavailable
+from ..router.decision import DecisionUnavailable
 from . import grant
 from .core import _database_error, foreign_or_unknown
 from .settle import settle
@@ -72,7 +73,7 @@ def _d3_client() -> httpx.AsyncClient | None:
     return None
 
 
-async def _route(store: JobStore, reg: Registry, router_ep: Any, task: str, work: str,
+async def _route(store: JobStore, reg: Registry, router_ep: Any,
                  priority: str, tolerance: float | None, avoided: str | None,
                  brief: dict[str, Any] | None) -> "dispatch.Routed":
     """§4 steps 1-4 for a job aimed at the router entry; every refusal is a ``_Refused``
@@ -80,8 +81,9 @@ async def _route(store: JobStore, reg: Registry, router_ep: Any, task: str, work
 
     The brief arrives as data (story 7.7a): the front called ``resolve_brief`` — the pointer
     file is read with the job's directory, which is the front's, and the hub never touches the
-    file system with a cwd. A ``{"error": ...}`` brief is the ``brief_unresolved`` refusal at
-    the point ``dispatch.route`` raised it today, and the ``text`` rides through as
+    file system with a cwd. A ``{"error": ...}`` brief is the ``brief_unresolved`` refusal
+    ``dispatch.route`` raised at this point before 7.10b moved the read to the front (route
+    reads no file since, so it cannot raise it), and the ``text`` rides through as
     ``brief_text``; a routed request without either is refused (``bad_argument``), so
     ``dispatch.route`` never falls back to reading the pointer here.
 
@@ -93,11 +95,9 @@ async def _route(store: JobStore, reg: Registry, router_ep: Any, task: str, work
         raise _bad("a routed job's request carries its brief: {'text': ...} or {'error': ...}")
     client = _d3_client()
     try:
-        return await dispatch.route(reg, store.conn, router_ep, task, work, priority, tolerance,
+        return await dispatch.route(reg, store.conn, router_ep, priority, tolerance,
                                     avoid_served_id=avoided, client=client,
                                     brief_text=brief["text"])
-    except BriefUnresolved as e:
-        raise _Refused(e.to_dict()) from e
     except DecisionUnavailable as e:
         raise _Refused(e.to_dict()) from e
     except dispatch.NoRoute as e:
@@ -322,7 +322,7 @@ async def _submit(store: JobStore, reg_of: Callable[[], Registry],
                             "message": f"router entry '{named_router.name}' is not usable: "
                                        f"{named_router.invalid}. Fix models.yaml.",
                             "guidance": GUIDANCE})
-        routed = await _route(store, reg, named_router, task, work, priority, tolerance,
+        routed = await _route(store, reg, named_router, priority, tolerance,
                               avoided, brief)
         res = routed.resolution
     else:

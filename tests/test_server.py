@@ -355,7 +355,7 @@ def test_startup_writes_survive_a_locked_database(monkeypatch, tmp_path, capsys)
         raise sqlite3.OperationalError("database is locked")
 
     monkeypatch.setattr(store, "mark_lost_jobs", boom)
-    server._startup_writes(store, "stdio")  # must return normally
+    server._startup_writes("stdio")  # must return normally
     assert "database is locked" in capsys.readouterr().err
     row = store.conn.execute(
         "SELECT config, transport FROM mcp_servers WHERE id = ?", (store.server_id,)
@@ -379,7 +379,7 @@ def test_startup_writes_survive_a_newer_schema_database(monkeypatch, tmp_path, c
 
     store = jobs.JobStore()
     monkeypatch.setattr(boot, "store", store)  # story 7.5: the hub reaches this store (t/PINS-7.5.md)
-    server._startup_writes(store, "stdio")  # must return normally
+    server._startup_writes("stdio")  # must return normally
     err = capsys.readouterr().err
     assert err.count("newer than this localagents knows") == 2  # describe line AND sweep line
 
@@ -398,7 +398,7 @@ def test_startup_sweep_runs_when_the_describe_write_fails(monkeypatch, tmp_path,
 
     monkeypatch.setattr(store, "describe_server", locked)
     monkeypatch.setattr(store, "mark_lost_jobs", lambda now=None: swept.append(1) or 0)
-    server._startup_writes(store, "stdio")
+    server._startup_writes("stdio")
     assert swept == [1]
     assert capsys.readouterr().err.count("database is locked") == 1
 
@@ -411,9 +411,9 @@ def test_startup_removes_the_old_status_directory(monkeypatch, tmp_path):
     (old / "12345.json").write_text("{}")
     store = jobs.JobStore()
     monkeypatch.setattr(boot, "store", store)  # story 7.5: the hub reaches this store (t/PINS-7.5.md)
-    server._startup_writes(store, "stdio")
+    server._startup_writes("stdio")
     assert not old.exists()
-    server._startup_writes(store, "stdio")  # absent: no-op, no error
+    server._startup_writes("stdio")  # absent: no-op, no error
 
 
 def test_shim_port_write_failure_cannot_orphan_a_queued_job(reg, monkeypatch):
@@ -717,14 +717,33 @@ def test_the_mcp_server_side_never_imports_the_monitor_package():
     MCP server never imports from ``localagents.monitor``. Story 3.7-fold-2 briefly broke it —
     the version-6 migration lazily imported ``monitor.read`` for the one-time witness backfill —
     and the rule moved that backfill to the monitor's start. This guard is the regression net:
-    it parses the AST of every module the MCP server imports at steady state (``__init__.py`` is
-    excluded on purpose: its monitor import is lazy, inside the ``monitor`` command branch, and
-    that laziness is itself load-bearing) and fails on any absolute or relative import of the
-    monitor package, wherever it sits — including inside a function, and including the runtime
-    spellings the static import statements do not cover (3.7-fold-4s)."""
+    it parses the AST of every module the MCP server imports at steady state (the root
+    ``__init__.py`` is excluded on purpose: its monitor import is lazy, inside the ``monitor``
+    command branch, and that laziness is itself load-bearing) and fails on any absolute or
+    relative import of the monitor package, wherever it sits — including inside a function, and
+    including the runtime spellings the static import statements do not cover (3.7-fold-4s).
+
+    Story 7.11 widened the list to the server's whole import closure: since 7.10a the graph
+    grew — ``launch.py`` and what it reaches, the hub the front boots (``boot`` imports
+    ``core``, and ``core`` imports every hub module), the clients and harnesses it registers,
+    the router package the hub's acts call, and the shared modules (``probeset`` rides
+    ``hub.fleet``). The root-``__init__`` exclusion stands, and with it the CLI and front
+    modules dispatched from it — ``calibrate.py``, ``install_check.py``, ``router/mcp.py``,
+    ``router/d3serve.py`` — stay outside the closure; the job-side ones are covered by
+    tests/test_hub_boundary.py's FORBIDDEN scan, which names ``localagents.monitor``. The four
+    package directories are globbed, so a module added to them is scanned from its first
+    commit; the subpackages' own ``__init__`` files load at steady state and are in the list."""
     src = Path(__file__).resolve().parent.parent / "src" / "localagents"
     core = ["server.py", "jobs.py", "runner.py", "status.py", "derive.py", "registry.py",
-            "shim.py", "db.py"]
+            "shim.py", "db.py", "shim_anthropic.py", "shim_openai.py", "shim_wire.py",
+            "launch.py", "paths.py", "sampling.py", "tree.py", "brief.py", "shared.py",
+            "probeset.py",
+            *(f"hub/{p.name}" for p in sorted((src / "hub").glob("*.py"))),
+            *(f"clients/{p.name}" for p in sorted((src / "clients").glob("*.py"))),
+            *(f"harnesses/{p.name}" for p in sorted((src / "harnesses").glob("*.py"))),
+            *(f"router/{p.name}" for p in sorted((src / "router").glob("*.py"))
+              if p.name not in ("mcp.py", "d3serve.py")),
+            ]
     assert all((src / m).is_file() for m in core), "a core module moved; update this guard"
     offenders = {m: hits for m in core if (hits := _monitor_import_hits((src / m).read_text()))}
     assert not offenders, f"the MCP server side imports the monitor package: {offenders}"

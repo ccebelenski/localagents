@@ -98,6 +98,15 @@ SETTLE_BACKSTOP_S = 120.0
 # ``error`` names the cause and ``started_at`` stays null.
 TERMINAL_STATUSES = ("succeeded", "failed", "cancelled", "timeout", "lost", "dropped")
 
+# The job is live (story 7.11): the complement of the tuple above. The owner is hub/live.py, not
+# here — this module imports live at its top for the sweep's rules, so live importing this module
+# back is a cycle (a process importing jobs or hub.core first dies at load; verified by experiment
+# for the story) — and this module adds no new import from hub/ for the fact either: the re-export
+# rides the ``live`` name already imported. The SQL fragment is live.LIVE_STATUS_IN, used by the
+# statements below and by the queue, the hub's views and the monitor's reads. tests/test_jobs.py
+# pins the two tuples against the schema's CHECK.
+LIVE_STATUSES = live.LIVE_STATUSES
+
 # Server liveness — the heartbeat window and the three rules — is owned by ``hub.live``
 # (story 7.1): the lost sweep's candidates are the rows NOT ``live.LIVE_OWNER`` and dead ones
 # are ``live.sweep_is_dead``; the queue and the views read the same owner.
@@ -774,7 +783,7 @@ class JobStore:
                 for r in self.conn.execute(
                     "SELECT DISTINCT s.id, s.pid, s.stopped, s.updated FROM mcp_servers s"
                     " JOIN jobs j ON j.mcp_server_id = s.id"
-                    " WHERE j.status IN ('queued', 'running')"
+                    f" WHERE j.status {live.LIVE_STATUS_IN}"
                     f"   AND NOT {live.LIVE_OWNER}",
                     (now - live.SERVER_LIVE_S,),
                 ).fetchall()
@@ -788,7 +797,7 @@ class JobStore:
             notes = []
             for _now, _updated, sid in dead:
                 for r in self.conn.execute(
-                    "SELECT id, worktree FROM jobs WHERE status IN ('queued', 'running')"
+                    f"SELECT id, worktree FROM jobs WHERE status {live.LIVE_STATUS_IN}"
                     " AND mcp_server_id = ? AND worktree IS NOT NULL",
                     (sid,),
                 ).fetchall():
@@ -804,8 +813,8 @@ class JobStore:
             if notes:
                 self.conn.executemany("UPDATE jobs SET worktree = ? WHERE id = ?", notes)
             cur = self.conn.executemany(
-                """UPDATE jobs SET status = 'lost', error = 'server exited', finished_at = ?, updated = ?
-                   WHERE status IN ('queued', 'running') AND mcp_server_id = ?""",
+                f"""UPDATE jobs SET status = 'lost', error = 'server exited', finished_at = ?, updated = ?
+                   WHERE status {live.LIVE_STATUS_IN} AND mcp_server_id = ?""",
                 dead,
             )
             return cur.rowcount

@@ -15,7 +15,7 @@ from collections import deque
 from typing import Any
 
 from .. import db, derive, status
-from ..hub import live
+from ..hub import live, status_view
 from ..registry import Endpoint, backend_kind
 from . import jobs as monitor_jobs
 from . import rates, state
@@ -195,9 +195,10 @@ def _server_live(row: sqlite3.Row, now: float) -> bool:
 
 
 # story 3.7g: the snapshot's jobs list is the page's Recent jobs log — live jobs first, then a
-# capped tail of finished ones. Terminal is jobs.py's ``done`` check: every status that is not
-# queued or running (succeeded, failed, cancelled, timeout, lost, dropped).
-LIVE_STATUSES = ("queued", "running")
+# capped tail of finished ones. Terminal is jobs.py's ``done`` check; the live tuple is
+# hub/live.py's (story 7.11: the one owner, re-exported here for the names this module's
+# callers and tests read).
+LIVE_STATUSES = live.LIVE_STATUSES
 KEEP_FINISHED = 10  # the log's finished tail (the page's "then the last 10 finished" note)
 
 # the live and finished SELECTs share everything but the WHERE/ORDER: two queries rather than
@@ -210,9 +211,9 @@ _JOB_SELECT = (
     " LEFT JOIN endpoints e ON e.id = j.endpoint_id"
     " LEFT JOIN mcp_servers s ON s.id = j.mcp_server_id"
 )
-_LIVE_TAIL = (" WHERE j.status IN ('queued', 'running')"
+_LIVE_TAIL = (f" WHERE j.status {live.LIVE_STATUS_IN}"
               " ORDER BY COALESCE(j.started_at, j.created_at), j.rowid")
-_FINISHED_TAIL = (" WHERE j.status NOT IN ('queued', 'running')"
+_FINISHED_TAIL = (f" WHERE j.status NOT {live.LIVE_STATUS_IN}"
                   " ORDER BY j.finished_at DESC, j.rowid DESC LIMIT ?")
 
 # story 3.10b: the one window predicate — the job spans ``[since_t, now]`` (started at or before
@@ -225,9 +226,9 @@ _OVERLAP_WHERE = (" j.started_at IS NOT NULL AND j.started_at <= ?"
 # the history body's job listing (story 3.10b): this endpoint's §5a job rows overlapping the
 # range, in the overview's log order — live by start, then the newest finished first. No LIMIT:
 # the range bounds the count.
-_ENDPOINT_JOBS_LIVE_TAIL = (" WHERE j.endpoint_id = ? AND j.status IN ('queued', 'running') AND"
+_ENDPOINT_JOBS_LIVE_TAIL = (f" WHERE j.endpoint_id = ? AND j.status {live.LIVE_STATUS_IN} AND"
                             + _OVERLAP_WHERE + " ORDER BY COALESCE(j.started_at, j.created_at), j.rowid")
-_ENDPOINT_JOBS_FINISHED_TAIL = (" WHERE j.endpoint_id = ? AND j.status NOT IN ('queued', 'running') AND"
+_ENDPOINT_JOBS_FINISHED_TAIL = (f" WHERE j.endpoint_id = ? AND j.status NOT {live.LIVE_STATUS_IN} AND"
                                 + _OVERLAP_WHERE + " ORDER BY j.finished_at DESC, j.rowid DESC")
 
 # story 3.7-fold-4s: a finished row's derived figures are computed once per process. The store's
@@ -270,9 +271,10 @@ def _job_entry(conn: sqlite3.Connection, j: sqlite3.Row, now: float, frozen: boo
     tps = derive.gen_tps(conn, jid)
     prefill = derive.prefill_tps(conn, jid)
     # row 5 (3.2 review): the row carries the DISPLAY form the status bar shows — one line,
-    # relative to the job's root (1.11b's rule; status.py is stdlib-only, so the monitor may
-    # import it). The raw text stays on the job detail and the /api/jobs summaries.
-    root = status._job_root(j)
+    # relative to the job's root (1.11b's rule; the helper lives in hub/status_view.py since
+    # story 7.10c, and since story 7.11 the monitor reads it from its owner, not through
+    # status.py's re-export). The raw text stays on the job detail and the /api/jobs summaries.
+    root = status_view._job_root(j)
     return {
         "id": jid,  # 3.10f-2: the id is the job's one key; the pages show its first eight chars
         "model": j["model_served"],

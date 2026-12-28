@@ -219,6 +219,115 @@ def test_importing_status_loads_none_of_the_heavy_modules():
     assert p.stdout.strip() == "[]"
 
 
+# Part 2 of the boundary test (story 7.11): a fresh interpreter per job-side module, the pattern
+# tests/test_monitor_boundary.py holds. Part 1's AST scan sees a module's own import statements;
+# it cannot see a forbidden module arriving through a NEUTRAL module the job side may import (say
+# a job-side file imports localagents.paths and one day paths imports localagents.db). Part 2
+# catches that: importing one job-side module in a fresh interpreter loads no module
+# ``_forbidden`` names. The way in is stood in for FIRST — every ``localagents.hub`` name the
+# file imports, collected from the same AST scan rather than typed — so what loads afterwards is
+# only what the module's own graph pulls. A stand-in is a ``types.ModuleType`` whose
+# ``__getattr__`` answers every non-dunder name with a dummy, so ``from localagents.hub.boot
+# import x`` and module-level uses like ``boot.local()`` succeed without the hub side loading.
+
+
+_FRESH_INTERPRETER_PROBE = """
+import importlib
+import sys
+import types
+
+FORBIDDEN = {forbidden!r}
+HUB_STANDINS = {standins!r}
+MODULE = {module!r}
+
+
+def _forbidden(name):
+    # _forbidden()'s rule, over the list passed in (the test file's own FORBIDDEN, by repr):
+    # the subprocess cannot import this test module, and importing it here would load the very
+    # modules the probe is watching for
+    for f in FORBIDDEN:
+        if name == f or name.startswith(f + "."):
+            return f
+    return None
+
+
+class _Dummy:
+    def __call__(self, *args, **kwargs):
+        return self
+
+    def __getattr__(self, name):
+        if name.startswith("__") and name.endswith("__"):
+            raise AttributeError(name)
+        return self
+
+
+_dummy = _Dummy()
+
+
+def _standin(name):
+    m = types.ModuleType(name)
+    m.__path__ = []  # the package stand-in: no real submodule can be found through it
+    def __getattr__(attr):
+        if attr.startswith("__") and attr.endswith("__"):
+            raise AttributeError(attr)
+        return _dummy
+    m.__getattr__ = __getattr__
+    sys.modules[name] = m
+
+
+for name in HUB_STANDINS:
+    _standin(name)
+
+importlib.import_module(MODULE)
+
+loaded = sorted(m for m in sys.modules
+                if _forbidden(m)
+                # the module under test and its ancestor packages load by the import itself and
+                # are the module's own identity, never a leak: localagents.router.mcp cannot be
+                # imported without localagents.router (whose __init__ is a docstring), and the
+                # router package's other modules would still print under their own names
+                and m != MODULE and not MODULE.startswith(m + "."))
+print(loaded)
+sys.exit(1 if loaded else 0)
+"""
+
+
+def _hub_standins() -> list[str]:
+    """The hub modules the job side imports, from part 1's own AST scan over EVERY job-side
+    file — not only the one under test: a job-side file reaches the hub through names another
+    job-side file's import already stood in for (``server.py`` imports ``launch``, and launch
+    imports ``hub.tick``), so the union is what covers the module's whole graph. A from-import's
+    attribute readings (``localagents.hub.tick.LOAD_SAMPLE_S``) are not modules and are filtered
+    by existence; the package itself joins when any of its modules does."""
+    real = set()
+    for path in _files():
+        for n in _imports(path):
+            if n == "localagents.hub" or not n.startswith("localagents.hub."):
+                continue
+            p = PKG.parent / Path(*n.split("."))
+            if p.with_suffix(".py").exists() or (p / "__init__.py").exists():
+                real.add(n)
+    if real:
+        real.add("localagents.hub")
+    return sorted(real)
+
+
+@pytest.mark.parametrize("path", _files(), ids=lambda p: str(p.relative_to(PKG)))
+def test_importing_a_job_side_module_loads_no_forbidden_module(path):
+    """Part 2 (story 7.11), the spec's fresh interpreter: stand-ins for the way in first, then
+    the one module, then every loaded module ``_forbidden`` names — the list must be empty. A
+    module that cannot be imported under the stand-ins for a reason that is not a forbidden
+    import fails here by its own traceback (the assert prints stdout and stderr), never by a
+    skip: nothing is silently out of the net."""
+    src = Path(__file__).resolve().parent.parent / "src"
+    source = _FRESH_INTERPRETER_PROBE.format(forbidden=FORBIDDEN, standins=_hub_standins(),
+                                             module=_module_name(path))
+    p = subprocess.run([sys.executable, "-c", source], cwd=src,
+                       capture_output=True, text=True, timeout=120)
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert p.stdout.strip() == "[]"
+
+
 # ---------------------------------------------------------------- data only ("The boundary test", 3)
 
 

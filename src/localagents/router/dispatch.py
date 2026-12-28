@@ -506,8 +506,8 @@ def _ticket(view: View, router_ep: Endpoint, priority: str, now: float,
             "admitted": None, "flags": flags}
 
 
-async def route(reg: Registry, conn: sqlite3.Connection, router_ep: Endpoint, task: str, cwd: str,
-                priority: str, tolerance: float | None = None, *,
+async def route(reg: Registry, conn: sqlite3.Connection, router_ep: Endpoint, priority: str,
+                tolerance: float | None = None, *,
                 avoid_served_id: str | None = None, client: httpx.AsyncClient | None = None,
                 now: float | None = None, brief_text: str) -> Routed:
     """§4 steps 1-4. Raises DecisionUnavailable (d3 down, slow or answering badly:
