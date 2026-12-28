@@ -78,6 +78,9 @@ interface, constants such as the terminal statuses, pure text helpers, `sampling
 sampler keys and their merge: standard library only) and `harnesses/tools.py` (the shared rule
 for what a tool call's row keeps; `derive.py:18` imports it today).
 
+(True since 7.10e, 2026-12-28: the runner is `localagents/calibrate.py`, the set's loader
+`localagents/probeset.py`, and both with `router/mcp.py` are job side and reach the hub
+through its acts. The sentence below is the state the design started from.)
 Calibration (`router/calibrate.py`) and the router's own MCP server (`router/mcp.py`) sit on
 the hub side but contain job-side acts today (calibration runs sessions; the router's tools
 read brief files at `mcp.py:144-166` and `:235-237`). Story 7.10 turns each into a

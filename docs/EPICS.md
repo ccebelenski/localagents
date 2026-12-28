@@ -2932,7 +2932,7 @@ Claude-Code-shaped repairs (the `prompt is too long` overflow rewrite, `/api/hel
 (`EDIT_TOOLS`, `READ_TOOLS`), `Bash` in derive.py, router/feedback.py:172 and monitor/smoke.py.
 Config defaults are Claude Code vocabulary (registry.py:187-213: `permission_mode`,
 `allowed_tools`, `setting_sources`, `background_tasks`). Owner detection walks /proc for a
-`claude` process (db.py:903-948). Calibration runs through the runner (router/calibrate.py).
+`claude` process (db.py:903-948). Calibration runs through the runner (router/calibrate.py; `localagents/calibrate.py` since 7.10e).
 Tests: ~45 SDK-object constructions in 7 files, 8 files stub `runner.query`.
 
 OpenCode facts (V2 docs, opencode v2.3.1 on this box): `opencode run --format json --session
@@ -3484,6 +3484,7 @@ spec's 7.1 and 7.2 are built as one story (the same module and the same four fil
 | 7.10e (1 of 3): `calibration_open`, `calibration_state`, `calibration_result`, `calibration_facts`, `calibration_close`; four pure functions over the state's one shape; the runner's loop through them | The bullet was checked against the code first (Qwen4-35B, job c3994eeb, 61 turns, 9 min: eleven findings, each act's shape by line, the cut into three builds). Qwen/ai1, job 1f8bd36d, 52 turns, 22 min | Qwen4-35B/ai9, job f930e52b, 81 turns, 11 min: fourteen runs on both trees with every write traced, identical statements, order and values; the pure functions agree with the SQL they replaced; no defect | 7198240, 2012 passed |
 | 7.10d: `definitions`, `preflight`, `verdict`, `explain`, `queue` and `scorecard` call acts (`hub/routing.py`); `apply_verdict` takes the brief from its caller and reads no file | Qwen4-35B/ai9, job e2465cca, 151 turns, 17 min | GLM-5.3-Flash/ai2, job 551ed811, 103 turns, 77 min: every branch of the six tools on both trees; one defect (a brief path listed twice in a dry run was scored once), folded red-test-first by the coordinator, the briefs now a list of pairs; the fold rides 7.10e build 2's review of the same file | 854f3b0, 2031 passed |
 | 7.10e (2 of 3): `calibration_plan`, `endpoint_load`, `calibration_running`; `run`, `run_probe_job`, the command and the tool take no config, store or connection; `router/mcp.py` and `router/calibrate.py` import nothing of the store side | Qwen4-35B/ai9, job 02ba8d49, 329 turns, 45 min. Coordinator fold at acceptance, red-test-first: `--recompute` had lost its check of the endpoint's name | Qwen/ai1, job b7c5734b, 121 turns, 36 min: `run`, `run_probe_job`, the command and the tool on both trees, the eight intended differences each seen; no defect; one possible (the manifest loads before the endpoint check), recorded as deliberate | eba9a7c, 2046 passed |
+| 7.10e (3 of 3): the runner moves to `localagents/calibrate.py`, the loader to `localagents/probeset.py`; both and `router/mcp.py` join the job-side list and violate nothing | Qwen/ai1, job 8a97b9c0, 63 turns, 12 min | Qwen4-35B/ai9, job 7e92d530, 57 turns, 6 min: 44 of 45 top-level names identical by AST, the one difference the default set's path; imports, the loaded set, the CLI branches and the built wheel's data the same on both trees; no defect | 968ce4b, 2048 passed |
 
 ## Epic 4: operations (V2, not scheduled)
 
