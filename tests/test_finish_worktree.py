@@ -187,8 +187,8 @@ def test_a_hung_git_is_bounded_named_and_keeps_the_tree(repo, tmp_path, hanging_
 def test_a_hung_git_lets_the_job_settle(repo, tmp_path, hanging_git, monkeypatch):
     """Through run_job: the finish's git hangs, the job still settles with the tree kept."""
     from localagents.registry import Defaults, Endpoint, Resolution
-    from grants import make_grant
-    from sessions import report_to
+    from localagents.hub import run as hub_run
+    from sessions import acts_for, grant_for, hub_facts
 
     async def no_metrics(*a, **kw):
         return None
@@ -200,7 +200,7 @@ def test_a_hung_git_lets_the_job_settle(repo, tmp_path, hanging_git, monkeypatch
 
         return session()
 
-    monkeypatch.setattr(runner, "fetch_metrics", no_metrics)
+    monkeypatch.setattr(hub_run, "fetch_metrics", no_metrics)  # the probes are the hub's (7.9b)
     monkeypatch.setattr(claude_code, "query", quiet_query)
     ep = Endpoint(name="e", base_url="http://e:8080", backend="llama.cpp")
     res = Resolution(ep, "served-model")
@@ -210,11 +210,12 @@ def test_a_hung_git_lets_the_job_settle(repo, tmp_path, hanging_git, monkeypatch
 
     hanging_git("status")  # make_worktree never runs status: only the finish hangs
 
+    hub_facts(j, res)
+
     async def go():
         await asyncio.wait_for(runner.run_job(
-            j, make_grant(Defaults(job_retention_days=0), res, timeout_s=10,
-                          relay_url="http://127.0.0.1:1/job/x"), res=res,
-            report=report_to(j)), 15)
+            grant_for(j, Defaults(job_retention_days=0), res, timeout_s=10,
+                      relay_url="http://127.0.0.1:1/job/x"), acts_for(j)), 15)
 
     asyncio.run(go())
     assert j._done.is_set() and j.worktree["kept"] is True

@@ -92,18 +92,6 @@ def sessions_at_start(conn, endpoint_id: int, now: float) -> int:
         " AND (started_at IS NULL OR started_at <= ?)", (endpoint_id, now)).fetchone()[0]
 
 
-def note_start(job) -> int | None:
-    """``sessions_at_start`` for a job that has just turned running, or None when it cannot be
-    read; never raises (the runner calls it before the job's session starts)."""
-    try:
-        if job._conn is None or job.endpoint_id is None:
-            return None
-        return sessions_at_start(job._conn, job.endpoint_id, job.started_at or time.time())
-    except Exception as e:  # noqa: BLE001 -- the count is evidence; it never fails the job
-        job._log_safe(f"[feedback-error] sessions at start: {type(e).__name__}: {e}")
-        return None
-
-
 def _brief_text(job) -> str:
     """The brief the job was given: a pointer brief's file text, else the task itself."""
     try:
@@ -476,7 +464,7 @@ def _fold_curve(job, conn, res) -> None:
     job._log_safe(line)
 
 
-async def _on_finish(job, res, sessions: int | None, diff: dict[str, Any] | None) -> None:
+async def _on_finish(job, res, diff: dict[str, Any] | None) -> None:
     conn = job._conn
     if conn is None:
         return  # a Job built outside JobStore.new has no row to write to
@@ -497,18 +485,16 @@ async def _on_finish(job, res, sessions: int | None, diff: dict[str, Any] | None
             job._log_safe(f"[feedback-error] curve: {type(e).__name__}: {e}")
 
 
-async def on_finish(job, res, sessions: int | None = None,
-                    diff: dict[str, Any] | None = None) -> None:
-    """The finish hook (runner._finish): the gates on ``jobs.gates``, the speed sample, and
-    the curve's fold over the endpoint's recent samples. ``sessions`` (``note_start``'s count
-    at the job's start) is no longer read: a sample's concurrency is the occupancy its run held
-    (``run_occupancy``). ``diff`` is the job's tree read by the job side and handed over as
-    plain facts (``runner.diff_facts``, story 7.9a): None (no tree), ``{"unread": True}``,
-    ``{"names", "text"}``, or ``{"names", "size"}`` when the text was over
-    ``tree.DIFF_TEXT_MAX`` and only its size rode. Evidence only: it never raises and never
-    changes the job's status or error."""
+async def on_finish(job, res, diff: dict[str, Any] | None = None) -> None:
+    """The finish hook (the hub's finish act, ``hub/run.py``): the gates on ``jobs.gates``,
+    the speed sample, and the curve's fold over the endpoint's recent samples. A sample's
+    concurrency is the occupancy its run held (``run_occupancy``). ``diff`` is the job's tree
+    read by the job side and handed over as plain facts (``tree.diff_facts``, story 7.9a):
+    None (no tree), ``{"unread": True}``, ``{"names", "text"}``, or ``{"names", "size"}``
+    when the text was over ``tree.DIFF_TEXT_MAX`` and only its size rode. Evidence only: it
+    never raises and never changes the job's status or error."""
     try:
-        await _on_finish(job, res, sessions, diff)
+        await _on_finish(job, res, diff)
     except Exception as e:  # noqa: BLE001 -- evidence never fails the job (design §9)
         job._log_safe(f"[feedback-error] {type(e).__name__}: {e}")
 

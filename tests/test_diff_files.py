@@ -270,8 +270,8 @@ def test_run_job_hands_back_the_list_through_every_reader(repo, monkeypatch):
 
     from localagents import runner, server
     from localagents.registry import Defaults, Endpoint, Resolution
-    from grants import make_grant
-    from sessions import report_to
+    from localagents.hub import run as hub_run
+    from sessions import acts_for, grant_for, hub_facts
 
     async def no_metrics(*a, **kw):
         return None
@@ -284,7 +284,7 @@ def test_run_job_hands_back_the_list_through_every_reader(repo, monkeypatch):
 
         return session()
 
-    monkeypatch.setattr(runner, "fetch_metrics", no_metrics)
+    monkeypatch.setattr(hub_run, "fetch_metrics", no_metrics)  # the probes are the hub's (7.9b)
     monkeypatch.setattr(claude_code, "query", writing_query)
     ep = Endpoint(name="e", base_url="http://e:8080", backend="llama.cpp")
     res = Resolution(ep, "served-model")
@@ -293,11 +293,12 @@ def test_run_job_hands_back_the_list_through_every_reader(repo, monkeypatch):
     j = store.new(task="t", model="served-model", endpoint="e", base_url="http://e:8080", cwd=str(repo),
                   run_cwd=str(repo), isolation="worktree", backend="llama.cpp", host="e")
 
+    hub_facts(j, res)
+
     async def go():
         task = asyncio.create_task(runner.run_job(
-            j, make_grant(Defaults(job_retention_days=0), res, timeout_s=10,
-                          relay_url="http://127.0.0.1:1/job/x"), res=res,
-            report=report_to(j)))
+            grant_for(j, Defaults(job_retention_days=0), res, timeout_s=10,
+                      relay_url="http://127.0.0.1:1/job/x"), acts_for(j)))
         got = await store.wait(j.id, 30)
         await task
         return got.summary(), await server.job_status(j.id)

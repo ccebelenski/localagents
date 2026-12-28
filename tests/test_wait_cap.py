@@ -18,6 +18,7 @@ import time
 import pytest
 
 from localagents import jobs, runner, server
+from localagents.hub import run as hub_run  # the probes are the hub's since 7.9b
 from localagents.hub import waits  # story 7.4b: the foreign wait moved behind the hub
 from localagents.registry import Defaults, Endpoint, Registry
 from localagents.harnesses import claude_code
@@ -46,7 +47,7 @@ def live(monkeypatch, tmp_path):
     monkeypatch.setattr(server, "_reg", lambda: r)
     monkeypatch.setattr(server, "run_job", runner.run_job)
     monkeypatch.setattr(server.shim, "start", no_start)
-    monkeypatch.setattr(runner, "fetch_metrics", no_metrics)
+    monkeypatch.setattr(hub_run, "fetch_metrics", no_metrics)
     return r
 
 

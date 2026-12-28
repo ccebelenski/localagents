@@ -14,7 +14,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
-import functools
 import os
 import re
 import sys
@@ -29,6 +28,7 @@ from .. import db, derive, server
 from ..harnesses import tools as harness_tools
 from ..hub import grant as hub_grant
 from ..hub import report as hub_report
+from ..hub import run as hub_run
 from ..jobs import JobStore
 from ..registry import Endpoint, ModelUnavailable, Registry, backend_kind, classify_connect_failure
 from ..runner import run_job
@@ -130,6 +130,29 @@ async def direct_requests(
 FIXED_BRIEF = "run `date` with Bash and report it"
 
 
+class _JobActs:
+    """run_job's four acts (story 7.9b, spec design review 18) aimed at one job on this
+    store, built from the hub bodies directly — the same code ``Hub`` wraps for a server.
+    The smoke records the job on this store itself, so it needs no store lookup; it drives
+    no other act (the grant was built through the hub's builders the same way, spec design
+    review 17)."""
+
+    def __init__(self, job) -> None:
+        self.job = job
+
+    def report(self, events: list[dict[str, Any]]) -> None:
+        hub_report.apply(self.job, events)
+
+    async def begin(self) -> dict[str, Any]:
+        return await hub_run.begin(self.job)
+
+    async def finish(self, diff: dict[str, Any] | None) -> None:
+        return await hub_run.finish(self.job, diff)
+
+    def close(self, ending: dict[str, Any]) -> None:
+        hub_run.close(self.job, ending)
+
+
 async def real_job(
     reg: Registry,
     store: JobStore,
@@ -185,12 +208,12 @@ async def real_job(
     job._resolution = res
     job._background_tasks = job._session["policy"]["background"]
     grant = hub_grant.build(job, shim.base_url_for(job.id))
-    # report (7.8b): the smoke records the job on this store itself, so the session's events
-    # apply to that same live record through the act's own body (this command drives none of
-    # the other acts — the grant above was built the same way, spec design review 17)
+    # the runner's four acts (7.9b), aimed at this job on this store: the session's events
+    # and the whole ending go through the hub's own bodies (the grant above was built the
+    # same way, spec design review 17)
     heart = asyncio.create_task(_beat())
     try:
-        await run_job(job, grant, res=res, report=functools.partial(hub_report.apply, job))
+        await run_job(grant, _JobActs(job))
     finally:
         heart.cancel()
         with contextlib.suppress(asyncio.CancelledError):

@@ -55,8 +55,8 @@ def test_the_harness_module_owns_its_session():
 def test_run_job_hands_the_session_to_the_harness(monkeypatch, tmp_path):
     """The core calls ``harness.run(session, spec)`` once, inside its clock, with the grant's
     resolved settings; the status follows what the harness left behind — since 7.8b the
-    harness writes to a ``Session``, and the result reaches the live record through the
-    runner's flush after the session ends (the write-false state event)."""
+    harness writes to a ``Session``, and since 7.9b the result reaches the live record
+    through the ending's ``end`` (the write-false state event), before ``close``."""
     calls = []
 
     async def fake_run(session, spec):
@@ -67,14 +67,16 @@ def test_run_job_hands_the_session_to_the_harness(monkeypatch, tmp_path):
         return None
 
     monkeypatch.setattr(claude_code, "run", fake_run)
-    monkeypatch.setattr(runner, "fetch_metrics", nothing)
-    monkeypatch.setattr(runner.feedback, "note_start", lambda job: None)
+    from localagents.hub import run as hub_run
+
+    monkeypatch.setattr(hub_run, "fetch_metrics", nothing)
 
     async def no_finish(*a, **kw):
         return None
 
     monkeypatch.setattr(runner, "_finish", no_finish)
     from localagents.jobs import Job
+    from sessions import acts_for, grant_for, hub_facts
 
     ep = Endpoint(name="e", base_url="http://e:8080", backend="llama.cpp")
     defaults = Defaults(job_retention_days=0, background_tasks=False)
@@ -84,12 +86,11 @@ def test_run_job_hands_the_session_to_the_harness(monkeypatch, tmp_path):
     Path(job.log_dir).mkdir()
     monkeypatch.setattr(job, "record_transcript", lambda: None)
     monkeypatch.setattr(job, "changed", lambda: None)
-    from grants import make_grant
-    from sessions import report_to
+    hub_facts(job, res)
     asyncio.run(runner.run_job(
-        job, make_grant(defaults, res, permission_mode="plan", max_turns=7, allowed_tools=None,
-                        system_prompt_append="x", resume_session=None, timeout_s=5,
-                        relay_url="http://shim"), res=res, report=report_to(job)))
+        grant_for(job, defaults, res, permission_mode="plan", max_turns=7, allowed_tools=None,
+                  system_prompt_append="x", resume_session=None, timeout_s=5,
+                  relay_url="http://shim"), acts_for(job)))
     assert job.status == "succeeded" and job.result == "ok"
     assert len(calls) == 1
     spec = calls[0]
@@ -101,15 +102,18 @@ def test_run_job_hands_the_session_to_the_harness(monkeypatch, tmp_path):
 
 def _job_with_runner_fakes(monkeypatch, tmp_path):
     """The plumbing ``test_run_job_hands_the_session_to_the_harness`` sets up around a bare
-    job: no metrics, no feedback, no transcript row. Returns (job, the grant)."""
+    job: no metrics, no finish, no transcript row. Returns (job, the grant): since 7.9b
+    ``begin`` reads the record's own facts (``hub_facts``) and the grant is built from them
+    (``grant_for``)."""
     from localagents.jobs import Job
-    from grants import make_grant
+    from sessions import grant_for, hub_facts
 
     async def nothing(*a, **kw):
         return None
 
-    monkeypatch.setattr(runner, "fetch_metrics", nothing)
-    monkeypatch.setattr(runner.feedback, "note_start", lambda job: None)
+    from localagents.hub import run as hub_run
+
+    monkeypatch.setattr(hub_run, "fetch_metrics", nothing)
     monkeypatch.setattr(runner, "_finish", nothing)
     ep = Endpoint(name="e", base_url="http://e:8080", backend="llama.cpp")
     res = Resolution(endpoint=ep, served_model="m")
@@ -117,26 +121,27 @@ def _job_with_runner_fakes(monkeypatch, tmp_path):
               run_cwd=str(tmp_path), isolation="none", log_dir=str(tmp_path / "log"))
     Path(job.log_dir).mkdir()
     monkeypatch.setattr(job, "record_transcript", lambda: None)
-    return job, make_grant(Defaults(job_retention_days=0), res, timeout_s=5,
-                           relay_url="http://shim"), res
+    hub_facts(job, res)
+    return job, grant_for(job, Defaults(job_retention_days=0), res, timeout_s=5,
+                          relay_url="http://shim")
 
 
-def test_the_flush_lands_an_assigned_field_before_the_except_runs(monkeypatch, tmp_path):
-    """Story 7.8b (spec design review 17, "One flush without a write"): a harness that
-    assigns a field and raises WITHOUT a changed() still reaches the live record — the
-    runner's flush runs in the finally, before the except clause and the ending read the
-    record, exactly as the direct write did today."""
-    from sessions import report_to
+def test_the_ending_lands_an_assigned_field_from_a_raising_harness(monkeypatch, tmp_path):
+    """Story 7.8b (spec design review 17) kept whole through 7.9b: a harness that assigns a
+    field and raises WITHOUT a changed() still reaches the live record — the ending's ``end``
+    carries the assigned state (write false) before the finish step, where the flush did it
+    before the move."""
+    from sessions import acts_for
 
     async def dying_run(session, spec):
         session.result = "reported then died"
         raise RuntimeError("the harness died")
 
     monkeypatch.setattr(claude_code, "run", dying_run)
-    job, grant, res = _job_with_runner_fakes(monkeypatch, tmp_path)
-    asyncio.run(runner.run_job(job, grant, res=res, report=report_to(job)))
+    job, grant = _job_with_runner_fakes(monkeypatch, tmp_path)
+    asyncio.run(runner.run_job(grant, acts_for(job)))
     assert job.status == "failed" and job.error == "RuntimeError: the harness died"
-    assert job.result == "reported then died"  # on the record while the except ran
+    assert job.result == "reported then died"  # on the record at the ending
     assert job.done and job.finished_at is not None
 
 
@@ -146,18 +151,19 @@ def test_a_transcript_write_that_fails_inside_the_harness_fails_the_job(monkeypa
     and fails the job, as the direct write did. (The transcript path is a directory here:
     the open fails, as on a broken disk. run_job's own ``[error]`` line rides the same
     broken write and escapes the runner — its behavior here is today's, unchanged: the job
-    failed and settled before it.)"""
-    from sessions import report_to
+    failed and settled before it, and the ending's guards turn every later write failure
+    into a stderr line rather than a second exception.)"""
+    from sessions import acts_for
 
     async def logging_run(session, spec):
         session.log_text("[assistant] this write dies")
         raise AssertionError("not reached: the log_text above must raise")
 
     monkeypatch.setattr(claude_code, "run", logging_run)
-    job, grant, res = _job_with_runner_fakes(monkeypatch, tmp_path)
+    job, grant = _job_with_runner_fakes(monkeypatch, tmp_path)
     (Path(job.log_dir) / "transcript.txt").mkdir()  # the append open fails
     with pytest.raises(IsADirectoryError):
-        asyncio.run(runner.run_job(job, grant, res=res, report=report_to(job)))
+        asyncio.run(runner.run_job(grant, acts_for(job)))
     assert job.status == "failed"
     assert job.error.startswith("IsADirectoryError")  # the harness failed with the write error
     assert job.done and job.finished_at is not None  # and it settled, as it did today

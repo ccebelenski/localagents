@@ -254,6 +254,9 @@ class Job:
     # story 7.7c: the part of the grant known at submit (hub.grant.session_settings: the resolved
     # policy, the timeouts, the resume id); wait_turn hands the front the grant built on it.
     _session: dict | None = field(default=None, repr=False)
+    # story 7.9b (spec design review 18): the endpoint's counters as they stood at ``begin``,
+    # kept by it on the live record for ``finish``'s delta (hub/run.py); None until begin ran
+    _metrics_before: dict | None = field(default=None, repr=False)
     # the config the job was decided on, beside it: the turn loop's admission reads this one
     # object and loads no second (a load between the record and the task could raise, and a job
     # without its task stays queued for good). 7.9 moves its last readers onto the hub side.

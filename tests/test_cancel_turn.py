@@ -43,9 +43,11 @@ def reg(monkeypatch, tmp_path):
 
 
 def session_like(seen=None):
-    """A stub session that behaves as run_job does up to its long haul: ``running`` before
-    the first suspension, then working until the loop closes it. ``seen`` records entries."""
-    async def run(job, *a, **kw):
+    """A stub session that behaves as run_job does up to its long haul: ``begin`` wrote
+    ``running`` before the first suspension (7.9b), then working until the loop closes it.
+    ``seen`` records entries."""
+    async def run(grant, acts):
+        job = server.store.get(grant["job"]["id"])
         job.status, job.started_at = "running", time.time()
         job.changed()
         if seen is not None:
@@ -70,8 +72,8 @@ def test_cancel_right_after_run_agent_drops_the_admitted_job_before_its_first_st
     gone — run_job was never called, and the freed row admits the next job at its submit."""
     started = []
 
-    async def record_run(job, *a, **kw):
-        started.append(job.id)
+    async def record_run(grant, acts):  # 7.9b: the grant first, then the acts
+        started.append(grant["job"]["id"])
 
     monkeypatch.setattr(server, "run_job", record_run)
 
@@ -126,7 +128,8 @@ def test_cancel_of_a_running_job_reaches_its_task_and_returns_the_settled_record
     record itself, no note."""
     saw_cancel = []
 
-    async def session_that_feels_the_cancel(job, *a, **kw):
+    async def session_that_feels_the_cancel(grant, acts):
+        job = server.store.get(grant["job"]["id"])
         job.status, job.started_at = "running", time.time()
         job.changed()
         try:
@@ -158,7 +161,8 @@ def test_cancel_while_the_finally_is_running_leaves_the_task_alone(reg, tmp_path
     cancel_job answers session false and does not cancel the task; it waits the settle hold
     and returns the finished record."""
 
-    async def session_with_slow_finally(job, *a, hold=None, **kw):
+    async def session_with_slow_finally(grant, acts, hold=None):
+        job = server.store.get(grant["job"]["id"])
         job.status, job.started_at = "running", time.time()
         job.changed()
         await asyncio.sleep(0.05)  # the session itself
@@ -172,8 +176,8 @@ def test_cancel_while_the_finally_is_running_leaves_the_task_alone(reg, tmp_path
 
     hold = {}
 
-    def stub(job, *a, **kw):
-        return session_with_slow_finally(job, *a, hold=hold.setdefault("rel", asyncio.Event()), **kw)
+    def stub(grant, acts):
+        return session_with_slow_finally(grant, acts, hold=hold.setdefault("rel", asyncio.Event()))
 
     monkeypatch.setattr(server, "run_job", stub)
 

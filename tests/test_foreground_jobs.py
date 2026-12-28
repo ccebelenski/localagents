@@ -20,6 +20,7 @@ import pytest
 from claude_agent_sdk._internal.message_parser import parse_message
 
 from localagents import runner, server
+from localagents.hub import run as hub_run  # the probes are the hub's since 7.9b
 from localagents.registry import Defaults, Endpoint, Registry
 from localagents.harnesses import claude_code
 from sessions import session_for
@@ -55,7 +56,7 @@ def live(monkeypatch):
     monkeypatch.setattr(server, "_reg", lambda: Live.reg)
     monkeypatch.setattr(server, "run_job", runner.run_job)
     monkeypatch.setattr(server.shim, "start", no_start)
-    monkeypatch.setattr(runner, "fetch_metrics", no_metrics)
+    monkeypatch.setattr(hub_run, "fetch_metrics", no_metrics)
     return Live
 
 
@@ -524,6 +525,32 @@ def test_the_session_replaces_a_hubs_last_activity_write_by_assigning_its_text_a
     assert job.last_activity == "the same words"  # the re-assignment replaced the hub's write
     row = server.store.conn.execute("SELECT last_activity FROM jobs WHERE id = ?", (out["id"],)).fetchone()
     assert row["last_activity"] == "the same words"
+
+
+def test_a_stall_notice_written_over_a_held_open_line_gives_way_at_the_re_invocation():
+    """Spec "Deliberate changes", item 4 (2026-12-26 hub-boundary design): a session
+    re-invoked after its result, whose held-open line the stall scan had overwritten with
+    its notice, shows ``re-invoked after its result`` — at the re-invocation, in the memory
+    and in the row. Both 7.8b halves show here: the harness reads its OWN record (the
+    session still holds the held-open line, so ``_session_goes_on`` acts although the live
+    record no longer does), and the send carries what was assigned (a hub write between
+    messages cannot mute it). Before 7.8b the harness read the hub's line, found no
+    held-open prefix in the notice, and left it until the next message wrote an activity.
+    The scan itself gives a held-open job no notice (``dispatch._stall_one`` reads
+    ``Job.held_open``), so the overwriting record is set by hand in the scan's own shape —
+    the sibling test above sets the hub's write the same way."""
+    job = _feed(_bare_job(), init(), started("b1", "uv run pytest -q"),
+                result("Waiting for the command to finish."))
+    assert job.last_activity == "result reported; waiting on 1 background task: uv run pytest -q"
+    # the stall scan's write (dispatch._stall_one's shape, by hand), over the held-open line
+    job.last_activity = "stalled: no progress for 300 s"
+    job.changed()
+    # the harness re-invokes: the new turn's [init] is the message that means more work
+    _feed(job, init())
+    assert job.last_activity == "re-invoked after its result"
+    row = server.store.conn.execute("SELECT last_activity FROM jobs WHERE id = ?",
+                                    (job.id,)).fetchone()
+    assert row["last_activity"] == "re-invoked after its result"
 
 
 def test_the_line_counts_and_cuts_like_the_error():

@@ -755,6 +755,48 @@ class Hub:
         from . import report as _report
         _report.report(self._store_of(), job_id, events)
 
+    # ----- the ending (story 7.9b) -----
+
+    @data_only
+    async def begin(self, job_id: str) -> dict[str, Any]:
+        """The session starts (spec "Settled by the design review", 18): what ``run_job``'s
+        first lines did before this moved, in their order — status ``running``,
+        ``started_at``, the row write, then the endpoint's counters kept on the live record
+        for ``finish``'s delta. Answers ``{"started_at": ...}``, which the runner's timeout
+        and cancel wording reads. Nothing suspends between ``wait_turn``'s answer and the
+        first line of this act; the metrics read is the first suspension, as before the move,
+        and a cancel landing in it lands in the runner's ``try``. What the metrics read
+        raises, this act raises: the runner makes it a failed job, as today. An unknown job
+        raises the store's ``KeyError``, like ``report``. The body is ``run.begin``."""
+        from . import run as _run
+        return await _run.begin_act(self._store_of(), job_id)
+
+    @data_only
+    async def finish(self, job_id: str, diff: dict[str, Any] | None) -> None:
+        """The finish step's hub half (spec point 18): the metrics delta with its
+        ``[metrics]`` / ``[metrics-error]`` lines, then the gates, the speed sample and the
+        curve from ``diff`` — the job's tree as the runner read it (None: no tree;
+        ``{"unread": True}``; the names with the text; the names with the size alone — design
+        review 18). It never raises: a store or endpoint failure costs the evidence, not the
+        job. The worktree is finished by the job side after this act, so its lines follow
+        these. The body is ``run.finish``."""
+        from . import run as _run
+        await _run.finish_act(self._store_of(), job_id, diff)
+
+    @data_only
+    def close(self, job_id: str, ending: dict[str, Any]) -> None:
+        """The runner's last act (spec point 18), a plain call: the worktree's final record
+        (``ending`` is ``{"worktree": <dict or None>, "status", "error", "finished_at"}``: the
+        runner's decision rides here as well as in the ``ended`` event, so this act alone
+        ends the job when that event's call was lost), then the tail through the one
+        settle — the transcript row, the done event, the row write, in that order (the
+        terminal row arrives only after the finish step's lines and the absorbed cancel
+        lines: ``hub/waits.py`` reads that order). It never raises, and the done event is set
+        even when the transcript row or the row write fails: the ending must never strand a
+        job. The body is ``run.close``."""
+        from . import run as _run
+        _run.close_act(self._store_of(), job_id, ending)
+
     def live(self, job_id: str) -> Job:
         """THE transitional accessor (spec "Settled by the design review", 10): the hub's live
         record — the ``Job`` object — for a job id this store holds. Not an act: no

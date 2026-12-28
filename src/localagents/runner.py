@@ -1,12 +1,14 @@
 """Run a job: everything around its session that every harness shares (Epic 6.3) — the worktree,
-the metrics, the session's clock, the status, the cancel and the finish. The session itself is
-the harness's (harnesses/)."""
+the session's clock, the status, the cancel and the finish. The session itself is the harness's
+(harnesses/). Since story 7.9b this side holds nothing of the store: the grant and four acts
+(``begin``, ``finish``, ``close``, ``report`` — spec design review 18) are the only way in, and
+what the hub does with them is ``hub/run.py`` and ``hub/report.py``. The ending keeps its shape
+(the shielded stretch from ``end`` to ``close``) because a tail that stops early strands a job
+for good."""
 
 from __future__ import annotations
 
 import asyncio
-import json
-import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -17,10 +19,7 @@ from .tree import DIFF_FILES_MAX
 from .harnesses import SessionSpec
 from .harnesses.lines import background_tasks_named
 from .harnesses.session import Session
-from .jobs import Job
 from .paths import state_dir
-from .registry import Resolution, backend_kind, fetch_metrics, metrics_delta
-from .router import feedback
 
 # ---------------- worktree isolation ----------------
 
@@ -271,32 +270,39 @@ def _finish_tree(wt: dict[str, Any], scratch_dir: str, log: Callable[[str], None
 
 # ---------------- main entry ----------------
 
-def _ended_after_result(job: Job, what: str) -> str | None:
+def _ended_after_result(session: Session, started_at: float | None, what: str) -> str | None:
     """The error a timeout or cancel writes when the session had already reported a result:
     one sentence keeping what happened (when, its error if the result was one, what held it
-    open), so the record never reads as work that did not finish. None with no result."""
-    if job._result_at is None:
+    open), so the record never reads as work that did not finish. None with no result. The
+    session's own fields, read directly since 7.9b (they were the live record's, reached by
+    the flush; the session holds them from the harness's assignments)."""
+    if session._result_at is None:
         return None
-    at = round(job._result_at - (job.started_at or job._result_at))
-    err = f" ({job.error[:200].rstrip(': ')})" if job.error else ""  # "error_max_turns:" reads as the subtype
-    held = (f"was still held open by {background_tasks_named(list(job._tasks.values()))}"
-            if job._tasks else "was still running")
+    at = round(session._result_at - (started_at or session._result_at))
+    err = f" ({session.error[:200].rstrip(': ')})" if session.error else ""  # "error_max_turns:" reads as the subtype
+    held = (f"was still held open by {background_tasks_named(list(session._tasks.values()))}"
+            if session._tasks else "was still running")
     return f"the session reported a result at {at} s{err} and {held} when {what} ended it"
 
 
-async def _make_worktree_shielded(job: Job) -> dict[str, Any]:
+async def _make_worktree_shielded(session: Session, cwd: str) -> dict[str, Any]:
     """make_worktree in a thread, safe against a cancel (review of 1.7, finding 2).
 
     A cancel cannot stop the thread: git goes on to create the tree and branch. So the thread's
     future is shielded, and on a cancel this waits for it (absorbing further cancels; the wait is
-    bounded by the git calls), records the tree on the job so run_job's finally removes it, and
+    bounded by the git calls), records the tree on the session so the ending removes it, and
     then re-raises the cancel. Every cancel that arrived during the step is counted (the task's
     cancelling() delta, as _to_the_end counts the finish step's) and named in a [cancel] line
     before the re-raise: the [worktree] line is written only after the shield returns, so without
-    it a job cancelled during worktree creation had an empty transcript (story 1.9a row 3)."""
+    it a job cancelled during worktree creation had an empty transcript (story 1.9a row 3).
+
+    The cancel path assigns ``session.worktree`` and ``session.run_cwd`` WITHOUT a changed():
+    today's shape — the ending's ``end`` carries them to the live record (7.9b), and the tree
+    must not reach a row before it is finished. ``cwd`` is the grant's job fact: the tree is
+    made from the job's directory, wherever the run moves afterwards."""
     task = asyncio.current_task()
     started = task.cancelling() if task is not None else 0
-    made = asyncio.ensure_future(asyncio.to_thread(make_worktree, job.id, job.cwd, job.worktree))
+    made = asyncio.ensure_future(asyncio.to_thread(make_worktree, session.id, cwd, session.worktree))
     try:
         return await asyncio.shield(made)
     except asyncio.CancelledError:
@@ -307,142 +313,141 @@ async def _make_worktree_shielded(job: Job) -> dict[str, Any]:
                 pass
         absorbed = (task.cancelling() if task is not None else 0) - started
         if absorbed:
-            job._log_safe(
+            session.log_safe(
                 f"[cancel] {absorbed} cancel(s) arrived during the job's worktree step; "
                 "the tree was finished and removed",
             )
         if not made.cancelled() and made.exception() is None:
-            job.worktree = made.result()
+            session.worktree = made.result()
             # the in-process record must answer run_cwd the way the row does: derive reads
             # worktree.path, so leaving run_cwd at the original cwd made the same job
             # report two different values depending on the reader (review of 3.9B, finding B3)
-            job.run_cwd = job.worktree["path"]
+            session.run_cwd = session.worktree["path"]
         elif not made.cancelled():
             # the cancel wins (the job is `cancelled`), but the thread's own error is not
             # dropped without a word (DeepSeek review of 6005f94)
             e = made.exception()
-            job._log_safe(f"[worktree-error] {type(e).__name__}: {e}")
+            session.log_safe(f"[worktree-error] {type(e).__name__}: {e}")
         raise
 
 
-async def run_job(
-    job: Job,
-    grant: dict[str, Any],
-    *,
-    # res stays ONLY for the two things story 7.9 moves to the hub: the metrics probes
-    # (fetch_metrics here and in _finish) and the feedback (feedback.on_finish in _finish).
-    # Everything else reads the grant — the session settings the hub resolved at submit and
-    # the facts of the resolution the job was admitted on (hub/grant.py, spec design
-    # review 1); nothing in here reads the config.
-    res: Resolution,
-    # report: the hub's `report` act for this job (story 7.8b, spec design review 17). The
-    # harness works on a Session, not on the live record, and every write it makes goes
-    # through here; this runner keeps the Job for the start, the clock, the worktree and the
-    # whole ending until 7.9 moves those too.
-    report: Callable[[list[dict[str, Any]]], None],
-) -> None:
+async def run_job(grant: dict[str, Any], acts: Any) -> None:
+    """Run one job's session and everything around it, given the grant and the hub's acts.
+
+    ``acts`` is any object with ``report(events)``, ``async begin()``, ``async finish(diff)``
+    and ``close(ending)``, already aimed at the job (server.py builds the four one-liners over
+    ``Hub``; ``tests/sessions.py`` and ``monitor/smoke.py`` compose them from the hub bodies
+    directly). Nothing here names a ``Job``, the store, the registry or the router (the
+    boundary test holds the line): the start is ``begin``, the session's writes ride
+    ``report``, the ending is ``end``/``finish``/``close`` in that order (spec design
+    review 18).
+
+    The ending never strands a job: whatever is cancelled, raises or fails between the end of
+    the session and the last line here, the job reaches its done event and its terminal row.
+    Today's shape is kept for that: the tail's awaits absorb cancels until their work is done
+    (a second cancel_job lands here: both calls pass `if job.done` before either cancel is
+    processed — DeepSeek review of 6005f94), and an exception from them is a transcript line,
+    never propagated past the tail. ``close`` sets the done event and writes the row whatever
+    the finish step did or failed to do (``hub/run.py``)."""
     spec = SessionSpec.from_grant(grant)
     background = grant["policy"]["background"]
-    # the session's wall clock and the metrics probe timeout, both resolved at submit (the
-    # background value rode to submit with them; run_job resolved them against the config and
-    # set job._background_tasks here until 7.7c)
+    # the session's wall clock and timeout, resolved at submit (the background value rode to
+    # submit with them; run_job resolved them against the config and set job._background_tasks
+    # here until 7.7c)
     session_timeout = grant["timeout_s"]
-    probe_timeout_s = grant["probe_timeout_s"]
-    job.status = "running"
-    job.started_at = time.time()
-    job.changed()
-    # router 13: the sessions on the endpoint as this one starts (its own row included), the
-    # speed sample's concurrency; never raises
-    sessions_at_start = feedback.note_start(job)
-    metrics_before = None
+    # the harness works on this Session, not on the live record: it is built from the grant
+    # alone (7.9b — the run directory and any earlier tree arrive in the grant's job entry)
+    session = Session.from_grant(grant, report=acts.report)
+    status = "failed"
+    started_at = None
     try:
-        # inside the try: a cancel landing in this first await must still run the finally, or
-        # the job stays `running` for good (review of 1.7, finding 3)
-        # Epic 6.4: the job's own harness, recorded at its creation. Inside the try (the 6.3+6.4
-        # review): a row naming a harness this install lacks fails here and still settles
-        harness = harnesses.get(job.harness)
-        metrics_before = await fetch_metrics(res.endpoint, probe_timeout_s)
-        if job.isolation == "worktree":
+        # the first statement inside the try, so a cancel landing in begin's metrics read
+        # still runs the finally, or the job stays `running` for good (review of 1.7,
+        # finding 3); begin writes the status and answers the started_at this wording reads
+        started_at = (await acts.begin())["started_at"]
+        # Epic 6.4: the job's own harness, recorded at its creation. Inside the try (the
+        # 6.3+6.4 review): a row naming a harness this install lacks fails here and still
+        # settles (and, since 7.9b, costs one metrics read first — design review 18)
+        harness = harnesses.get(grant["job"]["harness"])
+        if grant["job"]["isolation"] == "worktree":
             # to_thread: these are blocking git calls (story 1.7 item 7). subprocess.run would
             # stall the event loop that carries this server's heartbeat and the shim's serving;
-            # neither function touches the thread-bound sqlite connection.
-            job.worktree = await _make_worktree_shielded(job)
-            job.run_cwd = job.worktree["path"]
-            job.changed()  # another server's job_status sees the tree before the first message
-            job.log_text(
-                f"[worktree] {job.worktree['root']} branch={job.worktree['branch']}"
-                + (" (recreated at base; the previous tree had been removed)" if job.worktree.get("recreated") else "")
+            # the git calls touch no thread-bound connection.
+            session.worktree = await _make_worktree_shielded(session, grant["job"]["cwd"])
+            session.run_cwd = session.worktree["path"]
+            # the tree and the run directory to the live record and the row, as the runner's
+            # own changed() did: another server's job_status sees the tree before the first
+            # message (review of 1.5b, finding 5)
+            session.changed()
+            session.log_text(
+                f"[worktree] {session.worktree['root']} branch={session.worktree['branch']}"
+                + (" (recreated at base; the previous tree had been removed)" if session.worktree.get("recreated") else "")
             )
 
         # the [start] line, from the grant's facts (7.7c): same text as the resolution and the
         # run set used to print — endpoint, url, relay, model, window and its source, the
         # background the job runs with, the caller's effort, the sampler label submit computed
-        job.log_text(
+        session.log_text(
             f"[start] endpoint={grant['endpoint']} ({grant['endpoint_url']}) via shim {grant['relay_url']} "
-            f"model={grant['served_model']} context={grant['context'] or '?'} ({grant['context_source'] or 'unknown'}) cwd={job.run_cwd}"
+            f"model={grant['served_model']} context={grant['context'] or '?'} ({grant['context_source'] or 'unknown'}) cwd={session.run_cwd}"
             f" background_tasks={'on' if background else 'off'}"
             + (f" effort={grant['policy']['effort']}" if grant["policy"]["effort"] is not None else "")
             + (f" sampling={grant['sampling_label']}" if grant["sampling_label"] else "")
         )
         # the session's own clock, for the blocking waits' cap rule (jobs.held_at_cap): armed
-        # here, after the preamble, so it starts later than a run_agent wait's clock does
-        job._session_timeout_s = float(session_timeout)
-        job._session_deadline = time.monotonic() + session_timeout
+        # here, after the preamble, so it starts later than a run_agent wait's clock does; the
+        # hub computes the deadline on its clock when the event arrives (design review 9, 18)
+        session.clock(session_timeout)
         # Epic 6.3: the session itself is the harness's (harnesses/); everything around it
-        # (the worktree, the clock, the status, the finish) is every harness's. Story 7.8b:
-        # the harness sees a Session built from the grant, not the live record; the run
-        # directory comes from here because the worktree step above may have moved it.
-        session = Session.from_grant(grant, run_cwd=job.run_cwd, report=report)
-        try:
-            await asyncio.wait_for(harness.run(session, spec), timeout=session_timeout)
-        finally:
-            # the one flush without a write (spec design review 17): what the harness
-            # assigned without a changed() (OpenCode's finish, above all) must be on the
-            # live record before the next line reads job.error and before the except
-            # clauses below read it and _ended_after_result reads _result_at and _tasks.
-            # Guarded: a failed flush is a transcript line, never a second failure.
-            try:
-                session.flush()
-            except Exception as e:  # noqa: BLE001
-                job._log_safe(f"[flush-error] {type(e).__name__}: {e}")
-        job.status = "failed" if job.error else "succeeded"
-        if job.status == "succeeded" and job.result is None:
-            job.error = "session ended without a result message"
-            job.status = "failed"
+        # (the worktree, the clock, the status, the finish) is every harness's.
+        await asyncio.wait_for(harness.run(session, spec), timeout=session_timeout)
+        # the status follows what the session left behind, read directly (7.9b): the ending
+        # call below carries both to the live record, where the flush used to
+        status = "failed" if session.error else "succeeded"
+        if status == "succeeded" and session.result is None:
+            session.error = "session ended without a result message"
+            status = "failed"
     except asyncio.TimeoutError:
-        job.status = "timeout"
-        job.error = (_ended_after_result(job, f"the timeout of {session_timeout} s")
-                     or f"exceeded timeout of {session_timeout}s")
+        status = "timeout"
+        session.error = (_ended_after_result(session, started_at, f"the timeout of {session_timeout} s")
+                         or f"exceeded timeout of {session_timeout}s")
     except asyncio.CancelledError:
-        job.status = "cancelled"
-        job.error = _ended_after_result(job, "a cancel") or "cancelled"
+        status = "cancelled"
+        session.error = _ended_after_result(session, started_at, "a cancel") or "cancelled"
     except Exception as e:  # noqa: BLE001
-        job.status = "failed"
-        job.error = f"{type(e).__name__}: {e}"
-        job.log_text(f"[error] {job.error}")
+        status = "failed"
+        session.error = f"{type(e).__name__}: {e}"
+        session.log_text(f"[error] {session.error}")
     finally:
-        # The tail (finished_at, _done.set(), the final changed(), the prune) ALWAYS runs: a job
-        # whose finally stops early stays `running` in its row, its worktree unfinished, and
-        # every waiter runs to its timeout. So the finally's awaits absorb cancels until their
-        # work is done (a second cancel_job lands here: both calls pass `if job.done` before
-        # either cancel is processed — DeepSeek review of 6005f94), and an exception from them
-        # is a transcript line, never propagated past the tail.
-        job.finished_at = time.time()
-        await _to_the_end(job, _finish(job, res, metrics_before, probe_timeout_s, sessions_at_start), "finish")
-        # story 1.12: the transcript row is written here — after _finish, so the [metrics] and
-        # [worktree]/[worktree-error] lines (and any [cancel] line the finish step absorbed) are
-        # in it, and before _done.set()/changed(). A terminal row has its transcript row whenever
-        # a transcript file existed at completion; a job that never logged a line (cancelled
-        # before [start]) has neither, and readers say so — "no file, no row". A lost job never
-        # reaches this (the server died): the file is all it has.
-        job.record_transcript()
-        job._done.set()
-        job.changed()
+        # The tail ALWAYS runs: a job whose finally stops early stays `running` in its row,
+        # its worktree unfinished, and every waiter runs to its timeout. So the finally's
+        # awaits absorb cancels until their work is done, and an exception from them is a
+        # transcript line, never propagated past the tail.
+        # The ending's call first, before anything suspends (design review 18): the assigned
+        # state (OpenCode's finish above all) and the runner's decision — status, the
+        # session's error, finished_at — to the live record's memory. Not the row: the row
+        # turns terminal at close, and hub/waits.py reads that order.
+        # close carries the decision again (race review of 7.9b, D1): the last act alone
+        # ends the job, so a lost ending call costs the state that rode beside it and no more.
+        finished_at = time.time()
+        try:
+            session.end(status, finished_at)
+        except Exception as e:  # noqa: BLE001 -- a failed ending send is a line, never a second failure
+            session.log_safe(f"[end-error] {type(e).__name__}: {e}")
+        await _to_the_end(session, _finish(session, grant, acts), "finish")
+        # close: the worktree's final record, then the transcript row, the done event and the
+        # row write, in the order named at the top. It never raises; the guard here is the
+        # same belt the end's is (design review 18: the done event is set whatever fails).
+        try:
+            acts.close({"worktree": session.worktree, "status": status,
+                        "error": session.error, "finished_at": finished_at})
+        except Exception as e:  # noqa: BLE001
+            session.log_safe(f"[close-error] {type(e).__name__}: {e}")
         # retention prune: moved out of run_job with 7.7c (it read the config, which the job
         # side may not); the hub's tick does it now (hub/tick.py, spec design review 5)
 
 
-async def _to_the_end(job: Job, aw: Any, what: str) -> None:
+async def _to_the_end(session: Session, aw: Any, what: str) -> None:
     """Await `aw` to completion whatever happens to the caller: a cancel is absorbed (the work
     goes on in its task or thread and is waited for, like _make_worktree_shielded), and any
     exception or absorbed cancel is a transcript line. Never raises."""
@@ -460,60 +465,43 @@ async def _to_the_end(job: Job, aw: Any, what: str) -> None:
             pass
     absorbed = (task.cancelling() if task is not None else 0) - started
     if absorbed:
-        job._log_safe(f"[cancel] {absorbed} cancel(s) arrived during the job's {what} step; it ran to the end")
+        session.log_safe(f"[cancel] {absorbed} cancel(s) arrived during the job's {what} step; it ran to the end")
     if fut.cancelled():
-        job._log_safe(f"[{what}-error] cancelled")
+        session.log_safe(f"[{what}-error] cancelled")
     elif fut.exception() is not None:
         e = fut.exception()
-        job._log_safe(f"[{what}-error] {type(e).__name__}: {e}")
+        session.log_safe(f"[{what}-error] {type(e).__name__}: {e}")
 
 
-async def _diff_for_gates(job: Job) -> dict[str, Any] | None:
+async def _diff_for_gates(session: Session, grant: dict[str, Any]) -> dict[str, Any] | None:
     """The job's diff facts for the gates: one of the four shapes design review 18 names for
     ``finish(job_id, diff)`` — None when the job has no tree, otherwise ``tree.diff_facts``
     (unread, names with the text, or names with the size alone). In a thread as the read
     always was (blocking git, story 1.7 item 7) and guarded like the other steps of _finish:
-    an exception is a transcript line and unread facts, never a failed finish."""
-    if not (job.isolation == "worktree" and job.worktree):
+    an exception is a transcript line and unread facts, never a failed finish. The read moved
+    ahead of the metrics one (design review 18's named consequence): the counters are the
+    server's, and the diff is a few git calls on the tree the session just left."""
+    if not (grant["job"]["isolation"] == "worktree" and session.worktree):
         return None
     try:
-        return await asyncio.to_thread(tree.diff_facts, job.worktree, job.log_dir)
+        return await asyncio.to_thread(tree.diff_facts, session.worktree, session.log_dir)
     except Exception as e:  # noqa: BLE001 -- evidence never fails the job (design §9)
-        job._log_safe(f"[feedback-error] diff: {type(e).__name__}: {e}")
+        session.log_safe(f"[feedback-error] diff: {type(e).__name__}: {e}")
         return {"unread": True}
 
 
-async def _finish(job: Job, res: Resolution, metrics_before: dict[str, float] | None, probe_timeout_s: float,
-                  sessions_at_start: int | None = None) -> None:
-    """The finally's work before the tail: the metrics delta, the feedback gates, then the
-    worktree. Each is guarded on its own so a metrics failure still finishes the worktree."""
-    if metrics_before:
-        # Server-wide counters: with other jobs on the same endpoint the delta is shared.
-        # the backend decides the arithmetic: vLLM's prompt_tokens already includes cached
-        # tokens, and its /metrics sometimes lacks the prefix-cache series (review of 1.8).
-        # Guarded (review of 1.8, construct-it: a KeyError from metrics_delta stranded a job).
-        try:
-            job.metrics = metrics_delta(
-                metrics_before,
-                await fetch_metrics(res.endpoint, probe_timeout_s),
-                backend=backend_kind(res.endpoint.backend),
-            )
-            if job.metrics:
-                job._log_safe(f"[metrics] {json.dumps(job.metrics)}")
-        except Exception as e:  # noqa: BLE001
-            job.metrics = None
-            job._log_safe(f"[metrics-error] {type(e).__name__}: {e}")
-    # router 13 (design §9): gates and the speed sample, evidence only (on_finish never raises
-    # and never moves the status or error). After the metrics, whose generate_tps the sample
-    # reads; before finish_worktree, which removes an unchanged tree: the diff gates read the
-    # tree as the session left it, so "could not read" is never confused with "nothing changed".
-    # 7.9a (design review 18): the read is here, the judgement and the lines stay in feedback,
-    # which now takes the facts. A job that is not evidence (a cancelled one) pays the read
-    # too, where _write_gates never ran: _is_evidence is feedback's rule and stays there, and
-    # one bounded read on a cancelled job is cheaper than a second copy of that rule here.
-    diff = await _diff_for_gates(job)
-    await feedback.on_finish(job, res, sessions=sessions_at_start, diff=diff)
+async def _finish(session: Session, grant: dict[str, Any], acts: Any) -> None:
+    """The finally's work before the tail: the diff facts to the hub's finish (its half: the
+    metrics delta, the gates and their lines), then the worktree — so the tree's lines follow
+    the gates' lines as they always did, and the tree is finished only after the diff that
+    judges it was read. Each step is guarded on its own so one failure never skips the next:
+    the hub's ``finish`` never raises, and the guard here is for the call that carries it."""
+    diff = await _diff_for_gates(session, grant)
     try:
-        await asyncio.to_thread(finish_worktree, job.worktree, job.log_dir, job.log_text)
+        await acts.finish(diff)
+    except Exception as e:  # noqa: BLE001 -- the tree is still finished (race review of 7.9b, N4)
+        session.log_safe(f"[finish-error] {type(e).__name__}: {e}")
+    try:
+        await asyncio.to_thread(finish_worktree, session.worktree, session.log_dir, session.log_text)
     except Exception as e:  # noqa: BLE001
-        job._log_safe(f"[worktree-error] {e}")
+        session.log_safe(f"[worktree-error] {e}")

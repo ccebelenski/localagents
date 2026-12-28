@@ -101,7 +101,8 @@ def test_run_agent_answers_database_error_when_its_final_summary_cannot_be_read(
         def pool_members(self, name):
             return []
 
-    async def fake_run_job(job, *a, **kw):
+    async def fake_run_job(grant, acts):  # 7.9b: the stub session takes the grant and the acts
+        job = srv.store.get(grant["job"]["id"])
         job.status = "succeeded"
         job.result = "ok"
         job.finished_at = time.time()
@@ -224,7 +225,8 @@ def test_run_agent_builds_its_final_record_once(srv):
         def pool_members(self, name):
             return []
 
-    async def fake_run_job(job, *a, **kw):
+    async def fake_run_job(grant, acts):  # 7.9b: the stub session takes the grant and the acts
+        job = srv.store.get(grant["job"]["id"])
         job.status = "succeeded"
         job.result = "ok"
         job.finished_at = time.time()

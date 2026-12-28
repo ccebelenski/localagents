@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from localagents.jobs import Job, state_dir
-from sessions import report_to
+from sessions import acts_for, grant_for, hub_facts
 from localagents.runner import finish_worktree, make_worktree
 from localagents.harnesses import claude_code
 
@@ -135,15 +135,16 @@ def test_run_job_offloads_worktree_git_to_a_thread(repo, tmp_path, monkeypatch):
 
     monkeypatch.setattr(runner, "make_worktree", record("make", runner.make_worktree))
     monkeypatch.setattr(runner, "finish_worktree", record("finish", runner.finish_worktree))
-    monkeypatch.setattr(runner, "fetch_metrics", no_metrics)
+    from localagents.hub import run as hub_run
+
+    monkeypatch.setattr(hub_run, "fetch_metrics", no_metrics)
     monkeypatch.setattr(claude_code, "query", fake_query)
     ep = Endpoint(name="e", base_url="http://e:8080", backend="llama.cpp")
     reg = Registry(path=None, endpoints={"e": ep}, defaults=Defaults(job_retention_days=0), raw={}, local={})
     res = Resolution(ep, "served-model")
-    from grants import make_grant
+    hub_facts(j, res)  # what submit would have written (7.9b)
     asyncio.run(runner.run_job(
-        j, make_grant(reg.defaults, res, timeout_s=5, relay_url="http://127.0.0.1:1/job/x"), res=res,
-        report=report_to(j),
+        grant_for(j, reg.defaults, res, timeout_s=5, relay_url="http://127.0.0.1:1/job/x"), acts_for(j),
     ))
     assert j.worktree is not None and j.worktree["branch"] == "local-agent/j7"
     assert where["make"] is not None and where["make"] is not threading.main_thread()
@@ -171,10 +172,12 @@ def test_resume_reuses_kept_tree_and_reports_its_diff(repo, tmp_path):
 
 def _drive_setup(monkeypatch, *, metrics=None):
     """Stub the model side of run_job: query yields no message, fetch_metrics is `metrics` (an
-    async callable) or answers None. Returns (registry, resolution, grant)."""
+    async callable) or answers None. Returns (registry, resolution): since 7.9b the grant is
+    built per test from the record itself (`_grant_for`), so its ``job`` entry and the record
+    can never disagree."""
     from localagents import runner, server
+    from localagents.hub import run as hub_run
     from localagents.registry import Defaults, Endpoint, Registry, Resolution
-    from grants import make_grant
 
     async def no_metrics(*a, **kw):
         return None
@@ -186,21 +189,27 @@ def _drive_setup(monkeypatch, *, metrics=None):
 
         return nothing()
 
-    monkeypatch.setattr(runner, "fetch_metrics", metrics or no_metrics)
+    monkeypatch.setattr(hub_run, "fetch_metrics", metrics or no_metrics)
     monkeypatch.setattr(claude_code, "query", fake_query)
     ep = Endpoint(name="e", base_url="http://e:8080", backend="llama.cpp")
     reg = Registry(path=None, endpoints={"e": ep}, defaults=Defaults(job_retention_days=0), raw={}, local={})
     res = Resolution(ep, "served-model")
-    return reg, res, make_grant(reg.defaults, res, timeout_s=10,
-                                relay_url="http://127.0.0.1:1/job/x")
+    return reg, res
 
 
-def _store_job(repo, isolation="worktree"):
+def _grant_for(reg, res, j):
+    """The record's own grant with a 10 s session; the relay URL is a form (the stub query
+    never opens it)."""
+    return grant_for(j, reg.defaults, res, timeout_s=10, relay_url="http://127.0.0.1:1/job/x")
+
+
+def _store_job(repo, res, isolation="worktree"):
     from localagents.jobs import JobStore
 
     store = JobStore()
     j = store.new(task="t", model="served-model", endpoint="e", base_url="http://e:8080", cwd=str(repo),
                   run_cwd=str(repo), isolation=isolation, backend="llama.cpp", host="e")
+    hub_facts(j, res)  # what submit would have written: the hub's begin/finish read these
     return store, j
 
 
@@ -231,15 +240,15 @@ def test_wait_returns_only_after_the_finally_work(repo, monkeypatch):
 
     from localagents import runner, server
 
-    reg, res, grant = _drive_setup(monkeypatch)
+    reg, res = _drive_setup(monkeypatch)
     _slow(monkeypatch, "finish_worktree", 0.5)
-    store, j = _store_job(repo)
+    store, j = _store_job(repo, res)
 
     async def progress(_):
         pass
 
     async def go():
-        task = asyncio.create_task(runner.run_job(j, grant, res=res, report=report_to(j)))
+        task = asyncio.create_task(runner.run_job(_grant_for(reg, res, j), acts_for(j)))
         got = await store.wait(j.id, 30, progress=progress, interval_s=0.05)
         snap = (got._done.is_set(), dict(got.worktree or {}),
                 store.conn.execute("SELECT status FROM jobs WHERE id = ?", (j.id,)).fetchone()[0])
@@ -257,15 +266,15 @@ def test_wait_many_returns_only_after_the_finally_work(repo, monkeypatch):
 
     from localagents import runner, server
 
-    reg, res, grant = _drive_setup(monkeypatch)
+    reg, res = _drive_setup(monkeypatch)
     _slow(monkeypatch, "finish_worktree", 0.5)
-    store, j = _store_job(repo)
+    store, j = _store_job(repo, res)
 
     async def progress(_):
         pass
 
     async def go():
-        task = asyncio.create_task(runner.run_job(j, grant, res=res, report=report_to(j)))
+        task = asyncio.create_task(runner.run_job(_grant_for(reg, res, j), acts_for(j)))
         [got] = await store.wait_many([j.id], 30, progress=progress, interval_s=0.05)
         snap = (got._done.is_set(), dict(got.worktree or {}))
         await task
@@ -289,7 +298,7 @@ def test_the_row_turns_terminal_only_after_the_finally_work(repo, monkeypatch):
     from localagents.hub import waits  # story 7.4b: the foreign wait moved behind the hub
 
     monkeypatch.setattr(waits, "FOREIGN_POLL_S", 0.02)
-    reg, res, grant = _drive_setup(monkeypatch)
+    reg, res = _drive_setup(monkeypatch)
     entered, release = threading.Event(), threading.Event()
     real = runner.finish_worktree
 
@@ -299,14 +308,14 @@ def test_the_row_turns_terminal_only_after_the_finally_work(repo, monkeypatch):
         return real(wt, scratch, log)
 
     monkeypatch.setattr(runner, "finish_worktree", blocked)
-    store, j = _store_job(repo)
+    store, j = _store_job(repo, res)
     assert j.id not in server.store.jobs  # server's wait on this id takes the foreign path
 
     def row_status():
         return store.conn.execute("SELECT status FROM jobs WHERE id = ?", (j.id,)).fetchone()[0]
 
     async def go():
-        task = asyncio.create_task(runner.run_job(j, grant, res=res, report=report_to(j)))
+        task = asyncio.create_task(runner.run_job(_grant_for(reg, res, j), acts_for(j)))
         try:
             while not entered.is_set():
                 await asyncio.sleep(0.01)
@@ -339,11 +348,11 @@ def test_a_finished_job_gets_its_transcript_row_at_the_settle(repo, monkeypatch)
 
     from localagents import runner, server
 
-    reg, res, grant = _drive_setup(monkeypatch)
-    store, j = _store_job(repo)
+    reg, res = _drive_setup(monkeypatch)
+    store, j = _store_job(repo, res)
 
     async def go():
-        task = asyncio.create_task(runner.run_job(j, grant, res=res, report=report_to(j)))
+        task = asyncio.create_task(runner.run_job(_grant_for(reg, res, j), acts_for(j)))
         got = await store.wait(j.id, 30)
         row = _transcript_row(store.conn, j.id)  # observed at the settle, before the task returns
         await task
@@ -367,12 +376,12 @@ def test_a_cancelled_job_gets_its_transcript_row_too(repo, monkeypatch):
 
     from localagents import runner, server
 
-    reg, res, grant = _drive_setup(monkeypatch)
+    reg, res = _drive_setup(monkeypatch)
     _blocking_query(monkeypatch)
-    store, j = _store_job(repo, isolation="none")
+    store, j = _store_job(repo, res, isolation="none")
 
     async def go():
-        server._tasks[j.id] = asyncio.create_task(runner.run_job(j, grant, res=res, report=report_to(j)))
+        server._tasks[j.id] = asyncio.create_task(runner.run_job(_grant_for(reg, res, j), acts_for(j)))
         await asyncio.sleep(0.2)  # the blocking session is running
         server._tasks[j.id].cancel()
         return await store.wait(j.id, 10)
@@ -399,8 +408,8 @@ def test_the_transcript_row_exists_before_the_row_turns_terminal(repo, monkeypat
 
     from localagents import jobs, runner
 
-    reg, res, grant = _drive_setup(monkeypatch)
-    store, j = _store_job(repo)
+    reg, res = _drive_setup(monkeypatch)
+    store, j = _store_job(repo, res)
     terminal_seen = []
     real_changed = jobs.Job.changed
 
@@ -410,7 +419,7 @@ def test_the_transcript_row_exists_before_the_row_turns_terminal(repo, monkeypat
         real_changed(self)
 
     monkeypatch.setattr(jobs.Job, "changed", spy)
-    asyncio.run(runner.run_job(j, grant, res=res, report=report_to(j)))
+    asyncio.run(runner.run_job(_grant_for(reg, res, j), acts_for(j)))
     assert store.conn.execute("SELECT status FROM jobs WHERE id = ?", (j.id,)).fetchone()[0] == "failed"
     assert terminal_seen == [True]  # the one changed() that writes the terminal status
 
@@ -425,8 +434,8 @@ def test_an_unexpected_error_recording_the_transcript_still_settles_the_job(repo
 
     from localagents import runner, server
 
-    reg, res, grant = _drive_setup(monkeypatch)
-    store, j = _store_job(repo, isolation="none")
+    reg, res = _drive_setup(monkeypatch)
+    store, j = _store_job(repo, res, isolation="none")
 
     def boom(self, *a, **k):
         raise MemoryError("simulated: a transcript too large to copy")
@@ -434,7 +443,7 @@ def test_an_unexpected_error_recording_the_transcript_still_settles_the_job(repo
     monkeypatch.setattr(Path, "read_text", boom, raising=False)
 
     async def go():
-        task = asyncio.create_task(runner.run_job(j, grant, res=res, report=report_to(j)))
+        task = asyncio.create_task(runner.run_job(_grant_for(reg, res, j), acts_for(j)))
         got = await asyncio.wait_for(store.wait(j.id, 10), 2)  # the tail ran well inside 2 s
         await task
         return got
@@ -455,12 +464,12 @@ def test_cancel_during_make_worktree_leaves_no_tree(repo, monkeypatch):
 
     from localagents import runner, server
 
-    reg, res, grant = _drive_setup(monkeypatch)
+    reg, res = _drive_setup(monkeypatch)
     _slow(monkeypatch, "make_worktree", 0.5)
-    store, j = _store_job(repo)
+    store, j = _store_job(repo, res)
 
     async def go():
-        server._tasks[j.id] = asyncio.create_task(runner.run_job(j, grant, res=res, report=report_to(j)))
+        server._tasks[j.id] = asyncio.create_task(runner.run_job(_grant_for(reg, res, j), acts_for(j)))
         await asyncio.sleep(0.15)
         server._tasks[j.id].cancel()
         await store.wait(j.id, 10)
@@ -473,9 +482,12 @@ def test_cancel_during_make_worktree_leaves_no_tree(repo, monkeypatch):
     assert not (state_dir() / "worktrees" / repo.name / j.id).exists()
 
 
-def test_cancel_during_the_first_metrics_probe_finishes_cancelled(repo, monkeypatch):
-    """Review of 1.7, finding 3: the first fetch_metrics await sat before the try, so a cancel
-    landing there skipped the finally: the job stayed `running` in memory and in its row, forever."""
+def test_cancel_during_begins_metrics_read_finishes_cancelled(repo, monkeypatch):
+    """Review of 1.7, finding 3, and story 7.9b's first cancel window: the first metrics read
+    is now ``begin``'s, the runner's first statement inside the try, so a cancel landing in it
+    still runs the finally: the job ends `cancelled` in memory and in its row instead of
+    staying `running` forever. The write begin did before its await (status `running`, the row)
+    is what the ending turns terminal."""
     import asyncio
 
     from localagents import runner, server
@@ -484,11 +496,11 @@ def test_cancel_during_the_first_metrics_probe_finishes_cancelled(repo, monkeypa
         await asyncio.sleep(1.0)
         return None
 
-    reg, res, grant = _drive_setup(monkeypatch, metrics=slow_metrics)
-    store, j = _store_job(repo, isolation="none")
+    reg, res = _drive_setup(monkeypatch, metrics=slow_metrics)
+    store, j = _store_job(repo, res, isolation="none")
 
     async def go():
-        server._tasks[j.id] = asyncio.create_task(runner.run_job(j, grant, res=res, report=report_to(j)))
+        server._tasks[j.id] = asyncio.create_task(runner.run_job(_grant_for(reg, res, j), acts_for(j)))
         await asyncio.sleep(0.2)
         server._tasks[j.id].cancel()
         await store.wait(j.id, 5)
@@ -557,12 +569,12 @@ def test_cancel_during_make_worktree_sets_run_cwd_as_the_row_does(repo, monkeypa
 
     from localagents import derive, runner, server
 
-    reg, res, grant = _drive_setup(monkeypatch)
+    reg, res = _drive_setup(monkeypatch)
     _slow(monkeypatch, "make_worktree", 0.5)
-    store, j = _store_job(repo)
+    store, j = _store_job(repo, res)
 
     async def go():
-        server._tasks[j.id] = asyncio.create_task(runner.run_job(j, grant, res=res, report=report_to(j)))
+        server._tasks[j.id] = asyncio.create_task(runner.run_job(_grant_for(reg, res, j), acts_for(j)))
         await asyncio.sleep(0.15)
         server._tasks[j.id].cancel()
         await store.wait(j.id, 10)
@@ -587,10 +599,10 @@ def test_make_worktree_removes_its_tree_when_a_step_after_the_add_fails(repo, mo
         def relative_to(self, *a, **kw):
             raise ValueError(f"{self} is not under the repo")
 
-    reg, res, grant = _drive_setup(monkeypatch)
+    reg, res = _drive_setup(monkeypatch)
     monkeypatch.setattr(runner, "Path", Unrelated)
-    store, j = _store_job(repo)
-    asyncio.run(runner.run_job(j, grant, res=res, report=report_to(j)))
+    store, j = _store_job(repo, res)
+    asyncio.run(runner.run_job(_grant_for(reg, res, j), acts_for(j)))
     assert j.status == "failed" and "is not under the repo" in j.error
     assert "is not under the repo" in j.transcript_tail()
     assert j.worktree is None
@@ -640,12 +652,12 @@ def test_a_make_worktree_error_during_a_cancel_is_not_dropped(repo, monkeypatch)
         time.sleep(0.5)
         raise RuntimeError("git worktree add failed: fatal: simulated")
 
-    reg, res, grant = _drive_setup(monkeypatch)
+    reg, res = _drive_setup(monkeypatch)
     monkeypatch.setattr(runner, "make_worktree", slow_fail)
-    store, j = _store_job(repo)
+    store, j = _store_job(repo, res)
 
     async def go():
-        server._tasks[j.id] = asyncio.create_task(runner.run_job(j, grant, res=res, report=report_to(j)))
+        server._tasks[j.id] = asyncio.create_task(runner.run_job(_grant_for(reg, res, j), acts_for(j)))
         await asyncio.sleep(0.15)
         server._tasks[j.id].cancel()
         await store.wait(j.id, 10)
@@ -703,13 +715,13 @@ def test_a_cancel_during_make_worktree_prints_a_cancel_line(repo, monkeypatch):
 
     from localagents import runner, server
 
-    reg, res, grant = _drive_setup(monkeypatch)
+    reg, res = _drive_setup(monkeypatch)
     _blocking_query(monkeypatch)
-    store, j = _store_job(repo)
+    store, j = _store_job(repo, res)
     reached, release = _block_worktree_add(monkeypatch)
 
     async def go():
-        server._tasks[j.id] = asyncio.create_task(runner.run_job(j, grant, res=res, report=report_to(j)))
+        server._tasks[j.id] = asyncio.create_task(runner.run_job(_grant_for(reg, res, j), acts_for(j)))
         assert await asyncio.get_running_loop().run_in_executor(None, reached.wait, 10)
         await asyncio.sleep(0.1)  # the shield is awaiting the thread
         server._tasks[j.id].cancel()
@@ -739,14 +751,14 @@ def test_two_cancel_job_calls_during_make_worktree_print_a_cancel_line(repo, mon
 
     from localagents import runner, server
 
-    reg, res, grant = _drive_setup(monkeypatch)
+    reg, res = _drive_setup(monkeypatch)
     _blocking_query(monkeypatch)
-    store, j = _store_job(repo)
+    store, j = _store_job(repo, res)
     monkeypatch.setattr(server, "store", store)
     reached, release = _block_worktree_add(monkeypatch)
 
     async def go():
-        server._tasks[j.id] = asyncio.create_task(runner.run_job(j, grant, res=res, report=report_to(j)))
+        server._tasks[j.id] = asyncio.create_task(runner.run_job(_grant_for(reg, res, j), acts_for(j)))
         assert await asyncio.get_running_loop().run_in_executor(None, reached.wait, 10)
         await asyncio.sleep(0.1)
         c1 = asyncio.create_task(server.cancel_job(j.id))
@@ -775,14 +787,14 @@ def test_cancel_job_on_an_unsettled_job_returns_the_settled_record(repo, monkeyp
 
     from localagents import runner, server
 
-    reg, res, grant = _drive_setup(monkeypatch)
+    reg, res = _drive_setup(monkeypatch)
     _blocking_query(monkeypatch)
     _slow(monkeypatch, "finish_worktree", 1.0)
-    store, j = _store_job(repo)
+    store, j = _store_job(repo, res)
     monkeypatch.setattr(server, "store", store)
 
     async def go():
-        server._tasks[j.id] = asyncio.create_task(runner.run_job(j, grant, res=res, report=report_to(j)))
+        server._tasks[j.id] = asyncio.create_task(runner.run_job(_grant_for(reg, res, j), acts_for(j)))
         await asyncio.sleep(0.3)
         server._tasks[j.id].cancel()
         await asyncio.sleep(0.2)
@@ -811,13 +823,15 @@ def _blocking_query(monkeypatch):
     monkeypatch.setattr(claude_code, "query", fake_query)
 
 
-@pytest.mark.parametrize("where", ["finish_worktree", "metrics"])
+@pytest.mark.parametrize("where", ["finish_worktree", "metrics", "diff"])
 def test_a_second_cancel_inside_the_finally_cannot_strand_the_job(repo, monkeypatch, where):
     """DeepSeek review of 6005f94: two cancel_job calls both pass `if job.done` before either
-    cancel lands, so the second cancel arrives inside run_job's finally — at the after-metrics
-    await or at finish_worktree's thread. It escaped `except Exception`, skipped _done.set() and
-    the final changed(): the row stayed `running` and every waiter ran to its timeout. The
-    finally's awaits now absorb cancels until their work is done and its tail always runs."""
+    cancel lands, so the second cancel arrives inside run_job's finally — at the diff read, at
+    the finish act's after-metrics await (since 7.9b that read is ``hub/run.py``'s, behind
+    ``acts.finish``), or at finish_worktree's thread. It escaped `except Exception`, skipped
+    _done.set() and the final changed(): the row stayed `running` and every waiter ran to its
+    timeout. The finally's awaits now absorb cancels until their work is done and its tail
+    always runs."""
     import asyncio
     import time
 
@@ -831,15 +845,24 @@ def test_a_second_cancel_inside_the_finally_cannot_strand_the_job(repo, monkeypa
             await asyncio.sleep(1.0)
         return {"generated_tokens": float(calls["n"])}
 
-    reg, res, grant = _drive_setup(monkeypatch, metrics=metrics)
+    reg, res = _drive_setup(monkeypatch, metrics=metrics)
     _blocking_query(monkeypatch)
     if where == "finish_worktree":
         _slow(monkeypatch, "finish_worktree", 1.0)
-    store, j = _store_job(repo)
+    if where == "diff":
+        # the finish step's first await since 7.9b: the diff facts, read in a thread
+        real_diff = runner.tree.diff_facts
+
+        def slow_diff(*a, **kw):
+            time.sleep(1.0)
+            return real_diff(*a, **kw)
+
+        monkeypatch.setattr(runner.tree, "diff_facts", slow_diff)
+    store, j = _store_job(repo, res)
     seen = {}
 
     async def go():
-        server._tasks[j.id] = asyncio.create_task(runner.run_job(j, grant, res=res, report=report_to(j)))
+        server._tasks[j.id] = asyncio.create_task(runner.run_job(_grant_for(reg, res, j), acts_for(j)))
         await asyncio.sleep(0.3)  # the tree exists and the session is blocked
         server._tasks[j.id].cancel()
         await asyncio.sleep(0.2)  # now inside the finally's slow await
@@ -879,12 +902,12 @@ def test_the_cancel_line_counts_every_absorbed_cancel(repo, monkeypatch):
             await asyncio.sleep(1.0)  # slow after-metrics: the step the cancels land in
         return {"generated_tokens": float(calls["n"])}
 
-    reg, res, grant = _drive_setup(monkeypatch, metrics=metrics)
+    reg, res = _drive_setup(monkeypatch, metrics=metrics)
     _blocking_query(monkeypatch)
-    store, j = _store_job(repo, isolation="none")
+    store, j = _store_job(repo, res, isolation="none")
 
     async def go():
-        server._tasks[j.id] = asyncio.create_task(runner.run_job(j, grant, res=res, report=report_to(j)))
+        server._tasks[j.id] = asyncio.create_task(runner.run_job(_grant_for(reg, res, j), acts_for(j)))
         await asyncio.sleep(0.3)
         server._tasks[j.id].cancel()
         await asyncio.sleep(0.2)  # now inside the finally's slow after-metrics await
@@ -897,3 +920,51 @@ def test_the_cancel_line_counts_every_absorbed_cancel(repo, monkeypatch):
     asyncio.run(go())
     assert j.settled and j.status == "cancelled"
     assert "[cancel] 2 cancel(s) arrived during the job's finish step; it ran to the end" in j.transcript_tail()
+
+
+def test_two_cancels_during_the_finish_step_reach_the_transcript_row(repo, monkeypatch):
+    """Story 7.9b (the brief's b): two cancels that both land inside the finish step are
+    counted in the [cancel] line, and since 7.9b that line must be inside the transcript
+    ROW as well as the file: the row is written by ``close``, after the finish step, and
+    the three writes keep their order (transcript row, done event, terminal row write).
+    A foreign server that wakes on the terminal row therefore never sees a cancelled job
+    whose absorbed cancels are only in the file."""
+    import asyncio
+
+    from localagents import runner, server
+
+    calls = {"n": 0}
+
+    async def metrics(*a, **kw):
+        calls["n"] += 1
+        if calls["n"] > 1:
+            await asyncio.sleep(1.0)  # the finish step's slow await (the hub's after-read)
+        return {"generated_tokens": float(calls["n"])}
+
+    reg, res = _drive_setup(monkeypatch, metrics=metrics)
+    _blocking_query(monkeypatch)
+    store, j = _store_job(repo, res, isolation="none")
+
+    async def go():
+        server._tasks[j.id] = asyncio.create_task(
+            runner.run_job(_grant_for(reg, res, j), acts_for(j)))
+        await asyncio.sleep(0.3)  # the session is blocked; the tree step is long past
+        server._tasks[j.id].cancel()
+        await asyncio.sleep(0.2)  # now inside the finish step's slow await
+        assert j.done and not j.settled
+        server._tasks[j.id].cancel()
+        server._tasks[j.id].cancel()  # the back-to-back pair, both inside the step
+        got = await store.wait(j.id, 5)
+        await asyncio.wait([server._tasks[j.id]], timeout=5)
+        return got
+
+    got = asyncio.run(go())
+    assert j.settled and j.status == "cancelled"
+    line = "[cancel] 2 cancel(s) arrived during the job's finish step; it ran to the end"
+    row = _transcript_row(store.conn, j.id)
+    assert row is not None, "the settled job has no transcripts row"
+    assert [ln for ln in row["text"].splitlines() if ln.startswith("[cancel]")] == [line]
+    # the row is the file as of the settle: close is the last writer of both
+    assert row["text"] == (Path(j.log_dir) / "transcript.txt").read_text()
+    assert store.conn.execute("SELECT status FROM jobs WHERE id = ?", (j.id,)).fetchone()[0] == "cancelled"
+    assert got.settled

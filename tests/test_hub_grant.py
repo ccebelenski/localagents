@@ -28,8 +28,9 @@ def _res(**kw) -> Resolution:
 
 def _job(**over) -> SimpleNamespace:
     """The live record build reads: a session resolved from the real Defaults, a resolution with
-    a keyed endpoint, levers with a sampling entry, a log directory, and the three facts of the
-    ``job`` entry (7.8b)."""
+    a keyed endpoint, levers with a sampling entry, a log directory, and the facts of the
+    ``job`` entry — the three of 7.8b plus the cwd, run directory, isolation, harness and
+    worktree of 7.9b."""
     over.setdefault("_session", grant.session_settings(Defaults(), timeout_s=30))
     over.setdefault("_resolution", _res())
     over.setdefault("levers", {"sampling": {"temperature": 0.2}})
@@ -37,6 +38,11 @@ def _job(**over) -> SimpleNamespace:
     over.setdefault("id", "j1")
     over.setdefault("task", "the brief")
     over.setdefault("log_events", False)
+    over.setdefault("cwd", "/work")
+    over.setdefault("run_cwd", "/work")
+    over.setdefault("isolation", "none")
+    over.setdefault("harness", "claude-code")
+    over.setdefault("worktree", None)
     return SimpleNamespace(**over)
 
 
@@ -81,7 +87,7 @@ def test_session_settings_resolves_each_value_as_the_old_code_did():
     assert plain["timeout_s"] == d.timeout_s
     assert plain["bash_timeout_s"] == d.bash_timeout_s
     assert plain["bash_max_timeout_s"] == d.bash_max_timeout_s
-    assert plain["probe_timeout_s"] == d.probe_timeout_s
+    assert plain["probe_timeout_s"] == d.probe_timeout_s  # 7.9b: kept for the record, off the grant
     assert plain["resume_session"] is None
 
     caller = grant.session_settings(
@@ -118,10 +124,26 @@ def test_build_carries_the_resolution_facts_and_passes_json_dumps():
     assert g["context"] == 131_072 and g["context_source"] == "probe"
     assert g["log_dir"] == "/state/jobs/j1"
     assert g["sampling_label"] == sampling.describe({"temperature": 0.2})
-    assert g["job"] == {"id": "j1", "task": "the brief", "log_events": False}  # 7.8b
+    assert g["job"] == {"id": "j1", "task": "the brief", "log_events": False,  # 7.8b
+                        "cwd": "/work", "run_cwd": "/work", "isolation": "none",  # 7.9b
+                        "harness": "claude-code", "worktree": None}
     assert g["timeout_s"] == 30  # the session's part rode along
+    assert "probe_timeout_s" not in g  # 7.9b: the metrics probes are the hub's (hub/run.py)
     assert g["policy"]["permission_mode"] == Defaults().permission_mode
     assert json.loads(json.dumps(g)) == g  # JSON types only, end to end
+
+
+def test_build_the_job_entry_carries_a_copy_of_the_worktree():
+    """The resume's earlier tree rides the grant as plain data, deep-copied: a session or
+    runner mutating the grant touches no live record (7.9b)."""
+    wt = {"repo": "/repo", "root": "/wt", "path": "/wt/sub", "branch": "local-agent/j1",
+          "base": "abc", "files": ["a.py"]}
+    job = _job(worktree=wt)
+    g = grant.build(job, "http://r/job/j1")
+    assert g["job"]["worktree"] == wt
+    assert g["job"]["worktree"] is not wt
+    g["job"]["worktree"]["files"].append("b.py")
+    assert job.worktree["files"] == ["a.py"]
 
 
 def test_build_the_sampling_label_is_there_only_when_the_levers_carry_one():

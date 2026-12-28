@@ -9,6 +9,7 @@ rule, the refusals and the copies are pinned here; the Hub act's data-only round
 pinned in tests/test_hub_boundary.py, beside the other acts."""
 
 import json
+import time
 from pathlib import Path
 
 import pytest
@@ -120,6 +121,96 @@ def test_a_state_event_with_write_false_changes_memory_and_not_the_row(hub_store
     assert row["last_activity"] == "first" and row["error"] is None  # the runner's one flush
 
 
+def test_a_state_event_carries_worktree_and_run_cwd_and_applies_the_tree_as_a_copy(hub_store):
+    """Story 7.9b (design review 18): the runner sends the tree and the run directory once
+    the worktree step is done, with a row write — where it set the fields and called
+    ``changed()`` itself before the move."""
+    job = _new_job(hub_store)
+    wt = {"repo": "/repo", "root": "/wt", "path": "/wt/sub", "branch": "local-agent/j", "base": "abc"}
+    hub_report.report(hub_store, job.id, [{
+        "kind": "state", "write": True,
+        "fields": {"worktree": wt, "run_cwd": "/wt/sub"},
+    }])
+    assert job.worktree == wt and job.worktree is not wt  # a NEW dict, never the caller's
+    assert job.run_cwd == "/wt/sub"
+    row = _row(hub_store, job.id)
+    assert json.loads(row["worktree"]) == wt  # the changed() the write says to perform
+
+
+def test_a_worktree_that_is_neither_a_dict_nor_none_is_refused(hub_store):
+    """Checked like ``tasks`` (7.9b): a value the record cannot hold is refused before any
+    field of the list is set."""
+    job = _new_job(hub_store)
+    with pytest.raises(ValueError, match="worktree must be a dict or None"):
+        hub_report.apply(job, [{"kind": "state", "write": False,
+                                "fields": {"run_cwd": "/x", "worktree": "/wt"}}])
+    assert job.run_cwd == "/tmp"  # the other field of the refused event was not set
+
+
+# --- the clock and ended kinds (story 7.9b, design review 18) ------------------------------------
+
+
+def test_a_clock_event_arms_the_session_clock_on_the_hub_clock(hub_store):
+    """Design review, 9 and 18: the event carries the duration, the hub computes the
+    deadline on its own clock when it arrives — the two lines the runner wrote itself."""
+    job = _new_job(hub_store)
+    before = time.monotonic()
+    hub_report.report(hub_store, job.id, [{"kind": "clock", "timeout_s": 90}])
+    after = time.monotonic()
+    assert job._session_timeout_s == 90.0 and isinstance(job._session_timeout_s, float)
+    assert before + 90.0 <= job._session_deadline <= after + 90.0
+
+
+def test_a_clock_event_without_a_number_is_refused(hub_store):
+    """apply's ``float()`` must not raise mid-list (the tasks rule, review of 7.8b)."""
+    job = _new_job(hub_store)
+    for bad in ("90", None, True):
+        with pytest.raises(ValueError, match="timeout_s must be a number"):
+            hub_report.apply(job, [{"kind": "log", "text": "not applied"},
+                                   {"kind": "clock", "timeout_s": bad}])
+    assert _transcript(job) == ""
+
+
+def test_an_ended_event_sets_the_three_in_memory_and_never_writes_the_row(hub_store):
+    """The runner's decision, for memory only (design review 18): the row turns terminal at
+    ``close``, after the finish step."""
+    job = _new_job(hub_store)
+    job.status, job.started_at = "running", 100.0
+    job.changed()  # the row says running
+    hub_report.report(hub_store, job.id, [{"kind": "ended", "status": "succeeded",
+                                           "error": None, "finished_at": 180.5}])
+    assert (job.status, job.error, job.finished_at) == ("succeeded", None, 180.5)
+    row = _row(hub_store, job.id)
+    assert row["status"] == "running" and row["finished_at"] is None  # the row waits for close
+
+
+def test_an_ended_event_with_a_non_terminal_status_is_refused_with_nothing_applied(hub_store):
+    """Checked with the rest of the list before anything is applied (7.9b): ``lost`` and
+    ``dropped`` end on the hub's own paths, and ``queued`` is no ending at all."""
+    job = _new_job(hub_store)
+    for bad in ("queued", "lost", "dropped", "succeeded "):
+        with pytest.raises(ValueError, match="ended event's status"):
+            hub_report.apply(job, [{"kind": "log", "text": "not applied"},
+                                   {"kind": "ended", "status": bad,
+                                    "error": None, "finished_at": 2.0}])
+        assert _transcript(job) == ""
+        assert (job.status, job.finished_at) == ("queued", None)
+
+
+def test_the_ending_call_is_one_report_with_the_assigned_state_then_ended(hub_store):
+    """The runner's ending call, as ``Session.end`` sends it: a list of two (design review
+    18) — what the session still holds assigned lands in memory without a row write, and
+    the decision rides in the same call, in order."""
+    job = _new_job(hub_store)
+    hub_report.report(hub_store, job.id, [
+        {"kind": "state", "write": False, "fields": {"result": "done", "error": None}},
+        {"kind": "ended", "status": "succeeded", "error": None, "finished_at": 42.0},
+    ])
+    assert (job.result, job.status, job.finished_at) == ("done", "succeeded", 42.0)
+    row = _row(hub_store, job.id)
+    assert row["status"] == "queued" and row["result"] is None  # neither write touched the row
+
+
 def test_events_apply_in_order(hub_store):
     job = _new_job(hub_store)
     hub_report.report(hub_store, job.id, [
@@ -169,7 +260,7 @@ def test_a_tasks_value_that_is_not_a_mapping_is_refused_before_any_field_is_set(
 def test_unknown_kind_unknown_field_and_unknown_job_raise(hub_store):
     job = _new_job(hub_store)
     with pytest.raises(ValueError, match="unknown kind"):
-        hub_report.apply(job, [{"kind": "clock", "duration": 5}])  # 7.9's kind, not this story's
+        hub_report.apply(job, [{"kind": "finished", "status": "succeeded"}])  # not a kind of ours
     with pytest.raises(ValueError, match="unknown state field"):
         hub_report.apply(job, [{"kind": "state", "write": False, "fields": {"status": "succeeded"}}])
     with pytest.raises(KeyError, match="unknown job"):
@@ -187,6 +278,8 @@ def test_events_that_are_not_dicts_lack_a_key_or_misjudge_write_raise(hub_store)
         {"kind": "state", "write": 1, "fields": {}},  # write must be a bool
         {"kind": "state", "write": True, "fields": ["last_activity"]},  # fields must be a mapping
         {"kind": "state", "write": True},  # no fields
+        {"kind": "clock"},  # 7.9b: no timeout_s
+        {"kind": "ended", "status": "failed"},  # 7.9b: no error, no finished_at
     ]
     for ev in bad:
         with pytest.raises(ValueError):

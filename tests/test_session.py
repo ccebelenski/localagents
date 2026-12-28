@@ -1,10 +1,11 @@
-"""Story 7.8b: the session a harness works on (harnesses/session.py).
+"""Stories 7.8b and 7.9b: the session a harness works on (harnesses/session.py).
 
 A list-collecting ``report`` stands for the hub act: these tests pin what the session SENDS
 — state is what was assigned (not what changed), the assigned set clears only after a
-returned report, the ``tasks`` dict goes as a copy, the flush is the one send with
-``write`` false, and every write is its own one-event report. The receiving end (where
-each event lands on the live record) is pinned in tests/test_hub_report.py."""
+returned report, the ``tasks`` dict and the worktree go as copies, the runner's calls are
+``clock`` and the ending's ``end`` (one report, the two events of design review 18), and
+every harness write is its own one-event report. The receiving end (where each event lands
+on the live record) is pinned in tests/test_hub_report.py."""
 
 import pytest
 
@@ -37,19 +38,20 @@ def _session(**over):
     return Session(**kw), sent
 
 
-def test_the_ten_state_names_are_exactly_the_hub_state_fields():
+def test_the_state_names_are_exactly_the_hub_state_fields():
     """Spec design review 17, last bullet, until 7.11 gives the lists one owner: the two
-    derivations of the field list are held equal by this test, not by agreeing silently."""
+    derivations of the field list are held equal by this test, not by agreeing silently.
+    (7.9b grew it: worktree and run_cwd.)"""
     wire = {a[1:] if a.startswith("_") else a for a in Session.STATE_ATTRS}
     assert wire == set(hub_report.STATE_FIELDS)
-    assert len(Session.STATE_ATTRS) == 10
+    assert len(Session.STATE_ATTRS) == 12
 
 
 def test_the_constructor_primes_the_jobs_defaults_and_reports_nothing():
     s, sent = _session()
     assert (s.session_id, s.result, s.error, s.num_turns, s.compactions, s.last_activity,
-            s._tasks, s._after_result, s._result_at, s._session_over) == \
-        (None, None, None, 0, 0, "", {}, False, None, False)
+            s._tasks, s._after_result, s._result_at, s._session_over, s.worktree) == \
+        (None, None, None, 0, 0, "", {}, False, None, False, None)
     s.changed()  # the constructor's own defaults do not count as assignments
     assert sent.events == [{"kind": "state", "fields": {}, "write": True}]
 
@@ -116,15 +118,102 @@ def test_task_end_of_an_unknown_id_still_sends_tasks():
     assert sent.events == [{"kind": "state", "fields": {"tasks": {}}, "write": True}]
 
 
-def test_flush_sends_once_with_write_false_and_only_when_assigned():
+# --- the runner's calls (story 7.9b, spec design review 18) --------------------------------------
+
+
+def test_clock_sends_one_clock_event_with_the_duration():
     s, sent = _session()
-    s.flush()
-    assert sent.events == []  # nothing assigned: nothing sent
+    s.clock(120)
+    assert sent.calls == [[{"kind": "clock", "timeout_s": 120}]]
+
+
+def test_end_is_one_report_with_the_assigned_state_then_ended():
+    """The ending's call, the list of two: what the harness assigned without a changed()
+    (OpenCode's finish, above all) lands in memory, and the runner's decision rides in the
+    same call — where the flush was 7.8b's half of it, ``end`` is the whole."""
+    s, sent = _session()
     s.result, s.error = "done", None
-    s.flush()
-    assert sent.events == [{"kind": "state", "fields": {"result": "done", "error": None}, "write": False}]
-    s.flush()
-    assert len(sent.events) == 1  # the send cleared the set
+    s.end("succeeded", 42.0)
+    assert sent.calls == [[
+        {"kind": "state", "fields": {"result": "done", "error": None}, "write": False},
+        {"kind": "ended", "status": "succeeded", "error": None, "finished_at": 42.0},
+    ]]
+    s.result = "again"
+    s.end("succeeded", 43.0)  # an assignment after the ending is marked again, as always
+    assert len(sent.calls) == 2 and sent.calls[1][0]["fields"] == {"result": "again"}
+    s.changed()  # and a good ``end`` cleared the set, as a good ``changed()`` does
+    assert sent.calls[2][0]["fields"] == {}
+
+
+def test_end_sends_ended_even_with_nothing_assigned_and_reads_its_own_error():
+    """The cancel path assigns nothing new but the error: ``ended`` carries the session's
+    own, and a session that assigned nothing still ends with the same one call."""
+    s, sent = _session()
+    s.end("cancelled", 7.5)
+    assert sent.calls == [[{"kind": "state", "fields": {}, "write": False},
+                           {"kind": "ended", "status": "cancelled", "error": None,
+                            "finished_at": 7.5}]]
+    s, sent = _session()
+    s.error = "exceeded timeout of 5s"
+    s.end("timeout", 9.0)
+    assert sent.calls[0][1]["error"] == "exceeded timeout of 5s"
+
+
+def test_end_leaves_the_assigned_set_as_it_was_when_the_report_raises():
+    """The changed() rule (7.8b) around the new call: a failed ending send loses nothing —
+    the guard around it is the runner's, whose line is ``log_safe``'s."""
+    sent: list = []
+
+    def report(events):
+        sent.extend(events)
+        raise RuntimeError("the act refused")
+
+    s = Session(id="j1", task="t", run_cwd="/w", log_dir="/l", log_events=False, report=report)
+    s.result = "kept"
+    try:
+        s.end("succeeded", 1.0)
+    except RuntimeError:
+        pass
+    assert sent == [{"kind": "state", "fields": {"result": "kept"}, "write": False},
+                    {"kind": "ended", "status": "succeeded", "error": None, "finished_at": 1.0}]
+    assert "result" in s._assigned  # stands, as it does for a failed changed()
+
+
+def test_a_worktree_assignment_sends_a_deep_copy():
+    """7.9b: the runner assigns ``worktree`` (the tree dict it keeps mutating through the
+    finish); the event must carry a copy of the whole shape, never the live dict."""
+    s, sent = _session()
+    wt = {"repo": "/r", "root": "/wt", "branch": "b", "base": "abc", "files": ["a.py"]}
+    s.worktree = wt
+    s.changed()
+    sent.events[0]["fields"]["worktree"]["files"].append("b.py")
+    assert wt["files"] == ["a.py"]  # the sent dict was a deep copy
+    assert s.worktree is wt  # the session's own attribute is the tree, unread copies aside
+
+
+def test_run_cwd_assignment_is_tracked_like_the_other_state():
+    """7.9b: the worktree step moves the run directory; the assignment marks it, so the
+    ending (or a changed()) carries it — the cancel path needs no changed() of its own."""
+    s, sent = _session()
+    s.run_cwd = "/wt/sub"
+    s.changed()
+    assert sent.events == [{"kind": "state", "write": True, "fields": {"run_cwd": "/wt/sub"}}]
+
+
+def test_log_safe_never_raises_and_prints_the_job_safe_line(capsys):
+    """The runner's ending lines ride this (design review 18): a failing write falls back to
+    stderr with ``Job._log_safe``'s wording and the session's id; a good one is a log event."""
+    s, sent = _session()
+    s.log_safe("[cancel] through the file")
+    assert sent.events == [{"kind": "log", "text": "[cancel] through the file"}]
+
+    def dying(events):
+        raise OSError("ENOSPC")
+
+    s = Session(id="j2", task="t", run_cwd="/w", log_dir="/l", log_events=False, report=dying)
+    s.log_safe("[cancel] only stderr can hold it")  # never raises
+    err = capsys.readouterr().err
+    assert "localagents: job j2: [cancel] only stderr can hold it (transcript write failed: ENOSPC)" in err
 
 
 def test_each_write_is_its_own_one_event_report():
@@ -163,8 +252,19 @@ def test_log_event_sends_the_plain_data_the_file_write_makes():
 
 
 def test_from_grant_reads_the_job_entry_and_the_log_dir():
-    grant = {"job": {"id": "j9", "task": "the brief", "log_events": True},
+    """7.9b: run_cwd and the worktree come from the grant's ``job`` entry (the live record's
+    facts at the handover) — ``from_grant`` takes no run directory of its own any more."""
+    wt = {"repo": "/r", "root": "/wt", "path": "/wt/sub", "branch": "b", "base": "abc"}
+    grant = {"job": {"id": "j9", "task": "the brief", "log_events": True,
+                     "cwd": "/work", "run_cwd": "/wt/sub", "isolation": "worktree",
+                     "harness": "claude-code", "worktree": wt},
              "log_dir": "/state/jobs/j9"}
-    s = Session.from_grant(grant, run_cwd="/elsewhere", report=lambda events: None)
-    assert (s.id, s.task, s.run_cwd, s.log_dir, s.log_events) == \
-        ("j9", "the brief", "/elsewhere", "/state/jobs/j9", True)
+    sent = Sent()
+    s = Session.from_grant(grant, report=sent)
+    assert (s.id, s.task, s.run_cwd, s.log_dir, s.log_events, s.worktree) == \
+        ("j9", "the brief", "/wt/sub", "/state/jobs/j9", True, wt)
+    # the tree arrives unmarked: a session that never touches it sends no worktree state
+    assert s._assigned == set()
+    s.changed()
+    assert sent.events == [{"kind": "state", "fields": {}, "write": True}]
+    assert s.worktree is wt  # the grant's own dict: the grant is the session's to hold

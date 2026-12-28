@@ -222,7 +222,7 @@ def test_progress_tail_shows_the_bash_command_the_runner_recorded(reg):
         ToolUseBlock(id="tu-1", name="Bash", input={"command": "uv run pytest -q", "description": "Run tests"}),
     ], model="m"))
     claude_code._apply_message(session, UserMessage(content=[ToolResultBlock(tool_use_id="tu-1", content="1 failed", is_error=True)]))
-    session.flush()  # 7.8b: the turn the two messages assigned reaches the record the reporter reads
+    session.changed()  # 7.8b: the send after the messages — the state they assigned reaches the record the reporter reads
     row = server.store.conn.execute("SELECT input FROM tool_calls WHERE job_id = ?", (job.id,)).fetchone()
     assert row["input"] == "uv run pytest -q"
     ctx = _Ctx()
@@ -419,8 +419,8 @@ def test_shim_port_write_failure_cannot_orphan_a_queued_job(reg, monkeypatch):
 
     started = []
 
-    async def record_run(job, *a, **kw):
-        started.append(job.id)
+    async def record_run(grant, acts):  # 7.9b: the grant first, then the acts
+        started.append(grant["job"]["id"])
 
     monkeypatch.setattr(server, "run_job", record_run)
     monkeypatch.setattr(server.shim, "port", 4242)
@@ -458,8 +458,8 @@ def test_nothing_between_new_and_the_task_can_orphan_a_job(reg, monkeypatch, cap
 
     started = []
 
-    async def record_run(job, *a, **kw):
-        started.append(job.id)
+    async def record_run(grant, acts):  # 7.9b: the grant first, then the acts
+        started.append(grant["job"]["id"])
 
     def describe(**cols):
         if describe_raises == "sqlite":
@@ -1422,10 +1422,12 @@ def test_wait_s_is_armed_at_admission_not_enqueue(reg, tmp_path, monkeypatch):
     ctx = _Ctx()
 
     # story 7.7b: this test's stub session must move the job to `running` as run_job does
-    # before its first suspension (runner.py:345-348). A task that ends while its job is
-    # still queued is now a settle (hub.turn_over's net, the deliberate change), so the old
-    # do-nothing stub would end its job at the handover instead of leaving it working.
-    async def session_like(job, *a, **kw):
+    # before its first suspension (since 7.9b, `begin` does it at its first line). A task
+    # that ends while its job is still queued is now a settle (hub.turn_over's net, the
+    # deliberate change), so the old do-nothing stub would end its job at the handover
+    # instead of leaving it working.
+    async def session_like(grant, acts):
+        job = server.store.get(grant["job"]["id"])
         job.status, job.started_at = "running", time.time()
         job.changed()
         await asyncio.sleep(30)

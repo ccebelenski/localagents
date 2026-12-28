@@ -221,6 +221,29 @@ class JobRefused(Exception):
 _tasks: dict[str, asyncio.Task] = {}
 
 
+class _HubActs:
+    """The four acts ``run_job`` works through (story 7.9b, spec design review 18), aimed at
+    one job: the hub's own acts, each with the job id already in it. Nothing else crosses the
+    boundary — the runner holds no ``Job``, no store, no resolution (the boundary test keeps it
+    that way); the start is ``begin``, the session's writes ride ``report``, the ending is
+    ``finish`` then ``close``. Async where the hub act is, plain where it is not."""
+
+    def __init__(self, hub: Hub, job_id: str) -> None:
+        self.hub, self.job_id = hub, job_id
+
+    def report(self, events: list[dict[str, Any]]) -> None:
+        return self.hub.report(self.job_id, events)
+
+    async def begin(self) -> dict[str, Any]:
+        return await self.hub.begin(self.job_id)
+
+    async def finish(self, diff: dict[str, Any] | None) -> None:
+        return await self.hub.finish(self.job_id, diff)
+
+    def close(self, ending: dict[str, Any]) -> None:
+        return self.hub.close(self.job_id, ending)
+
+
 async def _queue_then_run(job: Job) -> None:
     """The job's task: the queue first (design §7: admission sits before the session, so the
     runner's ``timeout_s`` wraps the session only), then run_job. The handover is the hub's
@@ -228,8 +251,9 @@ async def _queue_then_run(job: Job) -> None:
     (the turn answers ``ended`` and the settle has settled it), and nothing may suspend
     between the answer and run_job's first line — the granted answer carries the grant
     itself (7.7c: the session's settings as data, the resolution facts of the admission the
-    front's job runs on), so there is nothing to load and no keyword set to assemble.
-    ``res`` is the live record's resolution, for the two reads 7.9 moves to the hub. Every
+    front's job runs on), so there is nothing to load and no keyword set to assemble. Since
+    7.9b the runner takes the grant and these acts and nothing of the record, so the task
+    carries the ``Job`` only as its own identity for the acts to be aimed with. Every
     exit of this task — the end without a session, the finished session, and a cancel before
     the first step that runs no line of this coroutine — is the done callback's (start_job
     attaches ``hub.turn_over``): it wakes this process's queued jobs, which is what this
@@ -237,11 +261,7 @@ async def _queue_then_run(job: Job) -> None:
     turn = await hub.wait_turn(job.id)
     if turn.get("turn") != "granted":
         return
-    # report (7.8b): the hub's act, aimed at this job — everything the session's harness
-    # writes (transcript lines, tool rows, state) arrives there; the front stays the runner's
-    # caller and never touches the live record's methods itself.
-    await run_job(job, turn["grant"], res=job._resolution,
-                  report=lambda events: hub.report(job.id, events))
+    await run_job(turn["grant"], _HubActs(hub, job.id))
 
 
 async def start_job(

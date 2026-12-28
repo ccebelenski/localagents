@@ -46,11 +46,13 @@ def live(monkeypatch):
                                  "is_error": False, "num_turns": 1, "session_id": "sess-1", "result": "ok"})
         return session()
 
+    from localagents.hub import run as hub_run
+
     monkeypatch.setattr(Registry, "probe", probe)
     monkeypatch.setattr(server, "_reg", lambda: Live.reg)
     monkeypatch.setattr(server, "run_job", runner.run_job)
     monkeypatch.setattr(server.shim, "start", no_start)
-    monkeypatch.setattr(runner, "fetch_metrics", nothing)
+    monkeypatch.setattr(hub_run, "fetch_metrics", nothing)  # the probes are the hub's since 7.9b
     monkeypatch.setattr(claude_code, "query", fake_query)
     return Live
 
@@ -137,20 +139,21 @@ def test_a_job_naming_an_unknown_harness_fails_and_settles(monkeypatch, tmp_path
     harness above its try, so a job whose row names a harness this install lacks (two installs
     sharing one store, the older resuming the newer's job) raised before the finally and stayed
     `queued`, never settled. A job always settles: an unknown harness is `failed`, its error
-    naming the harness, and the finish runs."""
+    naming the harness, and the finish runs. Since 7.9b the unknown harness costs one metrics
+    read first (``begin`` runs before the harness is resolved — design review 18's named
+    consequence), and the read is the hub's."""
     import asyncio as aio
     from pathlib import Path
 
-    import sessions
+    from localagents.hub import run as hub_run
     from localagents.jobs import Job
     from localagents.registry import Resolution
-    from grants import make_grant
+    from sessions import acts_for, grant_for, hub_facts
 
     async def nothing(*a, **kw):
         return None
 
-    monkeypatch.setattr(runner, "fetch_metrics", nothing)
-    monkeypatch.setattr(runner.feedback, "note_start", lambda job: None)
+    monkeypatch.setattr(hub_run, "fetch_metrics", nothing)
     monkeypatch.setattr(runner, "_finish", nothing)
     ep = Endpoint(name="e", base_url="http://e:8080", backend="llama.cpp")
     job = Job(id="j", task="t", model="m", endpoint="e", base_url=ep.url, cwd=str(tmp_path),
@@ -159,9 +162,9 @@ def test_a_job_naming_an_unknown_harness_fails_and_settles(monkeypatch, tmp_path
     monkeypatch.setattr(job, "record_transcript", lambda: None)
     monkeypatch.setattr(job, "changed", lambda: None)
     res = Resolution(endpoint=ep, served_model="m")
-    aio.run(runner.run_job(job, make_grant(_reg().defaults, res, timeout_s=5,
-                                           relay_url="http://shim"), res=res,
-                           report=sessions.report_to(job)))
+    hub_facts(job, res)
+    aio.run(runner.run_job(grant_for(job, _reg().defaults, res, timeout_s=5,
+                                     relay_url="http://shim"), acts_for(job)))
     assert job.status == "failed", job.status
     assert "not-installed" in (job.error or "")
     assert job.done and job.finished_at is not None

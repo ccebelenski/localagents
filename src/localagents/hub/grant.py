@@ -10,10 +10,13 @@ The act stores the result on the live record (``job._session``); nothing else re
 ``build`` — that, plus the facts of the resolution the job was *admitted* on (a wake may have
 diverted it between record and turn): the endpoint's name, url and ``env`` map, the served model,
 the context and its source, the relay URL, the job's log directory, the ``[start]`` line's
-sampling label, and the ``job`` entry: the three facts of the live record the session reads
-(id, task, ``log_events``) and never sees the object for (story 7.8b — the harness works on a
-``harnesses/session.py`` ``Session`` built from this grant, not on the ``Job``).
-``wait_turn`` answers it on both granted paths (hub/turn.py).
+sampling label, and the ``job`` entry: the facts of the live record the session and the runner
+read and never see the object for — id, task and ``log_events`` (story 7.8b: the harness works
+on a ``harnesses/session.py`` ``Session`` built from this grant, not on the ``Job``), and since
+story 7.9b the cwd, the run directory, the isolation, the harness and a deep copy of the worktree
+(a resume's earlier tree; None when the job has none). ``probe_timeout_s`` stays in
+``job._session`` alone: the metrics probes are the hub's (hub/run.py), and the grant does not
+carry it. ``wait_turn`` answers it on both granted paths (hub/turn.py).
 
 The grant carries JSON types only and NEVER the endpoint's key (``Endpoint.api_key``: the key is
 swapped in by the relay, never handed to the session), and never an ``Endpoint``, ``Resolution``,
@@ -55,7 +58,7 @@ def session_settings(defaults: Any, *, background_tasks: bool | None = None,
         "timeout_s": timeout_s or defaults.timeout_s,  # the session's wall clock, resolved
         "bash_timeout_s": defaults.bash_timeout_s,
         "bash_max_timeout_s": defaults.bash_max_timeout_s,
-        "probe_timeout_s": defaults.probe_timeout_s,  # transitional: run_job's metrics read, until 7.9
+        "probe_timeout_s": defaults.probe_timeout_s,  # the hub's own (hub/run.py's metrics reads): `build` keeps it off the grant
         "resume_session": resume_session,
     }
 
@@ -72,8 +75,12 @@ def build(job: Any, relay_url: str) -> dict[str, Any]:
     res = job._resolution
     ep = res.endpoint
     levers = job.levers
+    session = copy.deepcopy(job._session)
+    # the metrics probes are the hub's (hub/run.py's begin and finish read this key off the
+    # live record): the session that receives the grant has no use for it (story 7.9b)
+    session.pop("probe_timeout_s")
     return {
-        **copy.deepcopy(job._session),
+        **session,
         "sampling_label": (sampling.describe(levers["sampling"])
                            if levers and levers.get("sampling") else None),
         "log_dir": job.log_dir,
@@ -84,5 +91,10 @@ def build(job: Any, relay_url: str) -> dict[str, Any]:
         "served_model": res.served_model,
         "context": res.context,
         "context_source": res.context_source,
-        "job": {"id": job.id, "task": job.task, "log_events": job.log_events},
+        "job": {"id": job.id, "task": job.task, "log_events": job.log_events,
+                # story 7.9b (design review 18): what the runner reads off the live record —
+                # the cwd the tree is made from, the run directory, the isolation and harness
+                # the run follows, and a resume's earlier tree (None when it has none)
+                "cwd": job.cwd, "run_cwd": job.run_cwd, "isolation": job.isolation,
+                "harness": job.harness, "worktree": copy.deepcopy(job.worktree)},
     }

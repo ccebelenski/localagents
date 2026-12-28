@@ -16,8 +16,8 @@ from localagents import jobs, server
 from localagents.hub import submit as hub_submit
 from localagents.registry import Defaults, Endpoint, Registry
 from localagents.harnesses import claude_code
-from grants import make_grant
-from sessions import report_to, session_for
+from localagents.hub import run as hub_run
+from sessions import acts_for, grant_for, hub_facts, session_for
 
 SERVING = {"first": ["default-model"], "second": ["big-model"]}
 
@@ -44,8 +44,8 @@ def test_start_job_marks_calibration(reg, monkeypatch):
     spec admits every probe at. The task starts like any other job's."""
     started = []
 
-    async def record_run(job, *a, **kw):
-        started.append(job.id)
+    async def record_run(grant, acts):  # 7.9b: the grant first, then the acts; no record
+        started.append(grant["job"]["id"])
 
     monkeypatch.setattr(server, "run_job", record_run)
 
@@ -97,7 +97,7 @@ def test_pass_throughs_reach_the_options(reg, monkeypatch):
     maps thinking onto the SDK's config from there)."""
     seen = {}
 
-    async def record_run(job, grant, *, res, report):
+    async def record_run(grant, acts):  # 7.9b: (grant, acts), nothing else
         seen.update(grant["policy"])
 
     monkeypatch.setattr(server, "run_job", record_run)
@@ -136,7 +136,7 @@ def test_strict_mcp_and_setting_sources_reach_the_options(reg, monkeypatch):
         captured.update(kw)
         return object()
 
-    monkeypatch.setattr(runner, "fetch_metrics", _no_metrics)
+    monkeypatch.setattr(hub_run, "fetch_metrics", _no_metrics)
     monkeypatch.setattr(runner, "finish_worktree", lambda *a: None)
     monkeypatch.setattr(claude_code, "query", _empty_query)
     monkeypatch.setattr(claude_code, "ClaudeAgentOptions", fake_options)
@@ -176,16 +176,17 @@ def test_run_job_maps_the_levers_onto_the_sdk_options(monkeypatch, tmp_path, thi
         captured.update(kw)
         return object()
 
-    monkeypatch.setattr(runner, "fetch_metrics", _no_metrics)
+    monkeypatch.setattr(hub_run, "fetch_metrics", _no_metrics)
     monkeypatch.setattr(runner, "finish_worktree", lambda *a: None)
     monkeypatch.setattr(claude_code, "query", _empty_query)
     monkeypatch.setattr(claude_code, "ClaudeAgentOptions", fake_options)
     ep = Endpoint(name="e", base_url="http://e:8080", backend="llama.cpp")
     res = Resolution(ep, "m")
+    hub_facts(job, res)
     asyncio.run(runner.run_job(
-        job, make_grant(Defaults(job_retention_days=0), res, timeout_s=5,
-                        relay_url="http://127.0.0.1:1/job/x", thinking=thinking, effort="high"),
-        res=res, report=report_to(job),
+        grant_for(job, Defaults(job_retention_days=0), res, timeout_s=5,
+                  relay_url="http://127.0.0.1:1/job/x", thinking=thinking, effort="high"),
+        acts_for(job),
     ))
     assert captured["mcp_servers"] == {}
     if expected is None:  # None leaves the field unset rather than passing None through

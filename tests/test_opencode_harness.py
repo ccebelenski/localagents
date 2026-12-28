@@ -19,6 +19,7 @@ from pathlib import Path
 import pytest
 
 from localagents import derive, harnesses, jobs, runner, server
+from localagents.hub import run as hub_run  # the probes are the hub's since 7.9b
 from localagents.harnesses import SessionSpec
 from localagents.harnesses import opencode as oc
 from localagents.hub import observe
@@ -47,8 +48,9 @@ def _job(store, cwd="/tmp"):
 def _feed(job, name, steps=40):
     """Reader per capture, on a session for the job (7.8b: the harness writes to a Session).
     The real run() sends state after every line; these tests read the record right after
-    finish, so call ``_finish`` — it finishes and flushes, the send the next line would
-    have carried."""
+    finish, so call ``_finish`` — it finishes and sends, the send the next line would
+    have carried (7.9b: ``flush`` went with the runner's ending step; ``changed`` is the
+    harness's own send)."""
     r = oc.Reader(session_for(job), steps)
     for line in _events(name):
         r.feed(line)
@@ -57,7 +59,7 @@ def _feed(job, name, steps=40):
 
 def _finish(r, returncode, stderr_tail=""):
     r.finish(returncode, stderr_tail)
-    r.session.flush()
+    r.session.changed()
     return r
 
 
@@ -241,7 +243,7 @@ def live(monkeypatch, tmp_path):
     monkeypatch.setattr(server, "_reg", lambda: reg)
     monkeypatch.setattr(server, "run_job", runner.run_job)
     monkeypatch.setattr(server.shim, "start", no_start)
-    monkeypatch.setattr(runner, "fetch_metrics", nothing)
+    monkeypatch.setattr(hub_run, "fetch_metrics", nothing)
     return log
 
 

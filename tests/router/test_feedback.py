@@ -22,8 +22,8 @@ from localagents.registry import Defaults, Endpoint, Registry, Resolution
 from localagents.router import definitions, feedback, scorecard
 from localagents.router.decision import BriefScores
 from localagents.harnesses import claude_code
-from grants import make_grant
-from sessions import report_to
+from localagents.hub import run as hub_run
+from sessions import acts_for, grant_for, hub_facts, session_for
 
 
 # --- helpers ---------------------------------------------------------------------------------
@@ -290,10 +290,12 @@ def test_on_finish_writes_gates_and_a_speed_sample(conn, tmp_path, repo):
     git(root, "commit", "-q", "-m", "b")                 # committed: the diff is against base
     _tool(conn, "j1", "pytest -q", 0)
 
-    # the facts the runner builds on its own tree (7.9a): this job is the names+text shape
-    facts = asyncio.run(runner._diff_for_gates(j))
+    # the facts the runner reads on its own tree (7.9a, through the session since 7.9b):
+    # this job is the names+text shape
+    facts = asyncio.run(runner._diff_for_gates(session_for(j, worktree=j.worktree),
+                                               grant_for(j, Defaults(job_retention_days=0), _res())))
     assert facts is not None and set(facts) == {"names", "text"} and facts["names"]
-    asyncio.run(feedback.on_finish(j, _res(), sessions=2, diff=facts))
+    asyncio.run(feedback.on_finish(j, _res(), diff=facts))
 
     stored = json.loads(conn.execute("SELECT gates FROM jobs WHERE id = 'j1'").fetchone()[0])
     assert stored == j.gates
@@ -318,9 +320,10 @@ def test_on_finish_skips_diff_gates_for_non_worktree_jobs(conn, tmp_path):
 
     j = _job(conn, "j1", tmp_path, task=CLEAN_BRIEF, isolation="none",
              metrics={"generate_tps": 12.0})
-    assert asyncio.run(runner._diff_for_gates(j)) is None  # the no-tree shape of the four
+    assert asyncio.run(runner._diff_for_gates(session_for(j),
+                                              grant_for(j, Defaults(job_retention_days=0), _res()))) is None  # the no-tree shape of the four
     _tool(conn, "j1", "uv run pytest -q", 0)
-    asyncio.run(feedback.on_finish(j, _res(), sessions=1))
+    asyncio.run(feedback.on_finish(j, _res()))
     g = json.loads(conn.execute("SELECT gates FROM jobs WHERE id = 'j1'").fetchone()[0])
     assert g["tests"] is True and g["not_capped"] is True
     assert [g[k] for k in ("stop_rule", "no_tmp", "files_within", "lint", "files_n")] == [None] * 5
@@ -329,11 +332,11 @@ def test_on_finish_skips_diff_gates_for_non_worktree_jobs(conn, tmp_path):
     # a job that never reached a session is no evidence about the row: no gates
     k = _job(conn, "k1", tmp_path, task=CLEAN_BRIEF, session_id=None, status="failed",
              error="ConnectError: refused")
-    asyncio.run(feedback.on_finish(k, _res(), sessions=1))
+    asyncio.run(feedback.on_finish(k, _res()))
     assert conn.execute("SELECT gates FROM jobs WHERE id = 'k1'").fetchone()[0] is None
     # no start count, no measured speed: no sample is guessed
     m = _job(conn, "m1", tmp_path, task=CLEAN_BRIEF, metrics=None)
-    asyncio.run(feedback.on_finish(m, _res(), sessions=None))
+    asyncio.run(feedback.on_finish(m, _res(), ))
     assert conn.execute("SELECT 1 FROM speed_samples WHERE job_id = 'm1'").fetchone() is None
 
 
@@ -346,7 +349,8 @@ def test_the_over_limit_shape_replaces_text_with_size(conn, tmp_path, repo, monk
     j.worktree = runner.make_worktree(j.id, j.cwd, j.worktree)
     (Path(j.worktree["root"]) / "a.txt").write_text("1\n2\n3\n")
     names, text = tree.read_diff(j.worktree, j.log_dir)  # the unpatched read: same tree, full text
-    facts = asyncio.run(runner._diff_for_gates(j))
+    facts = asyncio.run(runner._diff_for_gates(session_for(j, worktree=j.worktree),
+                                               grant_for(j, Defaults(job_retention_days=0), _res())))
     assert set(facts) == {"names", "size"} and facts["names"] == names and facts["size"] == len(text)
 
 
@@ -363,9 +367,10 @@ def test_on_finish_over_the_limit_nulls_the_text_gates_and_judges_the_names(
     (Path(j.worktree["root"]) / "src").mkdir()
     (Path(j.worktree["root"]) / "src" / "a.py").write_text("def f():\n    return 1\n")
     _tool(conn, "j1", "uv run pytest -q", 0)
-    facts = asyncio.run(runner._diff_for_gates(j))
+    facts = asyncio.run(runner._diff_for_gates(session_for(j, worktree=j.worktree),
+                                               grant_for(j, Defaults(job_retention_days=0), _res())))
 
-    asyncio.run(feedback.on_finish(j, _res(), sessions=1, diff=facts))
+    asyncio.run(feedback.on_finish(j, _res(), diff=facts))
 
     stored = json.loads(conn.execute("SELECT gates FROM jobs WHERE id = 'j1'").fetchone()[0])
     assert stored["files_n"] == 1 and stored["files_within"] is True  # judged from the names
@@ -379,7 +384,7 @@ def test_on_finish_over_the_limit_nulls_the_text_gates_and_judges_the_names(
 def test_on_finish_unread_diff_line_is_unchanged(conn, tmp_path):
     """The unread fact: today's line, the names and text None, the diff gates null."""
     j = _job(conn, "j1", tmp_path, task=CLEAN_BRIEF, isolation="worktree")
-    asyncio.run(feedback.on_finish(j, _res(), sessions=1, diff={"unread": True}))
+    asyncio.run(feedback.on_finish(j, _res(), diff={"unread": True}))
     stored = json.loads(conn.execute("SELECT gates FROM jobs WHERE id = 'j1'").fetchone()[0])
     assert [stored[k] for k in ("stop_rule", "no_tmp", "files_within", "lint", "files_n")] == [None] * 5
     assert "[feedback-error] the worktree diff could not be read; its gates are null" in \
@@ -406,7 +411,7 @@ def test_on_finish_failure_never_fails_the_job(conn, tmp_path, monkeypatch):
     broken = __import__("sqlite3").connect(":memory:")
     broken.close()
     j._conn = broken
-    asyncio.run(feedback.on_finish(j, _res(), sessions=1))
+    asyncio.run(feedback.on_finish(j, _res()))
     assert (j.status, j.error) == ("succeeded", None)
     assert "[feedback-error]" in (Path(j.log_dir) / "transcript.txt").read_text()
 
@@ -427,7 +432,7 @@ def test_on_finish_failure_never_fails_the_job(conn, tmp_path, monkeypatch):
     async def boom(*a, **kw):
         raise RuntimeError("boom")
 
-    monkeypatch.setattr(runner, "fetch_metrics", no_metrics)
+    monkeypatch.setattr(hub_run, "fetch_metrics", no_metrics)  # the probes are the hub's (7.9b)
     monkeypatch.setattr(claude_code, "query", fake_query)
     monkeypatch.setattr(feedback, "_on_finish", boom)
     ep = Endpoint(name="e", base_url="http://e:8080", backend="llama.cpp")
@@ -436,9 +441,10 @@ def test_on_finish_failure_never_fails_the_job(conn, tmp_path, monkeypatch):
     sj = store.new(task="t", model="served-model", endpoint="e", base_url="http://e:8080",
                    cwd=str(tmp_path), run_cwd=str(tmp_path), isolation="none",
                    backend="llama.cpp", host="e")
+    hub_facts(sj, res)
     asyncio.run(runner.run_job(
-        sj, make_grant(Defaults(job_retention_days=0), res, timeout_s=10,
-                       relay_url="http://127.0.0.1:1/job/x"), res=res, report=report_to(sj)))
+        grant_for(sj, Defaults(job_retention_days=0), res, timeout_s=10,
+                  relay_url="http://127.0.0.1:1/job/x"), acts_for(sj)))
     assert sj.status == "failed" and sj.error == "session ended without a result message"
     row = store.conn.execute("SELECT status, error FROM jobs WHERE id = ?", (sj.id,)).fetchone()
     assert (row["status"], row["error"]) == ("failed", "session ended without a result message")

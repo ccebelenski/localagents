@@ -15,7 +15,7 @@ import pytest
 from localagents import db, derive, jobs, server
 from localagents.hub import waits  # story 7.4b: the wait machinery moved behind the hub
 from localagents.harnesses import claude_code
-from sessions import report_to, session_for
+from sessions import acts_for, grant_for, hub_facts, session_for
 
 
 def _store(monkeypatch, tmp_path):
@@ -778,12 +778,13 @@ def test_unknown_job_hint_survives_a_database_it_cannot_open(monkeypatch, tmp_pa
 
 
 def test_run_job_writes_the_worktree_before_the_first_message(monkeypatch, tmp_path):
-    """run_job flushes job.worktree/run_cwd to the row as soon as the tree exists, so another
-    server's job_status sees it before the session's first SDK message (review of 1.5b,
-    finding 5). The query stub reads the row at the moment the session would start."""
+    """run_job sends job.worktree/run_cwd to the row (a state event with a write, 7.9b) as
+    soon as the tree exists, so another server's job_status sees it before the session's
+    first SDK message (review of 1.5b, finding 5). The query stub reads the row at the
+    moment the session would start."""
     from localagents import runner
+    from localagents.hub import run as hub_run
     from localagents.registry import Defaults, Endpoint, Resolution
-    from grants import make_grant
 
     store = _store(monkeypatch, tmp_path)
     job = _new(store, isolation="worktree")
@@ -806,14 +807,14 @@ def test_run_job_writes_the_worktree_before_the_first_message(monkeypatch, tmp_p
 
     monkeypatch.setattr(runner, "make_worktree", lambda *a: dict(wt))
     monkeypatch.setattr(runner, "finish_worktree", lambda *a: None)
-    monkeypatch.setattr(runner, "fetch_metrics", no_metrics)
+    monkeypatch.setattr(hub_run, "fetch_metrics", no_metrics)  # the probes are the hub's (7.9b)
     monkeypatch.setattr(claude_code, "query", fake_query)
     ep = Endpoint(name="llamacpp", base_url="http://x:8080", backend="llama.cpp")
     res = Resolution(ep, "served-model")
+    hub_facts(job, res)
     asyncio.run(runner.run_job(
-        job, make_grant(Defaults(job_retention_days=0), res, timeout_s=5,
-                        relay_url="http://127.0.0.1:1/job/x"), res=res,
-        report=report_to(job),
+        grant_for(job, Defaults(job_retention_days=0), res, timeout_s=5,
+                  relay_url="http://127.0.0.1:1/job/x"), acts_for(job),
     ))
     assert seen["worktree"] is not None and json.loads(seen["worktree"]) == wt
     assert seen["run_cwd"] == "/wt/sub"
@@ -825,10 +826,11 @@ def test_a_metrics_failure_in_the_finally_cannot_strand_the_job(monkeypatch, tmp
     and writes the final row. An exception there (the 1.8 review built one: a KeyError from a
     counter whose partner was in one snapshot only) left the row `running` with no finished_at,
     the worktree unfinished and every waiter blocked. The block is guarded: one [metrics-error]
-    transcript line, metrics None, and the rest of the finally runs (review of 1.8)."""
+    transcript line, metrics None, and the rest of the finally runs (review of 1.8; since
+    7.9b the delta and its guard are ``hub/run.py``'s, reached through ``acts.finish``)."""
     from localagents import runner
+    from localagents.hub import run as hub_run
     from localagents.registry import Defaults, Endpoint, Resolution
-    from grants import make_grant
 
     store = _store(monkeypatch, tmp_path)
     job = _new(store)
@@ -850,17 +852,17 @@ def test_a_metrics_failure_in_the_finally_cannot_strand_the_job(monkeypatch, tmp
 
         return nothing()
 
-    monkeypatch.setattr(runner, "fetch_metrics", fake_metrics)
+    monkeypatch.setattr(hub_run, "fetch_metrics", fake_metrics)
     if fails == "metrics_delta":
-        monkeypatch.setattr(runner, "metrics_delta", boom)
+        monkeypatch.setattr(hub_run, "metrics_delta", boom)
     monkeypatch.setattr(claude_code, "query", fake_query)
     monkeypatch.setattr(runner, "finish_worktree", lambda *a: calls.__setitem__("finish_worktree", 1))
     ep = Endpoint(name="llamacpp", base_url="http://x:8080", backend="llama.cpp")
     res = Resolution(ep, "served-model")
+    hub_facts(job, res)
     asyncio.run(runner.run_job(
-        job, make_grant(Defaults(job_retention_days=0), res, timeout_s=5,
-                        relay_url="http://127.0.0.1:1/job/x"), res=res,
-        report=report_to(job),
+        grant_for(job, Defaults(job_retention_days=0), res, timeout_s=5,
+                  relay_url="http://127.0.0.1:1/job/x"), acts_for(job),
     ))
     assert job._done.is_set() and calls["finish_worktree"] == 1
     row = _row(store, job)

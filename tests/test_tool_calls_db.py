@@ -72,14 +72,14 @@ def _messages():
 def _feed(store, monkeypatch, job, times):
     """claude_code._apply_message per message on the job's session (7.8b), with its module's
     time.time pinned to ``times[i]``. Tool rows arrive with each message's events; the state
-    the messages assigned is flushed to the record at the end, as the harness's last send."""
+    the messages assigned is sent to the record at the end, as the harness's last send."""
     clock = _Clock()
     monkeypatch.setattr(claude_code, "time", clock)
     session = session_for(job)
     for m, t in zip(_messages(), times):
         clock.now = t
         claude_code._apply_message(session, m)
-    session.flush()
+    session.changed()
 
 
 def _rows(store, job):
@@ -145,7 +145,7 @@ def test_last_activity_shows_the_same_text_as_the_row(monkeypatch, tmp_path):
     session = session_for(job)
     for block, activity, row_input in cases:
         claude_code._apply_message(session, AssistantMessage(content=[block], model="m"))
-        session.flush()  # the send a message's changed() does: the record shows it to readers
+        session.changed()  # the send the harness does after each message: the record shows it to readers
         assert job.last_activity == activity
         row = store.conn.execute("SELECT input FROM tool_calls WHERE tool_use_id = ?", (block.id,)).fetchone()
         assert row["input"] == row_input
@@ -184,7 +184,7 @@ def test_path_shaped_tools_store_their_path(monkeypatch, tmp_path):
     for block, activity, row_input in cases:
         clock.now += 1.0
         claude_code._apply_message(session, AssistantMessage(content=[block], model="m"))
-        session.flush()
+        session.changed()
         assert job.last_activity == activity
         row = store.conn.execute("SELECT input FROM tool_calls WHERE tool_use_id = ?", (block.id,)).fetchone()
         assert row["input"] == row_input
@@ -235,7 +235,7 @@ def test_turns_count_live_and_the_result_reconciles(monkeypatch, tmp_path):
         subtype="success", duration_ms=5, duration_api_ms=4, is_error=False, num_turns=7,
         session_id="sess-1", usage=None, result="done",
     ))
-    session.flush()
+    session.changed()
     assert job.num_turns == 7  # the result's count wins on the record too
 
 
@@ -249,7 +249,7 @@ def test_result_message_usage_stays_off_the_job(monkeypatch, tmp_path):
         subtype="success", duration_ms=5, duration_api_ms=4, is_error=False, num_turns=2,
         session_id="sess-1", usage={"input_tokens": 999, "output_tokens": 7}, result="done",
     ))
-    session.flush()
+    session.changed()
     assert not hasattr(job, "usage")
     assert job.result == "done" and job.num_turns == 2 and job.session_id == "sess-1"
 

@@ -1,49 +1,58 @@
-"""The session a harness works on (Epic 7, story 7.8b, spec "Settled by the design review", 17).
+"""The session a harness works on (Epic 7, stories 7.8b and 7.9b, spec "Settled by the design
+review", 17 and 18).
 
 The hub keeps the ``Job`` as its live record; a harness no longer sees it. A harness gets
-this ``Session``, built by ``run_job`` from the grant and the run directory, and every write
-it used to make to the ``Job`` becomes an event sent through one act: ``report(events)``, the
-callable it was built with (the server hands it ``lambda events: hub.report(job.id,
-events)``). The attribute and method names are the ``Job``'s own so a harness body reads the
-same; the state moves at the acts, not at the assignment — in process the act is applied
-before it returns, so a harness suspends nowhere between an assignment and its ``changed()``
-(spec, "Consequences to check in review").
+this ``Session``, built by ``run_job`` from the grant alone, and every write it used to make
+to the ``Job`` becomes an event sent through one act: ``report(events)``, the callable it was
+built with (the server hands it ``lambda events: hub.report(job.id, events)``). The attribute
+and method names are the ``Job``'s own so a harness body reads the same; the state moves at
+the acts, not at the assignment — in process the act is applied before it returns, so a
+harness suspends nowhere between an assignment and its ``changed()`` (spec, "Consequences to
+check in review").
 
-State is what was *assigned*: every assignment to one of the ten names
-(``STATE_ATTRS`` — the same ten the ``Job`` holds, with the same defaults) marks that name,
-and ``changed()`` sends the marked ones under their wire names (the attribute without its
-leading underscore) whether or not the value changed, as copies. That is what an assignment
-to the ``Job`` does today, and it matters where the hub also writes a field: the stall scan
-writes ``last_activity`` on the live record, and a session that assigns the same text again
-must replace the stall notice. The names hold no secrets of the store: this module is
-standard library only, and the boundary test (``FORBIDDEN``) keeps it that way.
+State is what was *assigned*: every assignment to one of the state names (``STATE_ATTRS`` —
+the same the ``Job`` holds, with the same defaults; ``worktree`` and ``run_cwd`` joined with
+7.9b) marks that name, and ``changed()`` sends the marked ones under their wire names (the
+attribute without its leading underscore) whether or not the value changed, as copies. That
+is what an assignment to the ``Job`` does today, and it matters where the hub also writes a
+field: the stall scan writes ``last_activity`` on the live record, and a session that assigns
+the same text again must replace the stall notice. The names hold no secrets of the store:
+this module is standard library only, and the boundary test (``FORBIDDEN``) keeps it that way.
 
-No batching: every call is its own ``report`` with one event, so the transcript, the rows
-and every in-process reader see what they see today, in order. A failing ``report`` (a
-transcript write, or a caller bug the act refuses) raises to the harness, which fails the
-job as the direct write did; the assigned set then stands, so the next send carries what the
-failed one could not deliver."""
+No batching: every call is its own ``report``, so the transcript, the rows and every
+in-process reader see what they see today, in order. A failing ``report`` (a transcript
+write, or a caller bug the act refuses) raises to the harness, which fails the job as the
+direct write did; the assigned set then stands, so the next send carries what the failed one
+could not deliver. The runner's own calls are the exceptions to one event: ``end`` is the
+ending's call with its list of two (7.9b), and ``log_safe`` is the never-raising line the
+ending writes through once the session is over."""
 
 from __future__ import annotations
 
+import copy
 import json
+import sys
 from typing import Any, Callable
 
 
 class Session:
     """A harness's record of its session: the grant's job facts, the run and log
-    directories, the ten state fields, and the writes as one-event ``report`` calls."""
+    directories, the state fields, and the writes as one-event ``report`` calls."""
 
-    # The ten state fields as the live record holds them (jobs.py, class Job). The wire
-    # names are these with the leading underscore dropped; a test in
-    # tests/test_session.py pins that they are exactly ``hub.report.STATE_FIELDS``' keys
-    # (the spec's standing arrangement until 7.11 gives the two lists one owner).
+    # The state fields as the live record holds them (jobs.py, class Job). The wire names
+    # are these with the leading underscore dropped; a test in tests/test_session.py pins
+    # that they are exactly ``hub.report.STATE_FIELDS``' keys (the spec's standing
+    # arrangement until 7.11 gives the two lists one owner). run_cwd and worktree arrived
+    # with 7.9b (design review 18): the runner sends them once the tree is made, and its
+    # cancel path assigns them without a changed() — the ending's ``end`` carries them.
     STATE_ATTRS: tuple[str, ...] = ("session_id", "result", "error", "num_turns",
                                     "compactions", "last_activity", "_tasks",
-                                    "_after_result", "_result_at", "_session_over")
+                                    "_after_result", "_result_at", "_session_over",
+                                    "worktree", "run_cwd")
 
     def __init__(self, *, id: str, task: str, run_cwd: str, log_dir: str, log_events: bool,
-                 report: Callable[[list[dict[str, Any]]], None]) -> None:
+                 report: Callable[[list[dict[str, Any]]], None],
+                 worktree: dict[str, Any] | None = None) -> None:
         o = object.__setattr__  # the constructor's own values are not assignments it reports
         o(self, "id", id)
         o(self, "task", task)
@@ -64,17 +73,19 @@ class Session:
         o(self, "_after_result", False)
         o(self, "_result_at", None)
         o(self, "_session_over", False)
+        # the tree: the grant's job entry carries a resume's earlier one (7.9b); the runner
+        # replaces it when it makes the tree, and the ending sends what it became
+        o(self, "worktree", worktree)
 
     @classmethod
-    def from_grant(cls, grant: dict[str, Any], *, run_cwd: str,
+    def from_grant(cls, grant: dict[str, Any], *,
                    report: Callable[[list[dict[str, Any]]], None]) -> "Session":
-        """The session as the grant brought it (hub/grant.py): the ``job`` entry's three
-        facts and the log directory. ``run_cwd`` is the runner's own fact — the worktree
-        step may have moved the run directory since the grant was built — so it arrives by
-        argument, not from the grant."""
+        """The session as the grant brought it (hub/grant.py): the ``job`` entry's facts
+        (7.9b: run_cwd and the earlier worktree among them) and the log directory."""
         j = grant["job"]
         return cls(id=j["id"], task=j["task"], log_dir=grant["log_dir"],
-                   log_events=j["log_events"], run_cwd=run_cwd, report=report)
+                   log_events=j["log_events"], run_cwd=j["run_cwd"],
+                   worktree=j.get("worktree"), report=report)
 
     def __setattr__(self, name: str, value: Any) -> None:
         super().__setattr__(name, value)
@@ -90,22 +101,42 @@ class Session:
         ``Job.changed()`` does. The assigned set clears only once ``report`` returned."""
         self._send_state(write=True)
 
-    def flush(self) -> None:
-        """Send what is still assigned with ``write`` false — the one flush without a row
-        write (spec design review 17): the runner's ending reads the session's result and
-        error off the live record, as it does today, without moving the row out of order.
-        The only user is ``run_job``'s ``finally`` after its harness returns or raises, and
-        7.9 removes it. Nothing assigned, nothing sent."""
-        if self._assigned:
-            self._send_state(write=False)
+    def clock(self, timeout_s: float) -> None:
+        """The session armed with its timeout (7.9b, design review 9 and 18): one ``clock``
+        event carrying the duration; the hub computes the deadline on its own clock when it
+        arrives — the two lines the runner set on the live record itself before the move."""
+        self._report([{"kind": "clock", "timeout_s": timeout_s}])
 
-    def _send_state(self, *, write: bool) -> None:
+    def end(self, status: str, finished_at: float) -> None:
+        """The session's ending, one ``report`` with a list of two (spec design review 18):
+        a ``state`` event of whatever is still assigned with ``write`` false (OpenCode's
+        result and error land after its last row write — this carries them to the live
+        record in memory, where the ending and the cancel wording read them), then ``ended``
+        with the runner's status, this session's error and the finish time — memory only,
+        the row turns terminal at ``close``. It replaces 7.8b's flush; the state event rides
+        even when nothing was assigned, so the ending's call is always this one shape."""
+        self._report([{"kind": "state", "fields": self._state_fields(), "write": False},
+                      {"kind": "ended", "status": status, "error": self.error,
+                       "finished_at": finished_at}])
+        self._assigned.clear()
+
+    def _state_fields(self) -> dict[str, Any]:
+        """The assigned fields under their wire names, each as a copy where the value is a
+        mutable container: the tasks dict shallow (its values are strings), the worktree
+        deep (7.9b) — the caller keeps assigning to its own afterwards."""
         fields: dict[str, Any] = {}
         for attr in self._assigned:
             value = getattr(self, attr)
             wire = attr[1:] if attr.startswith("_") else attr
-            fields[wire] = dict(value) if attr == "_tasks" else value  # a copy, never ours
-        self._report([{"kind": "state", "fields": fields, "write": write}])
+            if attr == "_tasks":
+                value = dict(value)  # a copy, never ours
+            elif attr == "worktree" and value is not None:
+                value = copy.deepcopy(value)
+            fields[wire] = value
+        return fields
+
+    def _send_state(self, *, write: bool) -> None:
+        self._report([{"kind": "state", "fields": self._state_fields(), "write": write}])
         self._assigned.clear()
 
     def task_set(self, tid: str, description: str) -> None:
@@ -126,6 +157,17 @@ class Session:
 
     def log_text(self, text: str) -> None:
         self._report([{"kind": "log", "text": text}])
+
+    def log_safe(self, text: str) -> None:
+        """A transcript line that must not raise (spec design review 18): the job side's
+        copy of ``Job._log_safe``'s rule (jobs.py, the one wording — this is that rule read
+        from the session's side), for the lines the runner writes after the session, where a
+        failed write must end in stderr and never strand the ending."""
+        try:
+            self.log_text(text)
+        except Exception as e:  # noqa: BLE001
+            print(f"localagents: job {self.id}: {text} (transcript write failed: {e})",
+                  file=sys.stderr)
 
     def log_event(self, obj: Any) -> None:
         """One raw SDK message. Off unless the grant said ``log_events`` — the rule

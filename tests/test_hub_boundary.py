@@ -48,8 +48,9 @@ KNOWN: dict[str, set[str]] = {
     # entries left the list
     # story 7.9a: DIFF_FILES_MAX is imported from tree.py now, so the runner's import of
     # localagents.derive went with it
-    "runner.py": {"localagents.jobs", "localagents.registry",
-                  "localagents.router.feedback"},
+    # story 7.9b: the runner works through four acts and the grant alone, so its imports of
+    # the live record, the registry (the probes) and the router (feedback) went with it and
+    # the runner left the list
     # story 7.7b: the queue handover moved behind the hub (wait_turn, cancel, turn_over), so
     # the front's import of router.dispatch went with it
     "server.py": {"localagents.jobs", "localagents.registry",

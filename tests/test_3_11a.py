@@ -244,23 +244,31 @@ def _store_job(**kw):
 def test_every_never_raise_line_goes_through_the_one_log_safe(monkeypatch):
     """Row 2: three copies of "write the transcript line, else stderr" — runner._log_safe,
     Job._log_safe (whose docstring said it copied runner's) and an inline try/except in
-    run_agent's shim_port step. One remains, ``Job._log_safe``: the runner's finally steps and
-    the server's shim_port line both reach it (a recorder in its place hears both)."""
+    run_agent's shim_port step. One remains, ``Job._log_safe``, and the server's shim_port
+    line reaches it (a recorder in its place hears it). Since 7.9b the runner's line is the
+    session's ``log_safe``: it travels a report log event to ``Job.log_text`` — the session
+    cannot call the hub's methods — and its stderr fallback is the one wording that copy
+    moved to the session's side (harnesses/session.py, spec design review 18); the recorder
+    here sits on the write path both of them share.
+    """
     import sqlite3
 
     from localagents import runner, server
     from localagents.registry import Defaults, Endpoint, Registry
+    from sessions import session_for
 
     heard = []
-    monkeypatch.setattr(jobs.Job, "_log_safe", lambda self, text: heard.append(text))
+    monkeypatch.setattr(jobs.Job, "_log_safe", lambda self, text: heard.append("log_safe: " + text))
+    monkeypatch.setattr(jobs.Job, "log_text", lambda self, text: heard.append(text))
 
-    # the runner: a finish step that raises is one [<what>-error] line
+    # the runner: a finish step that raises is one [<what>-error] line, on the transcript
+    # write path (the event), never on Job._log_safe
     job = _store_job()
 
     async def boom():
         raise RuntimeError("kaput")
 
-    asyncio.run(runner._to_the_end(job, boom(), "finish"))
+    asyncio.run(runner._to_the_end(session_for(job), boom(), "finish"))
     assert heard == ["[finish-error] RuntimeError: kaput"]
 
     # the server: a failed shim_port write is one [db-error] line
@@ -270,11 +278,12 @@ def test_every_never_raise_line_goes_through_the_one_log_safe(monkeypatch):
     async def probe(self, e):
         return {"up": True, "models": ["m"]}
 
-    async def no_run(job, *a, **kw):
+    async def no_run(grant, acts):
         # story 7.7b (pin moved): a stub that returns with its job still queued is a task
         # gone while queued now, and hub.turn_over nets it — one extra [queue] line this
-        # test's exact heard== would not expect. run_job marks running before its long
-        # haul (runner.py:345-348), so the stub does that and the heard stays the one line.
+        # test's exact heard== would not expect. run_job's begin marks running before the
+        # long haul (7.9b), so the stub does that and the heard stays the one line.
+        job = server.store.get(grant["job"]["id"])
         job.status = "running"
         job.changed()
 
@@ -292,7 +301,8 @@ def test_every_never_raise_line_goes_through_the_one_log_safe(monkeypatch):
     monkeypatch.setattr(server.store, "describe_server", locked)
     heard.clear()
     asyncio.run(server.run_agent(task="t"))
-    assert heard == ["[db-error] shim_port: OperationalError: database is locked"]
+    # the server's line still reaches the one Job._log_safe (the recorder hears it there)
+    assert heard == ["log_safe: [db-error] shim_port: OperationalError: database is locked"]
 
 
 # --- row 3: the row writers' error line never raises ------------------------------------------------
