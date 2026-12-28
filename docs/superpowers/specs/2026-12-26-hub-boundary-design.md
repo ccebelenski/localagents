@@ -462,8 +462,9 @@ against the lines it cites and changes or sharpens the tables above.
       7.11 gives them one owner or a test that they agree.
 18. **`begin`, `finish` and `close`, as 7.9 is to build them.** Written before the build,
     reviewed as a design (Qwen4-35B, 2026-12-27) and revised here on what that review found.
-    After 7.9 `run_job` takes the grant and the hub's acts and no `Job`; `Hub.live` is
-    deleted and the front's task works from the job's id. The rule for every choice below is
+    After 7.9 `run_job` takes the grant and the hub's acts and no `Job`. `Hub.live` stays one
+    story longer: the front's `start_job` still hands the `Job` to its callers (`run_agent`,
+    calibration, the tests), and that is 7.10's to change with the rest of the fronts. The rule for every choice below is
     that the transcript, the rows and their order stay what they are today.
     - *The grant's `job` entry* gains what the runner reads: cwd, isolation, harness, and a
       resume's earlier worktree. The grant's `probe_timeout_s` goes.
@@ -496,9 +497,11 @@ against the lines it cites and changes or sharpens the tables above.
       alone. The hub does the finish step's first half: the metrics delta, the gates, the
       speed sample, the curve, and the transcript lines those write today, the "could not be
       read" line among them. It never raises.
-    - *The diff's size.* Over 4 MiB of diff text the runner sends the names and the size
-      but no text. The hub records the gates that read the text as null and says so in the
-      transcript. In one process nothing is compressed; that is the transport's, in Step 2.
+    - *The diff's size* (built in 7.9a). Over 4 MiB of diff text the runner sends the names
+      and the size but no text. The hub records the gates that read the text as null and
+      says so in the transcript; the gates that read only the names are still judged. The
+      limit decides what is sent, not what git reads. A job that is not evidence (a cancelled
+      one) now pays one diff read at its ending. In one process nothing is compressed; that is the transport's, in Step 2.
     - *The tree is the job side's.* Reading the diff and finishing the worktree are git
       calls in the builder's repository. `git`, `tree_diff` and `read_diff` move from
       `router/feedback.py` to `tree.py`, a job-side module of standard library only, with the
@@ -601,8 +604,8 @@ and "the test's list may only shrink".
 | 7.8a | Moves that clear the harnesses' way to `report`: the relay's request observer (OpenCode's compaction counter, `harnesses/opencode.py:205`) to the hub side; the pure line helpers the session and the readers share (`activity_line`, the held-open lines) and `state_dir` to a home both sides may import | small |
 | 7.8b | `report` (design review, 17): a harness's `Session` apart from the hub's live record; state, tool and log events; the harnesses stop importing `jobs` | medium |
 | 7.9a | The tree is the job side's (design review, 18): `git`, `tree_diff`, `read_diff` and the file-list limit to `tree.py`; the runner reads the diff facts and hands them to the gates, with the 4 MiB limit; the worktree helpers take plain data, not a `Job` | medium |
-| 7.9b | `begin`, `finish`, `close` and the `ended` and `clock` events (design review, 18): the runner off the `Job`, the accessor deleted | large; the ending is cancel-shaped, so the review constructs it |
-| 7.10 | The remaining fronts: the status line through `status_view`; the router's MCP tools, calibration and the monitor's smoke through the interface. Opens with a reviewed design note that cuts the router's acts (design review, 8) | medium, two lanes |
+| 7.9b | `begin`, `finish`, `close` and the `ended` and `clock` events (design review, 18): the runner off the `Job` | large; the ending is cancel-shaped, so the review constructs it |
+| 7.10 | The remaining fronts: the status line through `status_view`; the router's MCP tools, calibration and the monitor's smoke through the interface. Opens with a reviewed design note that cuts the router's acts (design review, 8) ; `start_job` answers an id and the accessor is deleted | medium, two lanes |
 | 7.11 | Close: the list empty, parts 2 and 3 of the boundary test on for the whole suite, docs, handoff, retrospective | coordinator |
 
 7.1 to 7.3 do not depend on the interface and can start at once. 7.4 onward run in order.
