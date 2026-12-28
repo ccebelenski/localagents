@@ -546,7 +546,11 @@ against the lines it cites and changes or sharpens the tables above.
       terminal row before the finish step. The done event is not set when the transcript
       row, the transcript file and stderr all fail together. A database locked past the
       busy timeout during the last write leaves the row `running`, with no retry. The first
-      three are a hardening fold after 7.9b; the fourth needs a decision on retrying.
+      three were closed by 7.9c (a0ae617); the fourth needs a decision on retrying. Left
+      by 7.9c's review: a transcript line holding a lone surrogate still fails its job (the
+      file is written strictly), and three statements still raise on such text without
+      stranding a row (a tool call's id, a request row's overflow text, a new job's task
+      is now cleaned by the mapping).
 
 19. **The remaining fronts (the design note point 8 promised; 7.10, 2026-12-27).** Written
     from an inventory of every remaining use across the boundary (`t/INVENTORY-7.10.md`,
