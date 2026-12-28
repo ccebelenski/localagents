@@ -620,7 +620,9 @@ against the lines it cites and changes or sharpens the tables above.
     - *The router's tools call acts (7.10d).* Six of the seven tools keep their argument
       checks, their file reads and their replies' wording, and call acts whose bodies are
       the rest of today's tool, moved to `hub/routing.py`: `definitions_get()`,
-      `definitions_save(document)`, `dry_run(briefs)` with the briefs as `{name: text}`,
+      `definitions_save(document)`, `dry_run(briefs)` with the briefs as `{name: text}` (as built: `dry_run(document, briefs)`,
+      the briefs a list of `[name, text]` pairs, because a path the caller lists twice is
+      scored twice, which a map lost; found by the story's review),
       `preflight(request)` with the brief's text in it (the act answers the `avoid_job`
       refusal, which needs the store), `scorecard_view(request)` with `recompute` and the
       installed set's version in the request, `explain(job_id)`, `queue_view(request)` with
@@ -728,6 +730,9 @@ this section:
    entry in the config, answer `brief_unresolved`, where today they answer
    `no_router_entry` or `config_error`: the tool reads the caller's files before it calls
    the act that reads the config (7.10d).
+6. `verdict`, asked about a job the store does not hold while the config cannot be loaded,
+   answers `unknown_job`, where it answered `config_error`: the tool asks `job_brief` about
+   the job before the act that loads the config (7.10d, as built).
 
 ## The boundary test
 
