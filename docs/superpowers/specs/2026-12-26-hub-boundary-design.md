@@ -666,6 +666,11 @@ against the lines it cites and changes or sharpens the tables above.
       smoke would wait without a deadline. Its checks read through `job_record`, `job_log`
       and one new view, `job_requests(job_id)`, the count of the job's request rows by
       status. Its direct requests to the endpoint are the monitor's own and stay.
+    - *As built (7.10f), and one thing for step 2.* A job still running when the smoke's
+      wait reaches its cap is cancelled before the smoke leaves (`launch.cancel`). Found by
+      its review and left: `open_session` does not clear a row already marked stopped, so a
+      second session opened in one process has its jobs marked lost at admission. No
+      command does that today; a long-lived hub will.
     - *Order.* 7.10a first. 7.10b and 7.10c on two lanes after it (they share no source
       file; both edit the boundary test's lists). 7.10d after 7.10b (both edit
       `router/feedback.py`). 7.10e after 7.10d (both edit `router/mcp.py`). 7.10f needs only
