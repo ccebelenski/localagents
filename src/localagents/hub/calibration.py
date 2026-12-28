@@ -267,8 +267,8 @@ def run_state(store, run_id: str) -> dict:
     """The run's results: one SELECT over ``calibration_results``, every read the loop makes
     after the run row exists answering from it. The loop's four uses (earlier statuses, the
     seconds for the revised estimate, the unreliable set, completeness) are pure functions
-    over this reply in ``router/calibrate.py``; ``reason`` is never read back in the loop —
-    the report lines use the outcome in hand — so it is not here."""
+    over this reply in ``calibrate.py`` (the package root); ``reason`` is never read back in
+    the loop — the report lines use the outcome in hand — so it is not here."""
     rows = store.conn.execute(
         "SELECT probe_id, status, seconds FROM calibration_results WHERE run_id = ?",
         (run_id,)).fetchall()

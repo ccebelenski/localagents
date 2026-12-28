@@ -116,7 +116,7 @@ def main() -> None:
     if sys.argv[1:2] == ["calibrate"]:
         # router plan phase 2 task 9: the calibration runner, lazily imported like `router` —
         # its registry, database and server imports load only for this command
-        from .router.calibrate import main as calibrate
+        from .calibrate import main as calibrate
 
         calibrate(sys.argv[2:])
         return

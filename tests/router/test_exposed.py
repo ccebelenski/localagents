@@ -21,9 +21,9 @@ import pytest
 from localagents import db, server
 from localagents.monitor import collect, read
 from localagents.registry import Defaults, Endpoint, Registry
-from localagents.router import calibrate, definitions, dispatch, scorecard
+from localagents.router import definitions, dispatch, scorecard
 from localagents.router.capacity import Curve, save_capacity
-from localagents.hub import boot
+from localagents.hub import boot, fleet
 
 ROUTER = Endpoint(name="auto", base_url="", backend="router", decision_url="http://d3.test:8766")
 
@@ -160,7 +160,7 @@ def test_router_entry_lists_notices(monkeypatch):
     def broken(path=None):
         raise ValueError("core.yaml: missing field 'version'")
 
-    monkeypatch.setattr(calibrate, "load_set", broken)
+    monkeypatch.setattr(fleet, "load_set", broken)  # the name the fleet reads it under (7.10e build 3)
     auto = asyncio.run(server.list_models())["endpoints"]["auto"]
     assert auto["probe_set_error"] == "ValueError: core.yaml: missing field 'version'"
     assert auto["notices"] == [{"endpoint": "first", "served_id": "model-first",

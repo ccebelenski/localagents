@@ -18,6 +18,7 @@ import httpx
 from .. import db
 from .. import sampling as sampler
 from ..jobs import JobStore
+from ..probeset import load_set  # shared (7.10e build 3): safe at top, probeset imports nothing of the package
 from ..registry import ModelUnavailable, Registry, local_path, update_local
 from ..router import dispatch
 from ..router import queue as router_queue
@@ -76,12 +77,9 @@ def _exposed_router(conn: sqlite3.Connection, pools: dict[str, dict]) -> dict[st
     notices are not empty, each with them; ``pools`` every declared pool. A probe set that
     cannot be read is named as ``probe_set_error``: the set-upgrade notice needs its version,
     so the listing says it could not look rather than reading as no notice."""
-    from ..router import calibrate  # here, not at top: calibrate imports server, whose hub
-    # import of this module would otherwise land in a half-built one (the cycle was inside
-    # _exposed_router before it moved; it moves with the function)
     out: dict[str, Any] = {}
     try:
-        installed = calibrate.load_set().version
+        installed = load_set().version
     except Exception as e:  # noqa: BLE001  the manifest is operator input: named, never raised
         installed = None
         out["probe_set_error"] = f"{type(e).__name__}: {e}"

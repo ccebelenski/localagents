@@ -218,7 +218,7 @@ def test_the_backstop_returns_a_teardown_that_never_settles(monkeypatch):
 
 
 def test_without_settle_the_cap_stands(monkeypatch):
-    """A wait without `settle` (router/calibrate's) returns at its cap: the hold is settle's
+    """A wait without `settle` (calibrate's) returns at its cap: the hold is settle's
     alone. cancel_job passes it since W2 (2026-11-15)."""
     job = _job(**_armed(70, 60))
 

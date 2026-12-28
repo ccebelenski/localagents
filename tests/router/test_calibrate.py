@@ -23,7 +23,8 @@ import yaml
 
 from localagents import db, jobs
 from localagents.registry import Defaults, Endpoint, Registry
-from localagents.router import calibrate, capacity, scorecard
+from localagents import calibrate
+from localagents.router import capacity, scorecard
 from localagents.router import mcp as router
 from localagents.hub import boot, calibration
 from localagents import launch
@@ -1528,7 +1529,7 @@ def test_cli_flushes_each_report_line():
     assert inspect.signature(calibrate.run).parameters["report"].default is calibrate.cli_report
     code = (
         "import time\n"
-        "from localagents.router import calibrate\n"
+        "from localagents import calibrate\n"
         "calibrate.cli_report('estimate: first out')\n"
         "time.sleep(30)\n"
     )

@@ -19,7 +19,7 @@ from localagents import db
 from localagents.hub import boot
 from localagents.hub import routing
 from localagents.registry import Defaults, Endpoint, Registry
-from localagents.router import calibrate as calibrate_mod
+from localagents import calibrate as calibrate_mod
 from localagents.router import decision
 from localagents.router import definitions as defsmod
 from localagents.router import dispatch

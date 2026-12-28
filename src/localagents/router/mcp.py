@@ -164,7 +164,7 @@ async def calibrate(
     """
     from localagents import launch
     from localagents.hub import boot
-    from localagents.router import calibrate as calibrate_mod
+    from localagents import calibrate as calibrate_mod
 
     lines: list[str] = []
 
@@ -267,7 +267,7 @@ async def scorecard(
     reads as a before and after; `recompute` runs a pass over the installed set's labels
     first, which is what the operator uses to replay the log after a constants change.
     """
-    from localagents.router import calibrate as calibrate_mod
+    from localagents import calibrate as calibrate_mod
 
     # the probe set is the caller's file: it stays with the tool, and the two facts the act
     # needs from it ride in the request (7.10d)
@@ -301,7 +301,7 @@ async def verdict(
     named model has no ticket: its brief is scored by d3 now so its demand bands exist. Answers
     `recorded` with the row's notices, or a refusal dict that wrote nothing.
     """
-    from localagents.router import calibrate as calibrate_mod
+    from localagents import calibrate as calibrate_mod
 
     try:
         set_version = calibrate_mod.load_set().version

@@ -38,8 +38,13 @@ PKG = Path(__file__).resolve().parent.parent / "src" / "localagents"
 # through localagents.hub alone, like the server does.
 # story 7.10c: shared.py (the session-pid walk and the elapsed-span rule) joins it the same way
 # as tree.py and brief.py: standard library only and shared, both sides may read it.
+# story 7.10e build 3: probeset.py (the manifest's fields, its shapes and its loader) joins it
+# the same way: standard library and yaml only and shared, both sides may read it. The runner
+# (calibrate.py) left router/ for the prefix below — router/mcp.py's import of it sat under it —
+# and joins as itself; router/mcp.py joins by path, the one file of the router package that is
+# job-side: it reaches the set loader and the hub's acts and nothing else on the store's side.
 JOB_SIDE = ("server.py", "launch.py", "runner.py", "status.py", "tree.py", "brief.py",
-            "shared.py", "harnesses", "clients")
+            "shared.py", "probeset.py", "calibrate.py", "router/mcp.py", "harnesses", "clients")
 
 # What a job-side module may not import: the store, the readers over it, the config and probes,
 # the queue and router, the monitor, the relay. ``localagents.hub`` is the way in.
@@ -170,6 +175,15 @@ def test_the_known_list_only_shrinks():
     now = violations()
     gone = {f: sorted(v - now.get(f, set())) for f, v in KNOWN.items() if v - now.get(f, set())}
     assert not gone, f"these imports are gone: delete them from KNOWN in this commit: {gone}"
+
+
+def test_a_pathed_entry_scans_only_the_named_file():
+    """Story 7.10e build 3: JOB_SIDE gained ``router/mcp.py``, an entry with a directory part.
+    The walker takes it as that one file — the directory's other files (say ``dispatch.py``)
+    stay the store's side — else the entry would read as a coverage it does not give."""
+    files = {str(p.relative_to(PKG)) for p in _files()}
+    assert "router/mcp.py" in files
+    assert "router/dispatch.py" not in files
 
 
 def test_the_hub_package_imports_nothing_at_load():
