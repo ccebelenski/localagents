@@ -657,6 +657,27 @@ against the lines it cites and changes or sharpens the tables above.
       consequences: opening a session sweeps lost jobs, which the calibration process did
       not do, and an estimate-only run no longer starts the relay it never used.
       `calibrate.py` and `router/mcp.py` join `JOB_SIDE`.
+    - *7.10e as cut for its builds, after a check of the bullet above against the code
+      (`t/REVIEW-7.10e-design.md`, which gives each act's request, reply, refusals and
+      body by line).* Three builds, the suite green between them. First, the five acts
+      that read no config (`calibration_open`, `calibration_state`, `calibration_result`,
+      `calibration_facts`, `calibration_close`) with four pure functions over the state's
+      one reply shape, and the runner's loop rewired to them; the calibration tests' own
+      connection is re-pointed at the database the hub writes. Second, `calibration_plan`,
+      the fronts and the config seam of about 25 tests. Third, the module's move out of
+      `router/` and the boundary lists. Decisions the check asked for: a config failure is
+      a `config_error` reply from `calibration_plan`; the request carries the tier's planned
+      probes so `no_probes` is refused where it is today, before any write;
+      `calibration_close` answers the run's final status beside the speed factor; the
+      tool's "already running" check keeps writing nothing, through a seventh, read-only
+      act, `calibration_running(endpoint)`; the foreign-load sample reads one endpoint
+      through a new act, `endpoint_load(name)`, because `fleet_view` probes every endpoint
+      and re-reads the config and the scorecard for two numbers; the `--recompute` command
+      goes through `scorecard_view`. The runner moves to `localagents/calibrate.py`; the
+      set's loader (`load_set`, `Probe`) becomes a shared module of standard library and
+      `yaml` only, so `hub/fleet.py` reads the installed set without importing the runner;
+      the `sets/` directory stays where it is. Named consequence: a refused calibration
+      command now opens a session first, so it sweeps lost jobs and leaves a server row.
     - *The smoke goes through the real path (7.10f).* `monitor/smoke.py` takes its hub from
       `boot.local()`, opens a session, keeps it alive and launches its job through
       `launch.start_job` like any front, so the job gets a queue entry and an admission,
@@ -767,7 +788,7 @@ and "the test's list may only shrink".
 | 7.10b | The brief's text rides with the job; the hub stops reading the job's directory for the gates (design review, 19) | small; it changes what the gates judge, so it has its own review |
 | 7.10c | `status_view` and the status line off the store (design review, 19) | medium |
 | 7.10d | Six of the router's tools over nine acts and `job_brief` (design review, 19) | medium |
-| 7.10e | Calibration as a front over six acts that answer its state; `router/mcp.py` and `calibrate.py` join the job side (design review, 19) | large |
+| 7.10e | Calibration as a front over acts that answer its state; `router/mcp.py` and `calibrate.py` join the job side (design review, 19) | large: three builds (the config-free acts and the loop; the plan, the fronts and the config seam; the move) |
 | 7.10f | The smoke through the real path (design review, 19) | medium |
 | 7.11 | Close: the list empty, parts 2 and 3 of the boundary test on for the whole suite, docs, handoff, retrospective | coordinator |
 
