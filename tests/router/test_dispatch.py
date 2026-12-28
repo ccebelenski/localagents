@@ -18,6 +18,7 @@ import httpx
 import pytest
 
 from localagents import db, jobs
+from localagents.brief import resolve_brief
 from localagents.registry import Defaults, Endpoint, Registry
 from localagents.router import definitions, dispatch, queue, scorecard
 from localagents.router.decision import BriefScores, DecisionUnavailable
@@ -130,7 +131,7 @@ def test_route_scores_resolves_and_picks(conn, monkeypatch, tmp_path):
     weak = _calibrated(conn, "first", "model-a", WEAK)
     strong = _calibrated(conn, "second", "model-b", STRONG)
     routed = asyncio.run(dispatch.route(reg, conn, reg.endpoints["auto"], "build the parser",
-                                        str(tmp_path), "normal"))
+                                        str(tmp_path), "normal", brief_text="build the parser"))
     assert routed.resolution.endpoint.name == "second"
     assert routed.resolution.served_model == "model-b"
     assert routed.resolution.context == 131_072
@@ -160,8 +161,9 @@ def test_route_scores_resolves_and_picks(conn, monkeypatch, tmp_path):
 
 
 def test_route_pointer_brief_is_read_before_scoring(tmp_path, monkeypatch):
-    """§4 step 1: a pointer brief is read and the FILE's text is what d3 scores; a missing file
-    is BriefUnresolved before any scoring."""
+    """§4 step 1, the caller's read since 7.10b: the pointer brief is read (by the front, at
+    submit) and the FILE's text is what d3 scores; a pointer to a missing file is
+    BriefUnresolved at the read, before any scoring."""
     conn = db.open_db(tmp_path / "p.db")
     try:
         reg, facts = _fleet()
@@ -172,13 +174,17 @@ def test_route_pointer_brief_is_read_before_scoring(tmp_path, monkeypatch):
         (tmp_path / "brief.md").write_text("Refactor the tokenizer into its own module.\n")
         routed = asyncio.run(dispatch.route(reg, conn, reg.endpoints["auto"],
                                             "cat `brief.md` and follow it", str(tmp_path),
-                                            "normal"))
+                                            "normal",
+                                            brief_text=resolve_brief("cat `brief.md` and follow it",
+                                                                     str(tmp_path))))
         assert seen == ["Refactor the tokenizer into its own module.\n"]
         assert routed.text == "Refactor the tokenizer into its own module.\n"
         from localagents.router.decision import BriefUnresolved
         with pytest.raises(BriefUnresolved):
             asyncio.run(dispatch.route(reg, conn, reg.endpoints["auto"], "cat gone.md and follow it",
-                                       str(tmp_path), "normal"))
+                                       str(tmp_path), "normal",
+                                       brief_text=resolve_brief("cat gone.md and follow it",
+                                                                str(tmp_path))))
         assert len(seen) == 1  # the missing file was never scored
     finally:
         conn.close()
@@ -194,7 +200,8 @@ def test_route_refuses_no_calibrated_row_with_guidance(tmp_path, monkeypatch):
         _patch_score(monkeypatch, {"software_dev": 2})
         row = _calibrated(conn, "first", "model-a", STRONG, complete=False)
         with pytest.raises(dispatch.NoRoute) as got:
-            asyncio.run(dispatch.route(reg, conn, reg.endpoints["auto"], "t", str(tmp_path), "normal"))
+            asyncio.run(dispatch.route(reg, conn, reg.endpoints["auto"], "t", str(tmp_path),
+                                       "normal", brief_text="t"))
         out = got.value.to_dict()
         assert out["error"] == "no_calibrated_row"
         assert "localagents calibrate" in out["guidance"]
@@ -218,7 +225,7 @@ def test_route_d3_down_is_model_unavailable(tmp_path, monkeypatch):
         async def go():
             async with httpx.AsyncClient(transport=httpx.MockTransport(down)) as client:
                 return await dispatch.route(reg, conn, reg.endpoints["auto"], "t", str(tmp_path),
-                                            "normal", client=client)
+                                            "normal", brief_text="t", client=client)
 
         with pytest.raises(DecisionUnavailable) as got:
             asyncio.run(go())
@@ -244,7 +251,7 @@ def test_admit_or_wait_fails_row_down_when_the_endpoint_changed(store, monkeypat
 
     async def go():
         routed = await dispatch.route(reg, store.conn, reg.endpoints["auto"], "build it", "/w",
-                                      "normal")
+                                      "normal", brief_text="build it")
         job = _routed_job(store, routed)
         assert routed.decision.queue_for is not None  # one slot, taken: it queues
         facts["first"]["models"] = ["model-z"]  # the operator swapped the model meanwhile
@@ -293,7 +300,8 @@ def test_admit_or_wait_revisits_divert_at_a_wake(store, monkeypatch):
         # default 40 min threshold, so the route itself is given a wider one and the test's
         # wake below is the first place the policy asks the divert question
         router.divert_after_min = 120.0
-        routed = await dispatch.route(reg, store.conn, router, "build it", "/w", "normal")
+        routed = await dispatch.route(reg, store.conn, router, "build it", "/w", "normal",
+                                      brief_text="build it")
         assert routed.decision.queue_for is not None and routed.resolution.endpoint.name == "first"
         assert routed.ticket["position"] == 2   # behind the job already waiting there
         job = _routed_job(store, routed)

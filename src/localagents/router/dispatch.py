@@ -2,8 +2,9 @@
 §4 the dispatch path, the ticket and the "Consumer requirement"; §6 selection; §7 capacity, the
 queue, "Accepted" and "Decided" 2026-11-04; §14 failure handling).
 
-``route`` is §4 steps 1-4 for a job aimed at the router entry: the pointer brief is read, d3
-scores the text, every real endpoint's live facts are read (outside any transaction), one
+``route`` is §4 steps 1-4 for a job aimed at the router entry: the brief's text is the
+caller's (the front reads the pointer at submit; 7.10b: route reads no file), d3 scores it,
+every real endpoint's live facts are read (outside any transaction), one
 ``Candidate`` per scorecard row is built and ``select`` decides. The result names a REAL row:
 the job record is created on that endpoint with that served id (never ``auto``), carrying the
 ticket and ``routed_by``. ``new_job`` writes the record, its queue entry and the routed job's
@@ -38,7 +39,7 @@ from localagents.registry import Endpoint, Registry, Resolution, backend_kind
 from localagents.router import definitions, queue, scorecard
 from localagents.router.capacity import (Capacity, context_load_tokens, from_probe, load_capacity,
                                          prior_curve)
-from localagents.router.decision import BriefScores, resolve_brief, score
+from localagents.router.decision import BriefScores, score
 from localagents.router.feedback import brief_files
 from localagents.router.select import (HISTORY_N, HISTORY_STATUSES, PRIORITIES, Candidate,
                                        Considered, Decision, History, Session, expected_wait,
@@ -508,18 +509,16 @@ def _ticket(view: View, router_ep: Endpoint, priority: str, now: float,
 async def route(reg: Registry, conn: sqlite3.Connection, router_ep: Endpoint, task: str, cwd: str,
                 priority: str, tolerance: float | None = None, *,
                 avoid_served_id: str | None = None, client: httpx.AsyncClient | None = None,
-                now: float | None = None, brief_text: str | None = None) -> Routed:
-    """§4 steps 1-4. Raises BriefUnresolved (a pointer to a missing file: no job),
-    DecisionUnavailable (d3 down, slow or answering badly: ``model_unavailable``), NoRoute
-    (select refused), ValueError (a bad priority).
+                now: float | None = None, brief_text: str) -> Routed:
+    """§4 steps 1-4. Raises DecisionUnavailable (d3 down, slow or answering badly:
+    ``model_unavailable``), NoRoute (select refused), ValueError (a bad priority).
 
-    ``brief_text`` (story 7.7a): the brief with a pointer already resolved, for a caller that
-    reads the job's directory itself (the hub's ``submit``: the file is the front's to touch).
-    When given it is used as the text and ``resolve_brief`` is not called; the callers that pass
-    nothing (``router/mcp.py``'s preflight, the tests) resolve here as they always did."""
+    ``brief_text`` (required since 7.10b): the brief's text, already resolved by the caller —
+    the front resolves the pointer at submit (``launch.start_job``) and the hub's ``submit``
+    passes it here; route reads no file of its own (the read is §4 step 1's, and the front's)."""
     if priority not in PRIORITIES:
         raise ValueError(f"priority must be one of {', '.join(PRIORITIES)}, not {priority!r}")
-    text = resolve_brief(task, cwd) if brief_text is None else brief_text
+    text = brief_text
     defs = definitions.load(conn)
     own = client is None
     http = client if client is not None else httpx.AsyncClient()

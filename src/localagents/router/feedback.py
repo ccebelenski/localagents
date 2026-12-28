@@ -92,12 +92,11 @@ def sessions_at_start(conn, endpoint_id: int, now: float) -> int:
         " AND (started_at IS NULL OR started_at <= ?)", (endpoint_id, now)).fetchone()[0]
 
 
-def _brief_text(job) -> str:
-    """The brief the job was given: a pointer brief's file text, else the task itself."""
-    try:
-        return resolve_brief(job.task or "", job.cwd or os.getcwd())
-    except BriefUnresolved:
-        return job.task or ""
+def _brief_of(job) -> str:
+    """The brief the job was given, as it was at submit: the text the front resolved and the
+    hub kept on the live record (``Job._brief``, 7.10b), else the task itself — a Job built
+    outside submit has no ``_brief``, and its task is the same fallback the gates ended in."""
+    return job._brief if job._brief is not None else (job.task or "")
 
 
 def brief_files(text: str | None) -> list[str] | None:
@@ -308,7 +307,7 @@ def gates(job, conn, diff_names: list[str] | None, diff_text: str | None,
     text was over ``tree.DIFF_TEXT_MAX`` and rode as a size alone). ``stop_rule`` is None
     unless the report claims a stop, then true only for an empty diff; ``files_within`` is
     None when the brief names no file."""
-    text = brief_text if brief_text is not None else _brief_text(job)
+    text = brief_text if brief_text is not None else _brief_of(job)
     out: dict[str, Any] = {
         "tests": _tests_gate(conn, job.id, text),
         "stop_rule": None,
@@ -360,7 +359,7 @@ async def _write_gates(job, conn, diff: dict[str, Any] | None) -> None:
                               f" of {tree.DIFF_TEXT_MAX}: the gates that read its text are null")
             else:
                 text = diff["text"]
-    brief = _brief_text(job)
+    brief = _brief_of(job)
     result = gates(job, conn, names, text, brief_files(brief), brief_text=brief)
     job.gates = result
     with db.immediate(conn):

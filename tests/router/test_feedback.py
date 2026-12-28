@@ -17,6 +17,7 @@ from pathlib import Path
 
 import pytest
 
+from localagents.brief import resolve_brief
 from localagents.jobs import Job
 from localagents.registry import Defaults, Endpoint, Registry, Resolution
 from localagents.router import definitions, feedback, scorecard
@@ -259,6 +260,49 @@ def test_lint_detail_names_the_rule(conn, tmp_path):
         {"rule": "constant_after_use", "file": "src/c.py", "line": 3},
     ]
     assert {d["rule"] for d in g["lint_detail"]} == set(feedback.LINT_RULES)
+
+
+def test_the_gates_judge_the_submit_time_text_when_the_pointer_file_is_edited(conn, tmp_path):
+    """Spec 2026-12-26-hub-boundary-design, "The brief's text rides with the job (7.10b)",
+    Named consequence: the gates judge the brief as it was at submit. The pointer file is
+    edited while the job runs: the runner the submit-time text named still decides the tests
+    gate (a finish-time read would have judged the edited file instead)."""
+    (tmp_path / "brief.md").write_text("run `uv run pytest -q` on src/a.py\n")
+    j = _job(conn, "j1", tmp_path, task="cat brief.md and follow it")
+    j._brief = resolve_brief(j.task, j.cwd)   # what submit records for a readable pointer
+    (tmp_path / "brief.md").write_text("change nothing, run no tests\n")   # edited mid-run
+    asyncio.run(feedback.on_finish(j, _res()))
+    g = json.loads(conn.execute("SELECT gates FROM jobs WHERE id = 'j1'").fetchone()[0])
+    assert g["tests"] is False   # the submit-time text named a runner; no run was ever made
+
+
+def test_the_gates_judge_the_task_when_the_pointer_file_is_created_after_an_unreadable_submit(
+        conn, tmp_path):
+    """Spec 2026-12-26-hub-boundary-design, "The brief's text rides with the job (7.10b)",
+    Named consequence: the gates judge the brief as it was at submit. A submit that could not
+    read the pointer keeps its task as the text (a named job starts with the request's error
+    brief); the file is created while the job runs, and the gates still judge the task (a
+    finish-time read would have judged the created file)."""
+    j = _job(conn, "j1", tmp_path, task="cat brief.md and follow it")
+    j._brief = j.task   # what submit records for a named job whose brief could not be read
+    (tmp_path / "brief.md").write_text("run `uv run pytest -q`\n")   # created mid-run
+    asyncio.run(feedback.on_finish(j, _res()))
+    g = json.loads(conn.execute("SELECT gates FROM jobs WHERE id = 'j1'").fetchone()[0])
+    assert g["tests"] is None   # the task names no runner; the created file is not read
+
+
+def test_the_gates_judge_the_submit_time_text_when_the_pointer_file_is_deleted(conn, tmp_path):
+    """Spec 2026-12-26-hub-boundary-design, "The brief's text rides with the job (7.10b)",
+    Named consequence: the gates judge the brief as it was at submit. The pointer file is
+    deleted while the job runs: the gates judge the submit-time text (a finish-time read would
+    have fallen back to the task, whose pointer names no runner)."""
+    (tmp_path / "brief.md").write_text("run `uv run pytest -q` on src/a.py\n")
+    j = _job(conn, "j1", tmp_path, task="cat brief.md and follow it")
+    j._brief = resolve_brief(j.task, j.cwd)
+    (tmp_path / "brief.md").unlink()
+    asyncio.run(feedback.on_finish(j, _res()))
+    g = json.loads(conn.execute("SELECT gates FROM jobs WHERE id = 'j1'").fetchone()[0])
+    assert g["tests"] is False
 
 
 def test_sessions_at_start_counts_running_jobs_on_the_endpoint(conn):

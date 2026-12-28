@@ -416,6 +416,14 @@ async def _submit(store: JobStore, reg_of: Callable[[], Registry],
     # even if it never reaches a session.
     job._session = session
     job._background_tasks = session["policy"]["background"]
+    # 7.10b: the brief's text rides with the job. The front resolved the pointer at submit and
+    # sends it with every request; a routed job's text was checked in _route (an unreadable
+    # pointer refused there, a missing one a bad argument), a named job's is not checked at all,
+    # as today: the text it carries is what the gates judge, and a brief that is absent,
+    # malformed or an error leaves the task — the fallback the gates' read of the file ended
+    # in. A resume is a new submit and gets its own.
+    text = brief.get("text") if isinstance(brief, dict) else None
+    job._brief = text if isinstance(text, str) else task
     # Nothing between new() and create_task may raise: each step below is guarded, and a failed
     # first admission leaves the job to its task's loop, never without a task.
     admitted = admit == "force"

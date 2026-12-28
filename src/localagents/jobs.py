@@ -255,6 +255,10 @@ class Job:
     # story 7.7c: the part of the grant known at submit (hub.grant.session_settings: the resolved
     # policy, the timeouts, the resume id); wait_turn hands the front the grant built on it.
     _session: dict | None = field(default=None, repr=False)
+    # 7.10b (spec design review 19, "The brief's text rides with the job"): the brief's text as
+    # the front resolved it at submit, recorded by hub/submit.py for every job; memory only, no
+    # column — the gates read it at the finish, and the job's directory is read no more
+    _brief: str | None = field(default=None, repr=False)
     # story 7.9b (spec design review 18): the endpoint's counters as they stood at ``begin``,
     # kept by it on the live record for ``finish``'s delta (hub/run.py); None until begin ran
     _metrics_before: dict | None = field(default=None, repr=False)

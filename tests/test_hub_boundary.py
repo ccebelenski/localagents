@@ -421,3 +421,13 @@ def test_feedback_reads_no_tree():
     call of the tree's readers."""
     src = (PKG / "router" / "feedback.py").read_text()
     assert "read_diff(" not in src and "tree_diff(" not in src
+
+
+def test_the_gates_path_reads_no_file():
+    """Story 7.10b (design review 19, "The brief's text rides with the job"): after submit the
+    hub reads no file from a job's directory for the gates — the text rides on the live record
+    (``Job._brief``), so the gates' path holds no pointer read. ``apply_verdict``'s two reads
+    are story 7.10d's and stay until then."""
+    from localagents.router import feedback
+    for fn in (feedback._write_gates, feedback.gates, feedback._brief_of):
+        assert "resolve_brief" not in inspect.getsource(fn)

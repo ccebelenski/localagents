@@ -237,6 +237,57 @@ _BRIEF_ERROR = {
 def test_a_pointer_brief_with_an_error_starts_when_named(env):
     reply = asyncio.run(env.hub.submit(_req(endpoint="e", brief={"error": dict(_BRIEF_ERROR)})))
     assert "id" in reply and reply["admitted"] is True  # a named job never reads the pointer
+    # 7.10b: the record keeps the task as the brief's text — the fallback the gates' read of
+    # the file ended in, now kept on the live record instead of read again at the finish
+    assert env.store.get(reply["id"])._brief == "the brief"
+
+
+def test_a_named_job_keeps_the_text_it_was_given_on_the_record(env):
+    """7.10b: the brief's text rides with the job — what the front resolved (``{"text": ...}``)
+    is what the live record keeps for the gates (``Job._brief``): no column, no second read."""
+    reply = asyncio.run(env.hub.submit(_req(endpoint="e", brief={"text": "T"})))
+    assert "id" in reply
+    assert env.store.get(reply["id"])._brief == "T"
+
+
+def test_a_routed_job_keeps_the_text_route_scored_on_the_record(env, monkeypatch):
+    """7.10b: the routed job's text is the one ``_route`` passed to ``route()`` —
+    ``brief["text"]``, the only shape it accepts — and the record keeps that same text."""
+    from localagents import db
+    from localagents.router import definitions, dispatch, scorecard
+    from localagents.router.decision import BriefScores
+
+    router = Endpoint(name="auto", base_url="", backend="router", decision_url="http://d3.test:8766")
+    env.reg.endpoints["auto"] = router
+    conn = env.store.conn
+    # one calibrated row on e x served-model, test_dispatch.py's shape: select has a row to
+    # choose and a complete core run to choose it from
+    eid = db.lookup_id(conn, "endpoints", name="e", base_url="http://e:8080",
+                       backend="llama.cpp", host="local")
+    mid = db.lookup_id(conn, "models", served_id="served-model")
+    row = scorecard.get_or_create_row(conn, "e", "served-model", eid, mid)
+    conn.execute("INSERT INTO calibration_runs (id, row_id, tier, set_version, plan, started, status)"
+                 " VALUES (?, ?, 'core', '2026.11', '{}', 1.0, 'complete')", (db.new_uuid(), row.id))
+    pass_id = db.new_uuid()
+    conn.execute("INSERT INTO scorecard_passes (id, row_id, at, constants, observations)"
+                 " VALUES (?, ?, 2.0, '{}', 0)", (pass_id, row.id))
+    version = definitions.load(conn).version
+    for dimension in ("software_dev", "tool_use", "computer_use", "complexity", "judgement",
+                      "completeness", "adherence"):
+        conn.execute("INSERT INTO scorecard_cells (pass_id, dimension, language, estimate, count,"
+                     " probes_n, jobs_n, thin, defs_version) VALUES (?, ?, '', 4, 6, 6, 0, 0, ?)",
+                     (pass_id, dimension, version))
+    values = {"software_dev": 3, "complexity": 2, "tool_use": 2}
+
+    async def fake_score(client, url, model, text, defs, **kw):
+        return BriefScores(dict(values), {d: 0.9 for d in values},
+                           {d for d in definitions.DIMENSIONS if d not in values},
+                           False, {}, defs.version)
+
+    monkeypatch.setattr(dispatch, "score", fake_score)
+    out = asyncio.run(env.hub.submit(_req(model="auto", brief={"text": "the routed brief"})))
+    assert "id" in out and out["admitted"] is True
+    assert env.store.get(out["id"])._brief == "the routed brief"
 
 
 def test_a_pointer_brief_with_an_error_is_refused_when_routed(env):

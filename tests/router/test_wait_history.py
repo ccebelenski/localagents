@@ -577,7 +577,8 @@ def test_routed_estimate_is_on_the_entry_at_enqueue_and_matches_the_ticket(store
     _calibrated(conn, box, "m", CELLS)
     _finished(conn, box, HISTORY_MIN, now=now)
     _running(store, box, now - 40 * MIN)
-    routed = asyncio.run(dispatch.route(reg, conn, auto, "build it", str(tmp_path), "normal"))
+    routed = asyncio.run(dispatch.route(reg, conn, auto, "build it", str(tmp_path), "normal",
+                                        brief_text="build it"))
     assert routed.decision.queue_for is not None
     assert routed.ticket["est_wait_s"] == pytest.approx(20 * MIN, abs=5.0)
     assert routed.ticket["flags"]["est_wait_default"] is False
