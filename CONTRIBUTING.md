@@ -61,9 +61,11 @@ finishes. A hand drop from the `queue` tool on such a waiting job closes it as
 
 | file | what |
 |---|---|
-| `server.py` | the MCP tools; thin, mostly argument handling |
+| `server.py` | the MCP tools; thin, mostly argument handling. It asks the hub for everything it answers |
+| `hub/` | the one interface to the job store, the config, the queue and router, and the endpoints. `core.py` holds the `Hub` class, whose methods (the acts) take and return plain data; the other modules are the acts' bodies. `boot.py` builds the hub for this process |
+| `launch.py` | starting a job from any front (the server, the smoke, calibration): it submits to the hub, waits for the job's turn and runs it |
 | `registry.py` | `models.yaml` (endpoints, defaults, the router's pools; the `monitor:` section is the monitor's own), endpoint probing (health, served ids, context window, slots, metrics), model resolution |
-| `runner.py` | one job, whatever its harness: worktrees, the shim, the job's lifetime, cancel and timeout |
+| `runner.py` | one job, whatever its harness: the worktree, the session's lifetime, cancel and timeout. It works from the grant the hub issued and reports back through four calls |
 | `harnesses/` | the session a job runs: `claude_code.py` (the Agent SDK) and `opencode.py` (`opencode run`), each with its tool vocabulary (`*_tools.py`, shared kinds in `tools.py`); `policy.py` resolves a job's settings once and `opencode_policy.py` translates them for OpenCode |
 | `clients/` | the coordinator a server answers (Claude Code or OpenCode): the tool descriptions and instructions, shared text in `__init__.py`, each client's own sentences in its module |
 | `shim.py` | the in-process HTTP proxy every session talks through: recording, the key, the levers; `shim_anthropic.py` is its `/v1/messages` version (Claude Code's fixups go there), `shim_openai.py` its `/v1/chat/completions` version, `shim_wire.py` what both share |
@@ -71,8 +73,10 @@ finishes. A hand drop from the `queue` tool on such a waiting job closes it as
 | `jobs.py` | job records: the `jobs` and `mcp_servers` rows, the job directory and transcript, retention pruning, the startup lost-job mark |
 | `derive.py` | read-time derivations over the `requests`/`tool_calls` rows: usage totals, per-tool counts, the last tool, the whole `job_status` dict for a row |
 | `install_check.py` | `localagents check`: the install's state item by item, and `--url`'s identification of a server; INSTALL.md (the agent's install brief) reads it, so an item it names must exist here (`tests/test_install_check.py` pins that) |
-| `status.py` | the status-line renderer: reads every live server's jobs from the shared database; `localagents statusline` runs it without importing the server |
-| `router/` | the routing package, holding the d3 server, brief scoring, selection, the queue, the job gates and verdicts, and the command tools; `docs/router.md` explains the parts |
+| `status.py` | the status-line renderer: draws what the hub's `status_view` collects over every live server's jobs; `localagents statusline` runs it without importing the server |
+| `router/` | the routing package, holding the d3 server, brief scoring, selection, the queue, the job gates and verdicts, and the command tools (`mcp.py`, which calls the hub like the server does); `docs/router.md` explains the parts |
+| `calibrate.py` | `localagents calibrate`: runs a tier of the probe set against one endpoint as ordinary jobs and hands each result to the hub. `probeset.py` loads the set's manifest |
+| `brief.py`, `tree.py`, `shared.py`, `paths.py` | small modules both sides read: the pointer-brief read, the git reads of a job's tree, a few shared rules, the state directory |
 | `agents/claude-code/local-agent.md` | Claude Code subagent that relays one job and reports its record; the fallback where auto-backgrounding is off (`agents/local-agent.md` is a symlink to it, for older installs) |
 | `agents/opencode/local-agent.md` | OpenCode's relay: the way to run several jobs at once from OpenCode |
 | `plugins/opencode/` | OpenCode's status block: a TUI plugin (`src/tui.tsx`, run by OpenCode itself, no build step) drawing `localagents statusline --session <ids>` above the prompt; tested live in a tmux-driven TUI, its contract with the CLI pinned in `tests/test_install_check.py` |
@@ -85,6 +89,17 @@ silently drops everything after (`tools`, `model`, `background`, `omitClaudeMd`,
 The relay then runs on the main session's model with every tool and CLAUDE.md loaded; the
 only visible symptom is "Tools: All tools" in the agent listing. `tests/test_agent_file.py`
 parses the file and checks the keys so this cannot come back quietly.
+
+The code has two sides. The job side is what runs where the work happens: the fronts
+(`server.py`, `router/mcp.py`, `calibrate.py`, `status.py`), `launch.py`, `runner.py`,
+`harnesses/` and `clients/`. Everything else sits behind `hub/`. A job-side module does not
+import the store, the config, the router or the shim; it calls an act on the hub and gets
+plain data back. `tests/test_hub_boundary.py` enforces this three ways: it scans the
+job-side files' imports, it imports each of them in a fresh interpreter and looks at what
+got loaded, and it passes every act's arguments and reply through JSON for the whole suite.
+If a front needs something new from the store, add an act (a method on `Hub` with its body
+in a `hub/` module) and keep it coarse: one call that answers the question, in place of
+several that fetch rows. The design is `docs/superpowers/specs/2026-12-26-hub-boundary-design.md`.
 
 Backend quirks belong in the shim, not in the runner. If a new server rejects
 something Claude Code sends, the fix is a normalisation in `shim_anthropic.py` with a unit

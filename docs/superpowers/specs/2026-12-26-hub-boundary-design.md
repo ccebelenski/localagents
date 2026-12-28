@@ -811,6 +811,39 @@ and "the test's list may only shrink".
 
 7.1 to 7.3 do not depend on the interface and can start at once. 7.4 onward run in order.
 
+## As built, and what Step 2 inherits (2026-12-28)
+
+Step 1 is done: stories 7.0 to 7.11 are landed (`2ebf25c` to `1a8e60b`). `Hub` has 40 acts.
+The job side is `server.py`, `router/mcp.py`, `calibrate.py`, `status.py`, `launch.py`,
+`runner.py`, `harnesses/`, `clients/` and the shared modules (`brief.py`, `tree.py`,
+`shared.py`, `probeset.py`); the boundary test's list of exceptions is empty and its three
+parts run in the suite. The monitor (its smoke included), the d3 server and `localagents
+check` are hub side and read the store directly.
+
+What one process still hides, for whoever designs Step 2:
+
+- The grant's `log_dir` is a path on the hub's disk that the runner writes into (the diff's
+  scratch, OpenCode's config, the transcript the harness appends through `report`). A runner on
+  another machine needs a directory of its own.
+- The relay's address in the grant is a loopback port of the hub's process.
+- `launch.py` holds the job's task and calls `wait_turn`, `begin`, `finish` and `close` as
+  local awaits. Over a network a lost `close` leaves the record to the hub's own timeouts;
+  point 18 says what each lost call costs today.
+- `open_session` on a process whose earlier session was closed does not clear the row's
+  `stopped`, so the second session's jobs are swept as lost. No command opens two sessions; a
+  long-lived hub serving many will.
+- The calibrate command and the smoke never close their session; the liveness window ends it.
+- A settled job's last row write is retried by the tick (7.9d); its transcript row is not.
+- A transcript line holding a lone surrogate still fails its job at the row write.
+- `calibration_plan` can run for as long as three completions take (minutes on a slow box),
+  and `wait` holds its caller for a job's whole life: both need a transport that keeps a call
+  open that long, or a poll.
+- Writing the ticket's `admitted` inside the admission's transaction (point 15) was left: it
+  changes the admission path and no defect stands against today's order.
+- `db.py`'s v9 migration spells the live statuses itself; it cannot import their owner.
+- The boundary test's import scan reads import statements; an `importlib` call is seen only by
+  the fresh-interpreter part, and only if it runs at import.
+
 ## Open, for the operator
 
 - The two pid readings differ on a pid owned by another user (lenient says alive, strict says
