@@ -426,8 +426,19 @@ def test_feedback_reads_no_tree():
 def test_the_gates_path_reads_no_file():
     """Story 7.10b (design review 19, "The brief's text rides with the job"): after submit the
     hub reads no file from a job's directory for the gates — the text rides on the live record
-    (``Job._brief``), so the gates' path holds no pointer read. ``apply_verdict``'s two reads
-    are story 7.10d's and stay until then."""
+    (``Job._brief``), so the gates' path holds no pointer read. (``apply_verdict``'s two reads
+    were story 7.10d's; they are gone — the next test below pins it.)"""
     from localagents.router import feedback
     for fn in (feedback._write_gates, feedback.gates, feedback._brief_of):
         assert "resolve_brief" not in inspect.getsource(fn)
+
+
+def test_feedback_reads_no_brief_file():
+    """Story 7.10d (design review 19, "The router's tools call acts"): ``apply_verdict`` takes
+    the job's brief as a parameter — the verdict tool asks ``Hub.job_brief`` for the row's
+    task and cwd, resolves the pointer itself and sends the text or the error — so
+    ``router/feedback.py`` imports neither ``localagents.brief`` nor ``resolve_brief``, and
+    reads no file of a job's (design review 19's table rows 6 and 7)."""
+    path = PKG / "router" / "feedback.py"
+    assert "localagents.brief" not in _imports(path)
+    assert "resolve_brief" not in path.read_text()

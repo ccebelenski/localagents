@@ -68,7 +68,7 @@ def _bad(message: str) -> _Refused:
 
 def _d3_client() -> httpx.AsyncClient | None:
     """The d3 client's transport for a routed job; None lets route() open and close its own
-    (a seam for tests, like router.mcp._client)."""
+    (a seam for tests, like hub/routing.py's _client — router/mcp.py's moved there in 7.10d)."""
     return None
 
 

@@ -23,14 +23,24 @@ from localagents.router import definitions as defsmod
 from localagents.router import mcp as router
 from localagents.router import scorecard
 from localagents.hub import boot
+from localagents.hub import routing
 from localagents import launch
 
 
 @pytest.fixture
 def dbconn(conn, monkeypatch):
     """The tool's database is the fixture's file: the module's once-per-process connection
-    stays shut for the whole test (monkeypatch restores ``_db`` and no conn was opened)."""
+    stays shut for the whole test (monkeypatch restores ``_db`` and no conn was opened) — the
+    calibrate tool still holds it (7.10d leaves calibrate to 7.10e). The moved tools read the
+    hub's store (7.10d), and the hub reads ``boot.store`` at call time, so boot.store is a
+    store on the SAME connection: the fixture's file is ``r.db``, not the conftest's
+    ``LOCALAGENTS_DB``, and a second connection to it would not see the fixture's uncommitted
+    writes."""
     monkeypatch.setattr(router, "_db", lambda: conn)
+    from localagents import jobs
+    store = jobs.JobStore()
+    store._conn = conn  # the lazy _open returns on a set connection: this store serves r.db
+    monkeypatch.setattr(boot, "store", store)
     return conn
 
 
@@ -40,6 +50,15 @@ def _router_registry(monkeypatch):
                      decision_url="http://d3.test:8765", decision_model="d3-test",
                      decision_timeout_s=5.0, decision_max_tokens=100)
     reg = Registry(path=None, endpoints={"auto": entry}, defaults=Defaults(), raw={}, local={})
+    monkeypatch.setattr(Registry, "load", staticmethod(lambda path=None: reg))
+    return reg
+
+
+def _routerless_registry(monkeypatch):
+    """A config with no router entry: the acts' ``no_router_entry`` refusal (and, from 7.10d,
+    the other failure a caller can carry with an unreadable brief)."""
+    real = Endpoint(name="one", base_url="http://one:8080", backend="llama.cpp")
+    reg = Registry(path=None, endpoints={"one": real}, defaults=Defaults(), raw={}, local={})
     monkeypatch.setattr(Registry, "load", staticmethod(lambda path=None: reg))
     return reg
 
@@ -116,7 +135,7 @@ def test_definitions_dry_run_reports_moves_without_saving(dbconn, monkeypatch, t
         return decision.BriefScores(values, {d: 0.9 for d in values}, undetermined, False, {},
                                     defs.version)
 
-    monkeypatch.setattr(router, "score", fake)
+    monkeypatch.setattr(routing, "score", fake)  # the scoring moved to the act (7.10d)
     out = asyncio.run(router.definitions(action="set", document=_proposed(), dry_run=True,
                                          briefs=[str(alpha), str(beta)], cwd=str(tmp_path)))
     assert out["current_version"] == 1
@@ -129,6 +148,32 @@ def test_definitions_dry_run_reports_moves_without_saving(dbconn, monkeypatch, t
                                         "proposed": round(11 / cells, 3)}
     assert len(calls) == 4  # every brief scored under both documents
     assert defsmod.load(dbconn).version == 1  # the proposed document is never saved
+
+
+def test_definitions_dry_run_scores_a_repeated_brief_once_per_occurrence(dbconn, monkeypatch, tmp_path):
+    """The caller's list is walked as given: a path named twice is scored twice under each
+    document, moves twice and counts twice in the rate, as before the scoring moved to the act
+    (7.10d review, a7: a name-to-text map scored it once)."""
+    _router_registry(monkeypatch)
+    alpha = tmp_path / "alpha.md"
+    alpha.write_text("alpha: fix the parser\n")
+    calls = []
+
+    async def fake(client, url, model, text, defs, **kw):
+        proposed = defs.document["complexity"]["instruction"].startswith("PROPOSED")
+        values = {"language": "python", "complexity": 3 if proposed else 2}
+        calls.append(proposed)
+        undetermined = {d for d in defsmod.DIMENSIONS if d not in values}
+        return decision.BriefScores(values, {d: 0.9 for d in values}, undetermined, False, {},
+                                    defs.version)
+
+    monkeypatch.setattr(routing, "score", fake)
+    out = asyncio.run(router.definitions(action="set", document=_proposed(), dry_run=True,
+                                         briefs=[str(alpha), str(alpha)], cwd=str(tmp_path)))
+    assert len(calls) == 4
+    assert out["moved"] == [{"brief": str(alpha), "dimension": "complexity", "from": 2, "to": 3}] * 2
+    cells = 2 * len(defsmod.DIMENSIONS)
+    assert out["undetermined_rate"]["current"] == round(2 * (len(defsmod.DIMENSIONS) - 2) / cells, 3)
 
 
 def test_definitions_dry_run_without_briefs_is_no_briefs(dbconn, monkeypatch):
@@ -151,7 +196,7 @@ def test_preflight_scores_echoes_priority_and_decides(dbconn, monkeypatch):
         return decision.BriefScores(values, {d: 0.9 for d in values}, undetermined, False, {},
                                     defs.version)
 
-    monkeypatch.setattr(router, "score", fake)
+    monkeypatch.setattr(routing, "score", fake)  # the scoring moved to the act (7.10d)
     out = asyncio.run(router.preflight(task="fix the parser", priority="background"))
     # router 12 (pin moved): the phase-1 score keys stay as they were, and the decision dispatch
     # would take now rides beside them; with no real endpoint there is no row to choose
@@ -194,26 +239,56 @@ def _overwrite_config(text: str) -> None:
     Path(os.environ["LOCALAGENTS_CONFIG"]).write_text(text)
 
 
-def test_config_parse_error_is_config_error(dbconn):
-    """A models.yaml the parser chokes on is operator input: the tools answer, not raise."""
+def test_config_parse_error_is_config_error(dbconn, tmp_path):
+    """A models.yaml the parser chokes on is operator input: the tools answer, not raise.
+    (7.10d moved this pin: the dry run's brief is now READ first, so the brief must be a
+    readable file for the config refusal to be what the single failure answers — the flip
+    itself is pinned by the two ``brief_unresolved wins`` tests below, spec "Deliberate
+    changes" item 5.)"""
+    (tmp_path / "alpha.md").write_text("alpha: fix the parser\n")
     _overwrite_config("endpoints: {auto: unclosed\n")
     out = asyncio.run(router.preflight(task="fix the parser"))
     assert out["error"] == "config_error"
     assert out["message"].startswith("ParserError")
     out = asyncio.run(router.definitions(action="set", document=_proposed(), dry_run=True,
-                                         briefs=["alpha.md"]))
+                                         briefs=["alpha.md"], cwd=str(tmp_path)))
     assert out["error"] == "config_error"
 
 
-def test_config_shape_error_is_config_error(dbconn):
-    """Not a mapping where a mapping is expected: the same answer, whatever Python raises."""
+def test_config_shape_error_is_config_error(dbconn, tmp_path):
+    """Not a mapping where a mapping is expected: the same answer, whatever Python raises.
+    (7.10d moved this pin the same way as the parse-error test above.)"""
+    (tmp_path / "alpha.md").write_text("alpha: fix the parser\n")
     _overwrite_config("endpoints:\n  - one\n  - two\n")
     out = asyncio.run(router.preflight(task="fix the parser"))
     assert out["error"] == "config_error"
     assert out["message"].startswith("TypeError")
     out = asyncio.run(router.definitions(action="set", document=_proposed(), dry_run=True,
-                                         briefs=["alpha.md"]))
+                                         briefs=["alpha.md"], cwd=str(tmp_path)))
     assert out["error"] == "config_error"
+
+
+def test_definitions_dry_run_unreadable_brief_answers_brief_unresolved(dbconn, monkeypatch, tmp_path):
+    """7.10d, spec "Deliberate changes" item 5: the tool reads the caller's files FIRST, so a
+    caller with BOTH an unreadable brief AND no router entry in the config answers
+    ``brief_unresolved``, where today (config check first) it answered ``no_router_entry``."""
+    _routerless_registry(monkeypatch)
+    gone = tmp_path / "gone.md"
+    out = asyncio.run(router.definitions(action="set", document=_proposed(), dry_run=True,
+                                         briefs=[str(gone)], cwd=str(tmp_path)))
+    assert out["error"] == "brief_unresolved"
+    assert out["path"] == str(gone)
+
+
+def test_preflight_unreadable_brief_answers_brief_unresolved(dbconn, monkeypatch, tmp_path):
+    """7.10d, spec "Deliberate changes" item 5: the same flip for ``preflight`` — the pointer
+    read precedes the act's config and router-entry checks, so both failures together answer
+    ``brief_unresolved`` where today they answered ``no_router_entry``."""
+    _routerless_registry(monkeypatch)
+    gone = tmp_path / "gone.md"
+    out = asyncio.run(router.preflight(task=f"cat {gone} and follow it", cwd=str(tmp_path)))
+    assert out["error"] == "brief_unresolved"
+    assert out["path"] == str(gone)
 
 
 def test_preflight_d3_down_is_model_unavailable(dbconn, monkeypatch):
@@ -222,7 +297,7 @@ def test_preflight_d3_down_is_model_unavailable(dbconn, monkeypatch):
     def down(request):
         raise httpx.ConnectError("connection refused", request=request)
 
-    monkeypatch.setattr(router, "_client",
+    monkeypatch.setattr(routing, "_client",  # the d3 client seam moved to the act (7.10d)
                         lambda: httpx.AsyncClient(transport=httpx.MockTransport(down)))
     out = asyncio.run(router.preflight(task="fix the parser"))
     assert out["error"] == "model_unavailable"
@@ -420,7 +495,7 @@ def _fake_score(monkeypatch, values):
         return decision.BriefScores(dict(values), {d: 0.9 for d in values}, undetermined, False,
                                     {}, defs.version)
 
-    monkeypatch.setattr(router, "score", fake)
+    monkeypatch.setattr(routing, "score", fake)  # the scoring moved to the act (7.10d)
 
 
 def test_preflight_returns_chosen_endpoint_and_served_id(dbconn, monkeypatch):
@@ -459,7 +534,7 @@ def test_explain_returns_the_ticket_and_routed_by(monkeypatch):
     from localagents.router import dispatch
 
     store = jobs.JobStore()
-    monkeypatch.setattr(router, "_db", lambda: store.conn)
+    monkeypatch.setattr(boot, "store", store)  # the explain act reads the hub's store (7.10d)
     reg, _facts = _fleet_registry(monkeypatch)
     monkeypatch.setattr(dispatch, "score", lambda *a, **kw: _score_now({"software_dev": 2}))
     _row(store.conn, "second", "model-b", _STRONG)
@@ -500,7 +575,7 @@ def test_queue_lists_waiting_and_running_and_drops(monkeypatch):
     from localagents.router import dispatch
 
     store = jobs.JobStore()
-    monkeypatch.setattr(router, "_db", lambda: store.conn)
+    monkeypatch.setattr(boot, "store", store)  # the queue acts read the hub's store (7.10d)
     _fleet_registry(monkeypatch)
 
     def named(task, forced=False):

@@ -858,6 +858,103 @@ class Hub:
         from . import run as _run
         _run.close_act(self._store_of(), job_id, ending)
 
+    # ----- the router's tools (story 7.10d) -----
+    #
+    # Six of the router's seven MCP tools keep their argument checks, their reads of the
+    # caller's files and their replies' wording, and call the acts below (spec design review
+    # 19, "The router's tools call acts (7.10d)"): the bodies are ``hub/routing.py``, moved
+    # from ``router/mcp.py`` as they were. The seventh tool, ``calibrate``, is 7.10e's.
+
+    @data_only
+    async def definitions_get(self) -> dict[str, Any]:
+        """The ``definitions`` tool's ``get`` branch: the newest version and document as plain
+        data, the stored document's failure as ``database_error``. The body is
+        ``routing.definitions_get``."""
+        from . import routing as _routing  # call time, like the other bodies
+        return await _routing.definitions_get(self._store_of())
+
+    @data_only
+    async def definitions_save(self, document: dict) -> dict[str, Any]:
+        """The ``definitions`` tool's ``set`` branch after the tool's own ``validate``: seed the
+        default if the store is fresh, append the proposed document, answer the saved version.
+        The body is ``routing.definitions_save``."""
+        from . import routing as _routing
+        return await _routing.definitions_save(self._store_of(), document)
+
+    @data_only
+    async def dry_run(self, document: dict, briefs: list[list[str]]) -> dict[str, Any]:
+        """The ``definitions`` tool's dry run after the tool's own ``validate``, briefs check
+        and reads of the caller's files: score every brief under the saved and the proposed
+        document, answer the moves and the undetermined rates. ``briefs`` is
+        ``[[name, text], ...]`` in the caller's order — the texts already read and pointer-resolved by the tool. The body
+        is ``routing.dry_run``."""
+        from . import routing as _routing
+        return await _routing.dry_run(self._store_of(), self._reg_of, document, briefs)
+
+    @data_only
+    async def preflight(self, request: dict[str, Any]) -> dict[str, Any]:
+        """What dispatch would decide for a brief right now, the tool's whole body after its
+        priority check and its pointer read: the config and router-entry checks, the
+        definitions load, the ``avoid_job`` lookup and its refusal, the scoring and
+        ``dispatch.decide``. ``request`` is ``{"text", "priority", "avoid_job"}``, the text
+        the tool resolved from the caller's file as data. The body is ``routing.preflight``."""
+        from . import routing as _routing
+        return await _routing.preflight(self._store_of(), self._reg_of, request)
+
+    @data_only
+    async def scorecard_view(self, request: dict[str, Any]) -> dict[str, Any]:
+        """The ``scorecard`` tool's one call: the rows, the pass when ``recompute``, the
+        per-row assembly. ``request`` carries ``{"endpoint", "recompute", "history",
+        "installed", "labels"}`` — the installed set's version and the recompute's probe
+        labels are facts of the tool's own probe-set file read and ride in it. The body is
+        ``routing.scorecard_view``."""
+        from . import routing as _routing
+        return await _routing.scorecard_view(self._store_of(), request)
+
+    @data_only
+    async def explain(self, job_id: str) -> dict[str, Any]:
+        """The ``explain`` tool's whole body: a job's row and routing ticket as data, with
+        the ``unknown_job``, ``no_ticket`` and ``database_error`` refusals the tool answered
+        before the move. The body is ``routing.explain``."""
+        from . import routing as _routing
+        return await _routing.explain(self._store_of(), job_id)
+
+    @data_only
+    async def queue_view(self, request: dict[str, Any]) -> dict[str, Any]:
+        """The ``queue`` tool's view branch: the config's real endpoints (the endpoint filter
+        and its ``unknown_endpoint`` refusal read the config, so they are the act's), each
+        one's sessions, running and queued facts. ``request`` is ``{"endpoint": <name or
+        None>}``. The body is ``routing.queue_view``."""
+        from . import routing as _routing
+        return await _routing.queue_view(self._store_of(), self._reg_of, request)
+
+    @data_only
+    async def drop(self, job_id: str) -> dict[str, Any]:
+        """The ``queue`` tool's ``drop`` branch: remove a stale or stuck queue entry by hand
+        (``queue_mod.drop``, the owner) and answer ``{"dropped", "job_id"}``. The body is
+        ``routing.drop``."""
+        from . import routing as _routing
+        return await _routing.drop(self._store_of(), job_id)
+
+    @data_only
+    async def job_brief(self, job_id: str) -> dict[str, Any]:
+        """What the ``verdict`` tool needs before it reads the job's pointer brief (7.10d,
+        design review 19): ``{"task", "cwd", "ticketed"}`` for a job in the store's database —
+        any server's job — and the ``verdict`` tool's own ``unknown_job`` for an id nowhere.
+        The body is ``routing.job_brief``."""
+        from . import routing as _routing
+        return await _routing.job_brief(self._store_of(), job_id)
+
+    @data_only
+    async def verdict(self, request: dict[str, Any]) -> dict[str, Any]:
+        """The ``verdict`` tool's body after its probe-set read and the ``job_brief``/pointer
+        steps: ``feedback.apply_verdict`` over the store and the config, with the brief the
+        tool resolved as ``{"text"}`` or ``{"error"}`` (or None for a ticketed job without a
+        correction). ``request`` is ``{"job_id", "accepted", "dimensions", "correction",
+        "brief", "set_version"}``. The body is ``routing.verdict``."""
+        from . import routing as _routing
+        return await _routing.verdict(self._store_of(), self._reg_of, request)
+
     # ----- calibration (story 7.10e build 1) -----
 
     @data_only

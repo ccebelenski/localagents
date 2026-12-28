@@ -23,7 +23,6 @@ from __future__ import annotations
 
 import fnmatch
 import json
-import os
 import re
 import time
 from typing import Any
@@ -35,7 +34,7 @@ from localagents.harnesses import tools as harness_tools
 from localagents.jobs import TERMINAL_STATUSES
 from localagents.registry import backend_kind
 from localagents.router import capacity, definitions, scorecard
-from localagents.router.decision import BriefUnresolved, DecisionUnavailable, resolve_brief, score
+from localagents.router.decision import DecisionUnavailable, score
 
 # the gate keys scorecard.observations reads (its _RATE_GROUPS); files_n and lint_detail ride beside
 GATES = ("tests", "stop_rule", "not_capped", "no_tmp", "files_within", "lint")
@@ -554,7 +553,8 @@ def _live_row_id(conn, endpoint_name, served_id) -> int | None:
 
 async def apply_verdict(conn, reg, job_id: str, accepted: bool, dimensions: dict | None = None,
                         correction: dict | None = None, *, client: httpx.AsyncClient | None = None,
-                        set_version: str | None = None) -> dict[str, Any]:
+                        set_version: str | None = None,
+                        brief: dict[str, Any] | None = None) -> dict[str, Any]:
     """The coordinator's verdict on a finished job (§9): one per job, a second replaces the
     first. ``dimensions`` is the per-axis accept (1) / reject (-1) / as-the-verdict (0) the
     caller asserts over the job-level verdict; an axis the ticket left undetermined (or never
@@ -566,7 +566,15 @@ async def apply_verdict(conn, reg, job_id: str, accepted: bool, dimensions: dict
     writes nothing. A job that never had a session (``started_at`` null: dropped, lost or
     cancelled while queued) takes no verdict, ``no_session`` (fix wave 3, D3): nothing ran, so
     there is no work to judge and no evidence about its row. Async: the d3 scoring is an HTTP
-    call."""
+    call.
+
+    ``brief`` (story 7.10d) is the job's pointer brief as the CALLER resolved it — the read of
+    the job's directory is the front's, and this side reads no file: ``{"text": ...}``, or
+    ``{"error": <the brief_unresolved dict>}``, or None (a ticketed job without a correction
+    needs none). Where the read used to happen here it keeps its answer: for a ticketless job
+    an ``{"error"}`` is the refusal it returned, and a ticketless job with no brief at all is
+    ``bad_argument``; in the correction branch an ``{"error"}`` (or no brief) falls back to the
+    task exactly as the unreadable read did."""
     job = conn.execute(
         "SELECT j.id, j.task, j.cwd, j.status, j.started_at, e.name AS endpoint_name, m.served_id"
         " FROM jobs j LEFT JOIN endpoints e ON e.id = j.endpoint_id"
@@ -600,7 +608,6 @@ async def apply_verdict(conn, reg, job_id: str, accepted: bool, dimensions: dict
     if problem:
         return _bad(problem)
 
-    brief: str | None = None
     new_scores: dict[str, Any] | None = None
     if ticket is None:
         ep = _router_entry(reg)
@@ -608,14 +615,19 @@ async def apply_verdict(conn, reg, job_id: str, accepted: bool, dimensions: dict
             return {"error": "no_router_entry",
                     "message": f"job {job_id} has no ticket, and scoring its brief at verdict"
                                " time needs a backend: router entry in models.yaml"}
-        try:
-            brief = resolve_brief(job["task"] or "", job["cwd"] or os.getcwd())
-        except BriefUnresolved as e:
-            return e.to_dict()
+        # 7.10d: the pointer read is the caller's now (it asked Hub.job_brief for the row's
+        # task and cwd and resolved the brief against them). An {"error"} brief is the refusal
+        # the read returned before the move; a ticketless job whose caller sent no brief at
+        # all is a bad_argument here, never a file read.
+        if brief is None:
+            return _bad(f"job {job_id} has no ticket: its brief must ride with the verdict,"
+                        " as {'text': ...} or {'error': ...}")
+        if "error" in brief:
+            return brief["error"]
         own = client is None
         http = client if client is not None else httpx.AsyncClient()
         try:
-            got = await score(http, ep.decision_url, ep.decision_model, brief, defs,
+            got = await score(http, ep.decision_url, ep.decision_model, brief["text"], defs,
                               timeout_s=ep.decision_timeout_s, max_tokens=ep.decision_max_tokens)
         except DecisionUnavailable as e:
             return e.to_dict()
@@ -647,16 +659,18 @@ async def apply_verdict(conn, reg, job_id: str, accepted: bool, dimensions: dict
             (job_id, 1 if accepted else 0,
              json.dumps(dimensions) if dimensions is not None else None, now))
         if correction is not None:
-            if brief is None:
-                try:
-                    brief = resolve_brief(job["task"] or "", job["cwd"] or os.getcwd())
-                except BriefUnresolved:
-                    brief = job["task"] or ""  # the pointer is the brief the record still has
+            # 7.10d: the text the caller resolved (it reads the pointer for any correction,
+            # ticketed jobs included); an unreadable pointer — or no brief at all — falls back
+            # to the task exactly as the unreadable read did before the move
+            if brief is None or "error" in brief:
+                logged = job["task"] or ""  # the pointer is the brief the record still has
+            else:
+                logged = brief["text"]
             conn.execute("DELETE FROM category_corrections WHERE job_id = ?", (job_id,))
             conn.execute(
                 "INSERT INTO category_corrections (job_id, brief, scored, corrected, defs_version,"
                 " at) VALUES (?, ?, ?, ?, ?, ?)",
-                (job_id, brief, current["scores"], json.dumps(correction),
+                (job_id, logged, current["scores"], json.dumps(correction),
                  current["defs_version"], now))
 
     try:

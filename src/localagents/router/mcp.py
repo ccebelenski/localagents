@@ -5,35 +5,31 @@ dry run), ``preflight`` (what dispatch would decide now, router 12), ``calibrate
 and the hand ``drop``). Nothing on this surface dispatches work.
 
 The router entry is the config's first ``backend: router`` endpoint; its ``decision_*`` fields are
-the d3 client's arguments. The database connection is opened once per process, lazily, the way
-``server.py`` holds its job store. Every failure is a dict, never a raised exception: the caller
-is a model reading the answer, not a stack trace."""
+the d3 client's arguments. Every failure is a dict, never a raised exception: the caller is a
+model reading the answer, not a stack trace.
+
+Story 7.10d (design review 19): six of the tools keep their argument checks, their reads of the
+caller's files and their replies' wording, and call acts of the process's hub
+(``boot.local()`); the bodies moved to ``hub/routing.py`` as they were. ``calibrate`` is 7.10e's
+and still holds this module's own database connection, opened once per process, lazily, the way
+``server.py`` holds its job store."""
 
 from __future__ import annotations
 
 import asyncio
-import json
 import os
 import sqlite3
 import sys
 from pathlib import Path
 from typing import Any
 
-import httpx
 from mcp.server.mcpserver import MCPServer
 
 from localagents import db
-from localagents.registry import Endpoint, Registry
+from localagents.hub import boot
+from localagents.registry import Registry
 from localagents.router import definitions as defsmod
-from localagents.router import dispatch, feedback
-from localagents.router import queue as queue_mod
-from localagents.router import scorecard as scorecard_mod
-from localagents.router.decision import (
-    BriefUnresolved,
-    DecisionUnavailable,
-    resolve_brief,
-    score,
-)
+from localagents.router.decision import BriefUnresolved, resolve_brief
 
 INSTRUCTIONS = (
     "Command and control for the localagents router: read and edit the dimension definitions "
@@ -54,35 +50,12 @@ _conn: sqlite3.Connection | None = None
 
 
 def _db() -> sqlite3.Connection:
-    """The shared database, opened once per process like the job store in server.py."""
+    """The shared database, opened once per process like the job store in server.py — the
+    calibrate tool's alone since 7.10d moved the other six tools' reads to the hub's acts."""
     global _conn
     if _conn is None:
         _conn = db.open_db()
     return _conn
-
-
-def _client() -> httpx.AsyncClient:
-    """The d3 client's transport; a seam so tests can hand back a MockTransport."""
-    return httpx.AsyncClient()
-
-
-def _router_entry() -> Endpoint | None:
-    """The config's first usable ``backend: router`` entry, or None. Any failure of
-    ``Registry.load`` rides out here (a config file is operator input); callers answer
-    config_error. An entry validate marked invalid is skipped: returning it would hand the
-    caller a None decision_url (I2: marked entries stay out of the way until fixed)."""
-    for ep in Registry.load().endpoints.values():
-        if ep.is_router and not ep.invalid:
-            return ep
-    return None
-
-
-def _no_router_entry() -> dict[str, Any]:
-    return {"error": "no_router_entry", "message": "add a backend: router entry to models.yaml"}
-
-
-def _database_error(e: Exception) -> dict[str, Any]:
-    return {"error": "database_error", "message": f"the database could not be read: {e}"}
 
 
 @mcp.tool()
@@ -105,50 +78,23 @@ async def definitions(
     """
     if action not in ("get", "set"):
         return {"error": "bad_argument", "message": "action must be 'get' or 'set'"}
+    hub = boot.local()
+    if action == "get":
+        return await hub.definitions_get()
     try:
-        if action == "get":
-            defs = defsmod.load(_db())
-            return {"version": defs.version, "document": defs.document}
         defsmod.validate(document)
-        if not dry_run:
-            defsmod.load(_db())  # seed the default first: a set over a fresh store appends v2
-            saved = defsmod.save(_db(), document)
-            return {"version": saved.version, "document": saved.document}
-    except json.JSONDecodeError as e:
-        # the stored document is not JSON: the database is broken, not the proposed edit
-        # (JSONDecodeError is a ValueError, so this arm must stay ahead of the next one)
-        return _database_error(e)
     except ValueError as e:
         # validate's own complaints about the document the caller passed in
         return {"error": "invalid_document", "message": str(e)}
-    except (sqlite3.Error, db.SchemaError) as e:
-        return _database_error(e)
+    if not dry_run:
+        return await hub.definitions_save(document)
     if not briefs:
         return {"error": "no_briefs", "message": "a dry run scores briefs; pass briefs=[paths]"}
-    return await _dry_run(document, briefs, cwd)
-
-
-async def _dry_run(document: dict, briefs: list[str], cwd: str | None) -> dict[str, Any]:
-    """Score every brief twice through the d3 server, once under the saved document and once
-    under the proposed one (which is not saved). A move is a dimension whose value or
-    determined-ness differs between the two scorings; undetermined axes count as the neutral
-    value None, matching §6. The undetermined rate counts cells over briefs x dimensions, so
-    the dry run says how often each document leaves an axis neutral. The two scorings pair
-    per brief, briefs in the caller's order, dimensions in DIMENSIONS order."""
-    try:
-        ep = _router_entry()
-    except Exception as e:  # a config file is operator input: any failure to read it is a config error
-        return {"error": "config_error", "message": f"{type(e).__name__}: {e}"}
-    if ep is None:
-        return _no_router_entry()
+    # the caller's files FIRST (7.10d, spec "Deliberate changes" item 5): every brief is read
+    # and pointer-resolved here — relative to `cwd` or this server's cwd — and the act gets the
+    # texts; the config and store checks follow inside it
     base = Path(cwd).expanduser() if cwd else Path(os.getcwd())
-    try:
-        current = defsmod.load(_db())
-    except (sqlite3.Error, db.SchemaError, json.JSONDecodeError) as e:
-        return _database_error(e)
-    proposed = defsmod.Definitions(current.version, document)
-
-    texts: dict[str, str] = {}
+    texts: list[list[str]] = []  # one [name, text] per entry of the caller's list, repeats kept
     for b in briefs:
         p = Path(b).expanduser()
         if not p.is_absolute():
@@ -163,45 +109,10 @@ async def _dry_run(document: dict, briefs: list[str], cwd: str | None) -> dict[s
             }
         try:
             # a brief file may itself hold a pointer brief; dispatch follows it (§4 step 1)
-            texts[b] = resolve_brief(raw, str(base))
+            texts.append([b, resolve_brief(raw, str(base))])
         except BriefUnresolved as e:
             return e.to_dict()
-
-    moved: list[dict[str, Any]] = []
-    und = {"current": 0, "proposed": 0}
-    client = _client()
-    try:
-        for b in briefs:
-            try:
-                under = {}
-                for tag, defs in (("current", current), ("proposed", proposed)):
-                    under[tag] = await score(
-                        client, ep.decision_url, ep.decision_model, texts[b], defs,
-                        timeout_s=ep.decision_timeout_s, max_tokens=ep.decision_max_tokens,
-                    )
-            except DecisionUnavailable as e:
-                return e.to_dict()
-            for name in defsmod.DIMENSIONS:
-                cur, prop = under["current"], under["proposed"]
-                frm = None if name in cur.undetermined else cur.values.get(name)
-                to = None if name in prop.undetermined else prop.values.get(name)
-                if name in cur.undetermined:
-                    und["current"] += 1
-                if name in prop.undetermined:
-                    und["proposed"] += 1
-                if frm != to:
-                    moved.append({"brief": b, "dimension": name, "from": frm, "to": to})
-    finally:
-        await client.aclose()
-    cells = len(briefs) * len(defsmod.DIMENSIONS)
-    return {
-        "current_version": current.version,
-        "moved": moved,
-        "undetermined_rate": {
-            "current": round(und["current"] / cells, 3),
-            "proposed": round(und["proposed"] / cells, 3),
-        },
-    }
+    return await hub.dry_run(document, texts)
 
 
 @mcp.tool()
@@ -225,50 +136,15 @@ async def preflight(
     if priority not in PRIORITIES:
         return {"error": "bad_argument",
                 "message": f"priority must be one of {', '.join(PRIORITIES)}"}
-    try:
-        reg = Registry.load()
-        ep = next((e for e in reg.endpoints.values() if e.is_router and not e.invalid), None)
-    except Exception as e:  # every config failure answers, never raises
-        return {"error": "config_error", "message": f"{type(e).__name__}: {e}"}
-    if ep is None:
-        return _no_router_entry()
+    # the caller's file FIRST (7.10d, spec "Deliberate changes" item 5): a pointer brief is
+    # read against `cwd` or this server's cwd before the hub is asked anything
     base = str(Path(cwd).expanduser() if cwd else Path(os.getcwd()))
     try:
         text = resolve_brief(task, base)
     except BriefUnresolved as e:
         return e.to_dict()
-    try:
-        defs = defsmod.load(_db())
-        avoided = dispatch.served_id_of(_db(), avoid_job) if avoid_job is not None else None
-    except (sqlite3.Error, db.SchemaError, json.JSONDecodeError) as e:
-        return _database_error(e)
-    if avoid_job is not None and avoided is None:
-        return {"error": "bad_argument",
-                "message": f"avoid_job names no job with a recorded model: '{avoid_job}'"}
-    client = _client()
-    try:
-        got = await score(client, ep.decision_url, ep.decision_model, text, defs,
-                          timeout_s=ep.decision_timeout_s, max_tokens=ep.decision_max_tokens)
-    except DecisionUnavailable as e:
-        return e.to_dict()
-    finally:
-        await client.aclose()
-    try:
-        view = await dispatch.decide(reg, _db(), ep, text, got, priority, avoid_served_id=avoided)
-    except (sqlite3.Error, db.SchemaError, json.JSONDecodeError) as e:
-        return _database_error(e)
-    chosen = view.decision.chosen
-    return {
-        "scores": got.values,
-        "confidences": got.confidences,
-        "undetermined": sorted(got.undetermined),
-        "truncated": got.truncated,
-        "defs_version": got.defs_version,
-        "priority": priority,
-        "decision": dispatch.decision_dict(view),
-        "chosen": ({"endpoint": chosen.row.endpoint_name, "served_id": chosen.row.served_id}
-                   if chosen is not None else None),
-    }
+    return await boot.local().preflight({"text": text, "priority": priority,
+                                         "avoid_job": avoid_job})
 
 
 # Calibration runs started in the background by this server process. The set keeps the tasks
@@ -394,44 +270,6 @@ async def calibrate(
             "lines": lines}
 
 
-def _cell_dict(cell) -> dict[str, Any]:
-    return {"dimension": cell.dimension, "language": cell.language,
-            "estimate": cell.estimate, "count": cell.count,
-            "probes_n": cell.probes_n, "jobs_n": cell.jobs_n, "thin": cell.thin,
-            "pass_id": cell.pass_id, "defs_version": cell.defs_version}
-
-
-def _latest_run(conn, row_id: int) -> dict[str, Any] | None:
-    """The row's newest run with its tally, so an operator (or a model) can follow a run
-    started by the calibrate tool without joining the result table. ``planned`` counts every
-    probe the tier carried, the ones planned-skipped before the run opened included; the
-    skipped tally counts both those and any probe skipped later."""
-    r = conn.execute(
-        "SELECT id, tier, status, plan, started, finished FROM calibration_runs"
-        " WHERE row_id = ? ORDER BY started DESC, rowid DESC LIMIT 1", (row_id,)).fetchone()
-    if r is None:
-        return None
-    doc = json.loads(r["plan"])
-    statuses = [x["status"] for x in conn.execute(
-        "SELECT status FROM calibration_results WHERE run_id = ?", (r["id"],))]
-    planned_skips = len(doc.get("skipped", []))
-    return {"id": r["id"], "tier": r["tier"], "status": r["status"],
-            "planned": len(doc.get("probes", [])) + planned_skips,
-            "pass": statuses.count("pass"), "fail": statuses.count("fail"),
-            "skipped": statuses.count("skipped") + planned_skips,
-            "unreliable": statuses.count("unreliable"),
-            "started": r["started"], "finished": r["finished"]}
-
-
-def _history(conn, row_id: int) -> list[dict[str, Any]]:
-    out = []
-    for p in conn.execute("SELECT id, at FROM scorecard_passes WHERE row_id = ?"
-                          " ORDER BY at, rowid", (row_id,)).fetchall():
-        out.append({"pass_id": p["id"], "at": p["at"],
-                    "cells": [_cell_dict(c) for c in scorecard_mod.cells(conn, row_id, p["id"])]})
-    return out
-
-
 @mcp.tool()
 async def scorecard(
     endpoint: str | None = None,
@@ -449,40 +287,17 @@ async def scorecard(
     """
     from localagents.router import calibrate as calibrate_mod
 
+    # the probe set is the caller's file: it stays with the tool, and the two facts the act
+    # needs from it ride in the request (7.10d)
     try:
         installed_set = calibrate_mod.load_set()
     except Exception as e:  # a malformed manifest is operator input; answer, never raise
         return {"error": "probe_set_error", "message": f"{type(e).__name__}: {e}"}
-    try:
-        conn = _db()
-        installed = installed_set.version
-        labels = installed_set.labels() if recompute else None
-        live = scorecard_mod.rows(conn)
-        if endpoint is not None:
-            live = [row for row in live if row.endpoint_name == endpoint]
-        if recompute:
-            for row in live:
-                scorecard_mod.run_pass(conn, row.id, probes=labels)
-        out = []
-        for row in live:
-            item = {
-                "endpoint_name": row.endpoint_name,
-                "served_id": row.served_id,
-                "archived": bool(row.archived),
-                "set_version": row.set_version,
-                "speed_factor": row.speed_factor,
-                "core_complete": scorecard_mod.core_complete(conn, row.id),
-                "notices": scorecard_mod.notices(conn, row.id, installed),
-                "facts": row.facts,
-                "latest_run": _latest_run(conn, row.id),
-                "cells": [_cell_dict(c) for c in scorecard_mod.cells(conn, row.id)],
-            }
-            if history:
-                item["history"] = _history(conn, row.id)
-            out.append(item)
-        return {"rows": out}
-    except (sqlite3.Error, db.SchemaError) as e:
-        return _database_error(e)
+    return await boot.local().scorecard_view({
+        "endpoint": endpoint, "recompute": recompute, "history": history,
+        "installed": installed_set.version,
+        "labels": installed_set.labels() if recompute else None,
+    })
 
 
 @mcp.tool()
@@ -507,21 +322,26 @@ async def verdict(
     from localagents.router import calibrate as calibrate_mod
 
     try:
-        reg = Registry.load()
-    except Exception as e:  # a config file is operator input; every failure answers
-        return {"error": "config_error", "message": f"{type(e).__name__}: {e}"}
-    try:
         set_version = calibrate_mod.load_set().version
     except Exception:  # noqa: BLE001 -- a malformed manifest only silences the set-upgrade notice
         set_version = None
-    client = _client()
-    try:
-        return await feedback.apply_verdict(_db(), reg, job_id, accepted, dimensions, correction,
-                                            client=client, set_version=set_version)
-    except (sqlite3.Error, db.SchemaError, json.JSONDecodeError) as e:
-        return _database_error(e)
-    finally:
-        await client.aclose()
+    hub = boot.local()
+    # 7.10d: the pointer read is the caller's. job_brief answers whether the job has a ticket,
+    # and the tool reads the brief when the job has none OR the verdict carries a correction —
+    # the two branches that resolved it in apply_verdict before the move — and sends the text
+    # or the refusal as data; the act reads no file.
+    jb = await hub.job_brief(job_id)
+    if "error" in jb:
+        return jb  # unknown_job: the dict this tool answered for one before the move
+    brief = None
+    if not jb["ticketed"] or correction is not None:
+        try:
+            brief = {"text": resolve_brief(jb["task"] or "", jb["cwd"] or os.getcwd())}
+        except BriefUnresolved as e:
+            brief = {"error": e.to_dict()}
+    return await hub.verdict({"job_id": job_id, "accepted": accepted,
+                              "dimensions": dimensions, "correction": correction,
+                              "brief": brief, "set_version": set_version})
 
 
 @mcp.tool()
@@ -532,27 +352,7 @@ async def explain(job_id: str) -> dict[str, Any]:
     were used, the admission, and the truncated/resumed/stalled/row_down marks; with the
     record's real endpoint, model and `routed_by`. A job named directly has no ticket (until a
     verdict scores it) and answers `no_ticket`."""
-    try:
-        conn = _db()
-        row = conn.execute(
-            "SELECT j.id, j.status, j.error, j.routed_by, e.name AS endpoint, e.base_url,"
-            " m.served_id FROM jobs j LEFT JOIN endpoints e ON e.id = j.endpoint_id"
-            " LEFT JOIN models m ON m.id = j.model_id WHERE j.id = ?", (job_id,)).fetchone()
-        if row is None:
-            return {"error": "unknown_job", "message": f"unknown job '{job_id}'"}
-        ticket = dispatch.read_ticket(conn, job_id)
-    except (sqlite3.Error, db.SchemaError) as e:
-        return _database_error(e)
-    if ticket is None:
-        return {"error": "no_ticket",
-                "message": f"job {job_id} was named directly: no routing decision was made"}
-    try:
-        routed_by = json.loads(row["routed_by"]) if row["routed_by"] is not None else None
-    except (TypeError, ValueError):
-        routed_by = None
-    return {"job_id": job_id, "status": row["status"], "error": row["error"],
-            "model": row["served_id"], "endpoint": row["endpoint"], "base_url": row["base_url"],
-            "routed_by": routed_by, "ticket": ticket}
+    return await boot.local().explain(job_id)
 
 
 @mcp.tool()
@@ -562,25 +362,10 @@ async def queue(endpoint: str | None = None, drop: str | None = None) -> dict[st
     order with positions and expected waits, and the live probe. `drop` (a job id) removes a
     stale or stuck entry by hand instead: a still-queued job becomes `dropped` ("dropped by the
     queue tool"); a running session keeps its status and stops being counted."""
-    try:
-        conn = _db()
-        if drop is not None:
-            return {"dropped": queue_mod.drop(conn, drop), "job_id": drop}
-    except (sqlite3.Error, db.SchemaError) as e:
-        return _database_error(e)
-    try:
-        reg = Registry.load()
-    except Exception as e:  # a config file is operator input; every failure answers
-        return {"error": "config_error", "message": f"{type(e).__name__}: {e}"}
-    eps = [e for e in reg.endpoints.values() if not e.is_router]
-    if endpoint is not None:
-        eps = [e for e in eps if e.name == endpoint]
-        if not eps:
-            return {"error": "unknown_endpoint", "message": f"no real endpoint named {endpoint!r}"}
-    try:
-        return {"endpoints": [await dispatch.queue_view(reg, conn, e) for e in eps]}
-    except (sqlite3.Error, db.SchemaError) as e:
-        return _database_error(e)
+    hub = boot.local()
+    if drop is not None:  # the drop-first order of before the move: a drop never reads the config
+        return await hub.drop(drop)
+    return await hub.queue_view({"endpoint": endpoint})
 
 
 def main(argv: list[str] | None = None) -> None:

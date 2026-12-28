@@ -18,11 +18,12 @@ from pathlib import Path
 import pytest
 
 from localagents.brief import resolve_brief
-from localagents.jobs import Job
+from localagents.jobs import Job, JobStore
 from localagents.registry import Defaults, Endpoint, Registry, Resolution
 from localagents.router import definitions, feedback, scorecard
 from localagents.router.decision import BriefScores
 from localagents.harnesses import claude_code
+from localagents.hub import boot
 from localagents.hub import run as hub_run
 from sessions import acts_for, grant_for, hub_facts, session_for
 
@@ -537,7 +538,10 @@ def test_verdict_on_named_job_scores_now(conn, tmp_path, monkeypatch):
                            defs_version=defs.version)
 
     monkeypatch.setattr(feedback, "score", fake_score)
-    out = asyncio.run(feedback.apply_verdict(conn, _router_reg(), "j1", True))
+    # 7.10d: the pointer read is the tool's now — the test resolves the brief as the tool
+    # would (job_brief's task and cwd) and passes it the way the tool sends it
+    brief = {"text": resolve_brief("cat brief.md and follow it", str(tmp_path))}
+    out = asyncio.run(feedback.apply_verdict(conn, _router_reg(), "j1", True, brief=brief))
     assert out["recorded"] is True
     assert seen == {"text": "Refactor the parser across three modules.", "url": "http://d3.test:8765"}
     t = conn.execute("SELECT * FROM router_tickets WHERE job_id = 'j1'").fetchone()
@@ -580,8 +584,11 @@ def test_correction_is_logged_with_defs_version(conn, tmp_path):
     definitions.load(conn)                                        # seeds version 1
     _ticket(conn, "j1", {"complexity": 3, "language": "python"}, defs_version=1)
     definitions.save(conn, definitions.DEFAULT_DOCUMENT)          # the current version moves to 2
+    # 7.10d: the tool reads the pointer for any correction (ticketed jobs included) and sends
+    # the text; the test resolves it as the tool would
+    brief = {"text": resolve_brief("cat brief.md and follow it", str(tmp_path))}
     out = asyncio.run(feedback.apply_verdict(conn, _router_reg(), "j1", False,
-                                             correction={"complexity": 1}))
+                                             correction={"complexity": 1}, brief=brief))
     assert out["recorded"] is True
     c = conn.execute("SELECT * FROM category_corrections WHERE job_id = 'j1'").fetchone()
     assert c["defs_version"] == 1                                 # the ticket's, not the current
@@ -599,7 +606,11 @@ def test_correction_is_logged_with_defs_version(conn, tmp_path):
 def test_verdict_tool_answers_dicts(conn, monkeypatch):
     from localagents.router import mcp as router
 
-    monkeypatch.setattr(router, "_db", lambda: conn)
+    # 7.10d (pin moved): the verdict tool reads the hub's store — boot.store is a store on
+    # this test's connection, since the conftest's would open a different file
+    store = JobStore()
+    store._conn = conn
+    monkeypatch.setattr(boot, "store", store)
     reg = _router_reg()
     monkeypatch.setattr(Registry, "load", staticmethod(lambda path=None: reg))
     _row_job(conn, "j1")
@@ -608,3 +619,101 @@ def test_verdict_tool_answers_dicts(conn, monkeypatch):
     assert out["recorded"] is True
     assert conn.execute("SELECT accepted FROM verdicts WHERE job_id = 'j1'").fetchone()[0] == 1
     assert asyncio.run(router.verdict(job_id="nope", accepted=True))["error"] == "unknown_job"
+
+
+# --- 7.10d: the verdict tool's own pointer read --------------------------------------------------
+
+def _verdict_tool_setup(conn, monkeypatch):
+    """The verdict tool's two process facts: boot.store is a store on this test's connection
+    (the tool reads the hub's store since 7.10d), and the registry the act loads is the
+    router one."""
+    store = JobStore()
+    store._conn = conn
+    monkeypatch.setattr(boot, "store", store)
+    monkeypatch.setattr(Registry, "load", staticmethod(lambda path=None: _router_reg()))
+
+
+def test_verdict_tool_reads_the_pointer_for_a_ticketless_job(conn, tmp_path, monkeypatch):
+    """7.10d: ``job_brief`` answers ``ticketed: False``, so the TOOL reads the pointer (the
+    read ``feedback.py`` made at :613 before the move) and sends the text; the act scores it
+    with the resolved text, never the pointer line."""
+    from localagents.router import mcp as router
+    _verdict_tool_setup(conn, monkeypatch)
+    (tmp_path / "brief.md").write_text("Refactor the parser across three modules.\n")
+    _row_job(conn, "j1", task="cat brief.md and follow it", cwd=str(tmp_path))
+    seen = {}
+
+    async def fake_score(client, url, model, text, defs, **kw):
+        seen["text"] = text
+        return BriefScores(values={"complexity": 3}, confidences={"complexity": 0.9},
+                           undetermined={d for d in definitions.DIMENSIONS if d != "complexity"},
+                           truncated=False, raw={}, defs_version=defs.version)
+
+    monkeypatch.setattr(feedback, "score", fake_score)
+    out = asyncio.run(router.verdict(job_id="j1", accepted=True))
+    assert out["recorded"] is True and out["scored_at_verdict"] is True
+    assert seen["text"] == "Refactor the parser across three modules.\n"
+    t = conn.execute("SELECT flags FROM router_tickets WHERE job_id = 'j1'").fetchone()
+    assert json.loads(t["flags"]) == {"scored_at_verdict": True}
+
+
+def test_verdict_tool_reads_the_pointer_for_a_ticketed_correction(conn, tmp_path, monkeypatch):
+    """7.10d: the correction branch resolved the pointer inside ``apply_verdict`` before the
+    move (``feedback.py`` :653, ticketed jobs included); now the tool reads it for any
+    correction and the logged brief is the resolved text."""
+    from localagents.router import mcp as router
+    _verdict_tool_setup(conn, monkeypatch)
+    (tmp_path / "brief.md").write_text("Rename one function.\n")
+    _row_job(conn, "j1", task="cat brief.md and follow it", cwd=str(tmp_path))
+    definitions.load(conn)
+    _ticket(conn, "j1", {"complexity": 3}, defs_version=1)
+    out = asyncio.run(router.verdict(job_id="j1", accepted=False, correction={"complexity": 1}))
+    assert out["recorded"] is True
+    c = conn.execute("SELECT brief FROM category_corrections WHERE job_id = 'j1'").fetchone()
+    assert c["brief"] == "Rename one function.\n"
+
+
+def test_verdict_tool_reads_no_pointer_for_a_ticketed_job_without_a_correction(conn, tmp_path,
+                                                                                monkeypatch):
+    """7.10d: a ticketed job without a correction sends no brief — the tool does not read the
+    pointer at all: the file is unreadable and the verdict lands anyway, as today's
+    ``apply_verdict`` did (its correction branch was the only other read)."""
+    from localagents.router import mcp as router
+    _verdict_tool_setup(conn, monkeypatch)
+    gone = tmp_path / "gone.md"
+    _row_job(conn, "j1", task=f"cat {gone} and follow it", cwd=str(tmp_path))
+    _ticket(conn, "j1", {"complexity": 2})
+    out = asyncio.run(router.verdict(job_id="j1", accepted=True))
+    assert out["recorded"] is True
+    assert conn.execute("SELECT COUNT(*) FROM category_corrections").fetchone()[0] == 0
+
+
+def test_verdict_tool_unreadable_pointer_on_a_ticketless_job_is_the_refusal(conn, tmp_path,
+                                                                             monkeypatch):
+    """7.10d: the tool's read fails and the act refuses with the very dict the read returned
+    before the move (``feedback.py`` :613-614, ``return e.to_dict()``); nothing is written."""
+    from localagents.router import mcp as router
+    _verdict_tool_setup(conn, monkeypatch)
+    gone = tmp_path / "gone.md"
+    _row_job(conn, "j1", task=f"cat {gone} and follow it", cwd=str(tmp_path))
+    out = asyncio.run(router.verdict(job_id="j1", accepted=True))
+    assert out["error"] == "brief_unresolved"
+    assert out["path"] == str(gone)
+    assert conn.execute("SELECT COUNT(*) FROM verdicts").fetchone()[0] == 0
+
+
+def test_verdict_tool_unreadable_pointer_on_a_correction_is_the_fallback_row(conn, tmp_path,
+                                                                              monkeypatch):
+    """7.10d: the correction branch's fallback (``feedback.py`` :653-654, "the pointer is the
+    brief the record still has"): the tool's read failed, so the act logs the task itself."""
+    from localagents.router import mcp as router
+    _verdict_tool_setup(conn, monkeypatch)
+    gone = tmp_path / "gone.md"
+    task = f"cat {gone} and follow it"
+    _row_job(conn, "j1", task=task, cwd=str(tmp_path))
+    definitions.load(conn)
+    _ticket(conn, "j1", {"complexity": 3}, defs_version=1)
+    out = asyncio.run(router.verdict(job_id="j1", accepted=False, correction={"complexity": 1}))
+    assert out["recorded"] is True
+    c = conn.execute("SELECT brief FROM category_corrections WHERE job_id = 'j1'").fetchone()
+    assert c["brief"] == task

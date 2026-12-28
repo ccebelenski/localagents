@@ -1470,7 +1470,11 @@ def test_scorecard_tool_lists_rows_cells_and_notices(conn, monkeypatch):
                  (json.dumps({"default_thinking": "on"}), row.id))
     s = calibrate.load_set(SET_PATH)
     monkeypatch.setattr(calibrate, "load_set", lambda path=None: s)
-    monkeypatch.setattr(router, "_db", lambda: conn)
+    # the scorecard tool reads the hub's store (7.10d): boot.store is a store on this test's
+    # connection, so the act sees the rows written through ``conn``
+    store = jobs.JobStore()
+    store._conn = conn
+    monkeypatch.setattr(boot, "store", store)
     scorecard.run_pass(conn, row.id, probes=s.labels())
     out = asyncio.run(router.scorecard(history=True))
     assert len(out["rows"]) == 1
