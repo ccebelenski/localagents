@@ -546,7 +546,9 @@ against the lines it cites and changes or sharpens the tables above.
       terminal row before the finish step. The done event is not set when the transcript
       row, the transcript file and stderr all fail together. A database locked past the
       busy timeout during the last write leaves the row `running`, with no retry. The first
-      three were closed by 7.9c (a0ae617); the fourth needs a decision on retrying. Left
+      three were closed by 7.9c (a0ae617), the fourth by 7.9d (f870e57): the hub's tick
+      retries a settled job's failed row write six times, then one line says to restart.
+      The transcript row is not retried; the file is still there and readers say so. Left
       by 7.9c's review: a transcript line holding a lone surrogate still fails its job (the
       file is written strictly), and two statements still raise on such text without
       stranding a row (a tool call's id, a request row's overflow text).
@@ -570,7 +572,7 @@ against the lines it cites and changes or sharpens the tables above.
       table of tasks, the acts object and `JobRefused` move from `server.py` to `launch.py`,
       because three fronts launch jobs: the server, calibration and the smoke. `start_job`
       answers the submit reply's id and `_queue_then_run` takes the id. `Hub.live` is
-      deleted. The beat loop moves there too as `launch.keep_alive(hub)`: every process that
+      deleted. The beat loop moves there too as `launch.keep_alive()`: every process that
       opens a session has to beat it, and today the calibration command borrows the
       server's private starter.
     - *Calibration and the router's tools keep working through 7.10a.* They are hub side
