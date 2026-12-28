@@ -2,6 +2,41 @@
 
 Resume note for the next session. Rewritten at every session close; history is in git.
 
+**2026-12-28: Epic 7, the hub boundary, is closed (Step 1 of the hub split).** Main at the
+commit this note rides on, suite 2083 passed, 1 skipped, nothing pushed; schema 14, unchanged.
+The operator's go was for Step 1 only ("After that we can step back and consider step 2
+again"): **the next thing is that conversation, and no Step 2 work starts without a go.**
+
+What exists now: `localagents.hub.core.Hub`, 40 acts that take and return plain data, is the
+one way the job side reaches the store, the config, the queue and router and the endpoints.
+The job side is `server.py`, `router/mcp.py`, `calibrate.py` (moved out of `router/`),
+`status.py`, `launch.py` (starting a job from any front), `runner.py`, `harnesses/`,
+`clients/`, and the shared modules `brief.py`, `tree.py`, `shared.py`, `probeset.py`.
+`hub/boot.py` builds the hub for the process. `tests/test_hub_boundary.py` enforces the
+boundary three ways (import scan with an empty exception list, a fresh interpreter per
+job-side file, every act's data through JSON for the whole suite). The monitor, the d3 server
+and `localagents check` are hub side and read the store directly. CONTRIBUTING.md has the
+short version; the design is `docs/superpowers/specs/2026-12-26-hub-boundary-design.md`, whose
+section "As built, and what Step 2 inherits" lists what one process still hides (the grant's
+log directory and relay port are the hub's own; a second `open_session` in one process does
+not clear a stopped row; two commands never close their session; the transcript row is not
+retried; long-held calls). Its "Deliberate changes" lists the seven reply and behaviour
+changes made on purpose. The story table with every build and review job is in
+`docs/EPICS.md` under Epic 7; the retrospective is
+`docs/retros/2026-12-28-hub-boundary.md`. Review records and probes are in the main tree's
+untracked `t/` (`REVIEW-7.*.md`, `review7*/`).
+
+Live checks on the last day, each against a scratch database: `localagents smoke` on one
+endpoint (every line ok, after 7.10f and again after 7.11) and `localagents calibrate
+<endpoint> --estimate` (exit 0; a session row, the lookup rows and the scorecard row, no run).
+A full calibration run through the new path has not been run live. The running MCP servers
+and the monitor carry the package they started with until reconnected.
+
+Open and small, none blocking: explicit pytest file arguments that put a `tests/` root file
+between two `tests/router/` files lose the router conftest's fixtures (the bare suite never
+hits it); `run_agent`'s description advertises effort `medium`; `Registry.save` does not
+fsync; the lenient and strict pid readings differ on another user's pid.
+
 **2026-12-21: `backend: detect`.** Coordinator-built on the operator's go ("I switch ai2 around
 between a few different backends and editing the models.yaml file just seems unnecessary busy
 work"); it replaces the 2026-10-16 position that the kind is never detected, as an opt-in: an
