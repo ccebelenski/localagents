@@ -733,6 +733,15 @@ this section:
 6. `verdict`, asked about a job the store does not hold while the config cannot be loaded,
    answers `unknown_job`, where it answered `config_error`: the tool asks `job_brief` about
    the job before the act that loads the config (7.10d, as built).
+7. Calibration through the hub (7.10e build 2): a refused calibration command or tool call
+   has opened a session first, so it has swept lost jobs and left a server row; an
+   estimate-only run starts no relay; a probe's job at its cap is held until it settles (the
+   hub's `wait` in its `job` form); a run refused for `no_probes` leaves no lookup rows; the
+   command's refusal of an unknown or router endpoint prints the runner's line
+   (`unknown_endpoint: ...`) and its config failure line carries the exception's type name;
+   the tool, asked with a broken config while a run is open, answers `run_in_progress`; the
+   manifest is loaded before the endpoint is checked, so a broken manifest beside an unknown
+   endpoint raises where it was refused.
 
 ## The boundary test
 
