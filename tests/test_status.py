@@ -9,7 +9,7 @@ import sys
 import time
 from pathlib import Path
 
-from localagents import db, jobs, status
+from localagents import db, jobs, shared, status
 
 MODEL = "unsloth/Qwen3.8-Flash-Next-GGUF:UD-IQ4_XS"
 
@@ -186,6 +186,19 @@ def test_render_swallows_a_pid_error_too(monkeypatch, tmp_path):
 
     monkeypatch.setattr(status, "collect", overflow)
     assert status.render() == ""
+
+
+def test_render_swallows_a_type_error_too(monkeypatch):
+    """7.10c: a TypeError over a corrupt value escaped the old five-type list and printed a
+    traceback; the handler's rule is render's docstring — it must never print a traceback —
+    so it catches everything now. render_lines keeps the same promise as []."""
+
+    def type_error(now=None, conn=None):
+        raise TypeError("str expected, not int")  # what a corrupt row's value raises downstream
+
+    monkeypatch.setattr(status, "collect", type_error)
+    assert status.render() == ""
+    assert status.render_lines() == []
 
 
 def test_other_sessions_jobs_fold_into_a_count(monkeypatch, tmp_path):
@@ -523,9 +536,10 @@ def test_my_owner_walks_to_a_claude_process_or_none():
 
 
 def test_my_owner_is_the_dbs_shared_walk(monkeypatch):
-    """Story 1.9 item 9: my_owner is db.session_pid with no argument — the row and the line
-    finally compute the same thing, by construction."""
-    monkeypatch.setattr(db, "session_pid", lambda start_pid=None: 9999)
+    """Story 1.9 item 9: my_owner is the one session-pid walk with no argument — the row and
+    the line finally compute the same thing, by construction. Since 7.10c the walk is
+    shared.session_pid (db re-exports the same function), so that is where the fake goes."""
+    monkeypatch.setattr(shared, "session_pid", lambda start_pid=None: 9999)
     assert status.my_owner() == 9999
 
 

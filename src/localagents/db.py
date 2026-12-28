@@ -40,6 +40,11 @@ from typing import Any, Callable, Iterator
 
 from .paths import state_dir  # re-exported: db.state_dir is the long-standing name (7.8a moved it to paths)
 
+# the walk to the session pid: moved to shared.py by story 7.10c (the status line walks it
+# without the store). Imported, not re-derived: the same object, so every db.session_pid
+# reader — jobs's owner write, the seed's, the tests' — reads what it always read.
+from .shared import session_pid  # noqa: F401 -- re-exported: callers still name it on db (7.10c)
+
 BUSY_TIMEOUT_MS = 5000
 
 
@@ -907,54 +912,6 @@ def pid_alive(pid: int, strict: bool = False) -> bool:
     except (OverflowError, ValueError, TypeError):
         return False
     return True
-
-
-def _is_claude(pid: int, comm: str) -> bool:
-    """Is ``pid`` the Claude Code session? The native binary's ``comm`` is ``claude``; an
-    npm-installed one runs as ``node`` with the npm shim's entry (``.../bin/claude``) as an
-    argument, so its ``cmdline`` is what names it. Modern node names its main thread in
-    ``comm`` — ``node-MainThread`` on node 26 — so the comm test accepts ``node`` and
-    ``node-…`` alike (review of 1.9a, row 2). Only argv[0] and argv[1] are compared with
-    ``claude``: the interpreter slot and the script slot, where npm's shim lands. A
-    ``claude`` further along is an argument to some other program (``node something.js
-    --name claude``), not this process being the session. A cmdline that cannot be read is
-    not the session and the walk goes on (story 1.9a row 5)."""
-    if comm == "claude":
-        return True
-    if not (comm == "node" or comm.startswith("node-")):
-        return False
-    try:
-        with open(f"/proc/{pid}/cmdline") as f:
-            args = f.read().split("\0")
-    except OSError:
-        return False
-    return any(os.path.basename(arg) == "claude" for arg in args[:2])
-
-
-def session_pid(start_pid: int | None = None) -> int | None:
-    """Pid of the nearest Claude Code process above ``start_pid`` (default: this process): the
-    session this process runs under, native ``claude`` or an npm-installed one running as
-    ``node`` (story 1.9a row 5). Lives here because both ``status`` (the walk the status line
-    does) and ``jobs`` (the ``mcp_servers.owner`` the line matches against) need the same
-    answer — the server wrote its parent pid while the line walked to claude, so a session's own
-    jobs rendered as "+N other" (story 1.9 item 9). None when there is no such ancestor. Stdlib
-    only; ``open`` goes through the module global so a test can fake /proc."""
-    pid = os.getpid() if start_pid is None else start_pid
-    for _ in range(12):
-        try:
-            with open(f"/proc/{pid}/stat") as f:
-                stat = f.read()
-            ppid = int(stat.rsplit(")", 1)[1].split()[1])
-            with open(f"/proc/{ppid}/comm") as f:
-                comm = f.read().strip()
-        except (OSError, ValueError, IndexError):
-            return None
-        if _is_claude(ppid, comm):
-            return ppid
-        if ppid <= 1:
-            return None
-        pid = ppid
-    return None
 
 
 def new_uuid() -> str:

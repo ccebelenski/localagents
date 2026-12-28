@@ -15,11 +15,15 @@ decorator every act must carry, and one test per act over a real store. Importin
 import asyncio
 import ast
 import inspect
+import json
+import subprocess
+import sys
+import time
 from pathlib import Path
 
 import pytest
 
-from localagents import jobs
+from localagents import jobs, status
 from localagents.hub import core
 
 PKG = Path(__file__).resolve().parent.parent / "src" / "localagents"
@@ -32,8 +36,10 @@ PKG = Path(__file__).resolve().parent.parent / "src" / "localagents"
 # job's task, its table and the beat loop) joins it as the module the three fronts launch
 # through (design review 19, "Launching a job is one job-side module"); it reaches the hub side
 # through localagents.hub alone, like the server does.
+# story 7.10c: shared.py (the session-pid walk and the elapsed-span rule) joins it the same way
+# as tree.py and brief.py: standard library only and shared, both sides may read it.
 JOB_SIDE = ("server.py", "launch.py", "runner.py", "status.py", "tree.py", "brief.py",
-            "harnesses", "clients")
+            "shared.py", "harnesses", "clients")
 
 # What a job-side module may not import: the store, the readers over it, the config and probes,
 # the queue and router, the monitor, the relay. ``localagents.hub`` is the way in.
@@ -63,7 +69,9 @@ KNOWN: dict[str, set[str]] = {
     # so the front's import of localagents.router.decision went with it; and the store, the
     # relay and the config loader moved to hub/boot.py ("Who builds the hub"), so the front's
     # last three forbidden imports went with them and server.py left the list whole
-    "status.py": {"localagents.db", "localagents.derive", "sqlite3"},
+    # story 7.10c: status.py reads the store no more (the read moved to hub/status_view.py,
+    # the walk and the span rule to shared.py), so its entry went too and the list is empty:
+    # every job-side module now reaches the store side through localagents.hub alone
 }
 
 # Story 7.7a: uses of the hub's ONE transitional accessor, ``Hub.live`` (spec "Settled by the
@@ -168,6 +176,33 @@ def test_the_hub_package_imports_nothing_at_load():
     """The status line loads a light module of the hub every few seconds (spec, Views)."""
     tree = ast.parse((PKG / "hub" / "__init__.py").read_text())
     assert not [n for n in ast.walk(tree) if isinstance(n, (ast.Import, ast.ImportFrom))]
+
+
+# The status line's import-cost guard (story 7.10c, spec design review 19 "status_view()"):
+# the line runs every few seconds in its own short process with a 100 ms budget, and
+# importing hub/core.py costs 105-120 ms against ~26 ms for status.py (measured by the
+# review) — so what `import localagents.status` pulls in is pinned here as a SET of modules,
+# not a clock (a timing test flakes). The probe pattern is tests/test_monitor_boundary.py's.
+_STATUS_IMPORT_PROBE = """
+import sys
+import localagents.status
+heavy = ("localagents.hub.core", "localagents.jobs", "localagents.registry",
+         "localagents.hub.boot", "localagents.router")
+loaded = sorted(m for m in heavy if m in sys.modules)
+print(loaded)
+sys.exit(1 if loaded else 0)
+"""
+
+
+def test_importing_status_loads_none_of_the_heavy_modules():
+    """Story 7.10c: importing the status line — and, through it, hub/status_view.py — leaves
+    the hub's core, the live record, the probes, the boot and the router out of the
+    interpreter entirely, in a fresh process (the pattern test_monitor_boundary holds)."""
+    src = Path(__file__).resolve().parent.parent / "src"
+    p = subprocess.run([sys.executable, "-c", _STATUS_IMPORT_PROBE], cwd=src,
+                       capture_output=True, text=True, timeout=120)
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert p.stdout.strip() == "[]"
 
 
 # ---------------------------------------------------------------- data only ("The boundary test", 3)
@@ -295,6 +330,29 @@ def test_job_log_act_own_job_another_processs_job_unknown_id_bad_argument(hub_st
     assert out["error"] == "unknown_job" and "nosuchid" in out["message"]
 
     assert asyncio.run(hub.job_log(mine.id, tail_lines=-1))["error"] == "bad_argument"
+
+
+def test_status_view_act_answers_collect_over_live_rows(hub_store):
+    """Story 7.10c (spec point 7): the act takes no caller and answers the same read as
+    ``status.collect`` — one store with a queued, a running and a finished job — and the dict
+    round-trips as plain data (the conftest switch already runs the call through the check;
+    the explicit round-trip names what the act promises). The store setup is the one
+    tests/test_status.py drives the same read with."""
+    hub = core.Hub(lambda: hub_store)
+    now = time.time()
+    _new_job(hub_store)  # queued
+    r = _new_job(hub_store)
+    r.status, r.started_at = "running", now - 30
+    r.changed()
+    f = _new_job(hub_store)
+    f.status, f.started_at, f.finished_at = "succeeded", now - 60, now - 10
+    f.changed()
+
+    out = asyncio.run(hub.status_view())  # the act's own clock, its own connection (WAL reads the rows)
+    entries, loads = status.collect(now=now, conn=hub_store.conn)  # rows far from every window edge
+    assert out == {"entries": entries, "loads": loads}
+    assert sorted(e["status"] for e in out["entries"]) == ["queued", "running", "succeeded"]
+    assert json.loads(json.dumps(out)) == out
 
 
 def test_report_act_lands_on_the_live_record_and_the_rows(hub_store):

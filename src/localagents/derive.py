@@ -26,6 +26,11 @@ from .harnesses.lines import TOOL_DISPLAY_CHARS, activity_line, background_tasks
 # it always read.
 from .tree import DIFF_FILES_MAX  # noqa: F401 -- re-exported: tests name it on derive (7.9a)
 
+# the one elapsed rule: moved to shared.py by story 7.10c (the status line reaches it without
+# the readers over the store). Imported, not re-derived: the same object, so every
+# derive.elapsed_span reader reads what it always read.
+from .shared import elapsed_span  # noqa: F401 -- re-exported: callers still name it on derive (7.10c)
+
 # What the tool_calls row stores is the shared vocabulary's write rule (Epic 6.5:
 # harnesses/tools.py, Vocabulary.stored_input, which every harness's reader calls): a shell
 # call's command up to COMMAND_CHARS; any other tool's input JSON up to TOOL_INPUT_CHARS (a
@@ -689,21 +694,6 @@ def server_version(conn: sqlite3.Connection, server_id: str | None) -> str | Non
 def _truncate(task: str | None) -> str | None:
     """job_status shows the brief's first 300 chars, as Job.summary always did."""
     return task if task is None or len(task) < 300 else task[:300] + "…"
-
-
-def elapsed_span(started_at: float | None, created_at: float | None,
-                 finished_at: float | None = None,
-                 now: float | None = None) -> float | None:
-    """The seconds a job spans — the one rule (story 7.3; spec "Single owners": a job's
-    elapsed time, one function where the code had seven). Its start is ``started_at``, or
-    ``created_at`` before it started; the span runs to ``finished_at`` when that is set, else
-    to ``now``, the caller's clock (``time.time()`` when none is given). None when no start is
-    known: showing "no start" is the caller's own choice (0, 0.0, None), as is rounding."""
-    start = started_at or created_at
-    if start is None:
-        return None
-    end = finished_at if finished_at is not None else (time.time() if now is None else now)
-    return end - start
 
 
 def summary_from_row(conn: sqlite3.Connection | None, row: sqlite3.Row | dict[str, Any],

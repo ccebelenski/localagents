@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from localagents import db
+from localagents import db, shared
 
 # version 10 (router 1, router-design spec §13): the router's twelve tables
 ROUTER_TABLES = {"dimension_definitions", "scorecard_rows", "scorecard_passes", "scorecard_cells",
@@ -1075,8 +1075,10 @@ def _fake_proc(monkeypatch, files):
         return io.StringIO(files[path])
 
     # raising=False: `open` is a builtin, not a module attribute; setting the module global
-    # makes session_pid's unqualified open() resolve to the fake before builtins
-    monkeypatch.setattr(db, "open", fake_open, raising=False)
+    # makes session_pid's unqualified open() resolve to the fake before builtins. Story 7.10c:
+    # the walk now lives in shared.py, so that is the module whose global is faked — the same
+    # function answers db.session_pid() and status.my_owner(), so one fake covers both.
+    monkeypatch.setattr(shared, "open", fake_open, raising=False)
 
 
 def test_session_pid_walks_to_the_claude_ancestor(monkeypatch):

@@ -491,6 +491,16 @@ class Hub:
             # their failure is database_error, not a traceback (story 1.9 item 6)
             return _database_error(e)
 
+    @data_only
+    async def status_view(self) -> dict[str, Any]:
+        """The status line's read for every live session, taking no caller (spec point 7):
+        ``{"entries", "loads"}`` — the job entries ``status.collect`` builds, each tagged with
+        its owner pid and owner session, and the endpoint header map. The body is
+        ``status_view.view()``, story 7.10c; the status line's own process reads the module
+        directly and never pays for this one."""
+        from . import status_view as _status_view  # call time, like the other bodies (7.10c)
+        return _status_view.view()
+
     @data_only(passthrough=("progress",))
     async def wait(self, job_ids: list[str], timeout_s: float, mode: str = "all",
                    progress: Callable[[Any, Any, str], Awaitable[None]] | None = None,
