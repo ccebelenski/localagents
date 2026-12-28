@@ -550,79 +550,119 @@ against the lines it cites and changes or sharpens the tables above.
 
 19. **The remaining fronts (the design note point 8 promised; 7.10, 2026-12-27).** Written
     from an inventory of every remaining use across the boundary (`t/INVENTORY-7.10.md`,
-    fifteen gaps). 7.10 is four stories, 7.10a to 7.10d, and ends with `KNOWN` and
-    `KNOWN_LIVE` empty.
+    fifteen gaps) and revised on its review (`t/REVIEW-7.10-design.md`: the first draft's
+    five calibration acts could not carry the runner's loop, its order left calibration
+    broken between two stories, and two of its sentences about today's code were false).
+    7.10 is six stories and ends with `KNOWN` and `KNOWN_LIVE` empty.
     - *Who builds the hub (7.10a).* `server.py` creates the store, the relay and the config
       loader at import and hands them to `Hub` as three callables. A hub-side module,
-      `hub/boot.py`, takes that over: `boot.local()` builds the store, the relay and the
-      loader and answers the `Hub`. The front imports `localagents.hub` and nothing else of
-      the hub side; `server.store`, `server.shim` and `server._reg` go. The three callables
-      stay inside `Hub` as they are: in step 2 `boot` is what the hub process runs, and the
-      front gets a client instead. Tests reach the store through one helper in
-      `tests/conftest.py`, which builds the hub per test as it builds the store today.
+      `hub/boot.py`, takes that over: `boot.local()` answers the process's one `Hub`, built
+      on first call with its store, relay and loader. The front imports `localagents.hub`
+      and nothing else of the hub side; `server.store`, `server.shim` and `server._reg` go.
+      The three callables stay inside `Hub` as they are: in step 2 `boot` is what the hub
+      process runs, and a front gets a client instead. Hub-side code that needs the store or
+      the relay itself asks `boot` for it. `tests/conftest.py` resets `boot` per test where
+      it replaces `server.store` today, and tests reach the store through one helper.
     - *Launching a job is one job-side module (7.10a).* `start_job`, `_queue_then_run`, the
-      table of tasks and the acts object move from `server.py` to `launch.py`, because three
-      fronts launch jobs: the server, calibration and the smoke. `start_job` answers the
-      submit reply's id, and `_queue_then_run` takes the id. `Hub.live` is deleted. The
-      refusal exception (`JobRefused`) moves with them.
+      table of tasks, the acts object and `JobRefused` move from `server.py` to `launch.py`,
+      because three fronts launch jobs: the server, calibration and the smoke. `start_job`
+      answers the submit reply's id and `_queue_then_run` takes the id. `Hub.live` is
+      deleted. The beat loop moves there too as `launch.keep_alive(hub)`: every process that
+      opens a session has to beat it, and today the calibration command borrows the
+      server's private starter.
+    - *Calibration and the router's tools keep working through 7.10a.* They are hub side
+      until 7.10e, so 7.10a rewires their uses of the server by the shortest road:
+      `launch.start_job`, `launch.JobRefused`, `launch.keep_alive`, `boot`'s store and relay,
+      and `wait_admitted`.
+    - *Waiting for admission (7.10a).* `Hub.wait_admitted(job_id)` answers
+      `{"admitted": bool}` when the job is admitted or settled. Its body is
+      `jobs.wait_through_queue` with no reporter, in `hub/waits.py`. Calibration is its
+      caller; the server's blocking waits already go through `wait`, which reports progress.
     - *Small moves (7.10a).* `resolve_brief` and `BriefUnresolved` move from
       `router/decision.py` to `brief.py`, standard library only and shared, as `tree.py` is;
-      the router imports them from there. `server._TERMINAL_STATUSES` is deleted (nothing
-      reads it; its tests pin `jobs.TERMINAL_STATUSES`). `open_session` fills the config path
-      itself when the caller gives none, so the front stops asking the registry for it. The
-      front's startup prune is deleted: the tick's first sweep is the same act.
-    - *Waiting for admission (7.10a).* `wait_admitted(job_id)`: returns `{"admitted": bool}`
-      when the job is admitted or settled. Its body is `jobs.wait_through_queue` with no
-      reporter. Calibration is its caller; the server's blocking waits already go through
-      `wait`, which reports progress.
-    - *The brief's text rides with the job (7.10a).* `submit`'s request carries
-      `brief: {"text"}` for every job, routed or named (a named job whose pointer cannot be
-      read sends its task as the text, which is what the gates fall back to today). The hub
-      keeps it on the live record and the gates read it there; `feedback._brief_text` and its
-      read of the job's directory go. No column: the gates run while the record is live.
-    - *`status_view()` (7.10b).* `collect` moves whole to `hub/status_view.py` and answers
+      the router imports them from there. `server._TERMINAL_STATUSES` is deleted and the two
+      tests that pin it (`tests/test_3_11a.py:674`, `tests/test_query_plans.py:127`) pin
+      `jobs.TERMINAL_STATUSES`. `open_session` fills the config path itself when the caller
+      gives none. The front's startup prune is deleted: the tick's first sweep is the same
+      act.
+    - *The brief's text rides with the job (7.10b).* The front sends `brief` with every
+      submit, as it does today: `{"text"}` when the pointer was read, `{"error"}` when it
+      could not be. What changes is the hub: it keeps the text on the live record for every
+      job. A routed job with `{"error"}` is refused as today. A named job with `{"error"}`
+      keeps its task as the text, which is what the gates fall back to today. The gates read
+      the record; `feedback._brief_text` and its read of the job's directory go, and so does
+      `dispatch.route`'s unused fallback read. No column: the gates run while the record is
+      live. Named consequence: the gates judge the brief as it was at submit, where today
+      they read the file again at the finish, so a pointer file edited, created or deleted
+      while the job runs is judged differently.
+    - *`status_view()` (7.10c).* `collect` moves to `hub/status_view.py` and answers
       `{"entries", "loads"}`, taking no caller (point 7). The status line runs every few
-      seconds in its own short process and has 100 ms: importing `hub/core.py` costs 107 ms
-      today against 28 ms for `status.py`, so the status line calls the module's function
-      directly and `Hub.status_view` is the same function behind the data check. The module
-      imports what `status.py` imports today and nothing more, and a test holds its import
-      cost under the old one plus a margin. A store failure is raised as one exception type
-      of the hub's, `HubUnavailable`, and the renderer catches that where it catches five
-      store exceptions today. Two pure functions leave forbidden modules for shared ones:
-      the process-ancestry walk (`db.session_pid`) and the elapsed-span rule
-      (`derive.elapsed_span`); `db` and `derive` import them back. `hub/tick.py` and
-      `monitor/read.py` keep importing `status.py`'s text helpers: the hub side may import
-      the job side's pure text, the rule runs the other way.
-    - *The router's tools are a front (7.10c).* `router/mcp.py` joins `JOB_SIDE`. Each tool
-      keeps its argument checks, its file reads and its reply's wording, and calls one act
-      whose body is the rest of today's tool, moved to `hub/routing.py`:
-      `definitions_get()`, `definitions_save(document)`, `dry_run(briefs)` with the briefs
-      as `{name: text}`, `preflight(request)` with the brief's text in it, `scorecard_view(
-      request)`, `scorecard_recompute(request)`, `explain(job_id)`, `queue_view(request)`,
-      `drop(job_id)` and `verdict(request)`. The tools' own database connection goes.
-      `verdict` needs the brief's text only for a job without a ticket: `job_brief(job_id)`
-      answers `{"task", "cwd", "needed"}`, the tool reads the pointer when `needed` and sends
-      the text in `verdict`'s request, and `feedback.apply_verdict` stops reading files.
-    - *Calibration is a front with a small scorecard API (7.10d).* The runner's loop
+      seconds in its own short process and has 100 ms: importing `hub/core.py` costs 105 to
+      120 ms against 25 to 28 ms for `status.py` (measured three times by the review), so
+      the status line calls the module's function directly and `Hub.status_view` is the same
+      function behind the data check. A test holds the module's import cost. The pure
+      helpers both sides use (`_job_root`, `_n`, `with_queued` and the text helpers the tick
+      and the monitor import) stay in `status.py`; `hub/status_view.py` imports them at
+      load, and `status.py` imports `hub/status_view.py` inside the two functions that call
+      it, so there is no cycle at load. Every failure of the read, whatever its type, is
+      raised as one exception of the hub's, `HubUnavailable`, and the renderer catches that
+      where it lists five types today (two of them for a corrupt row's values, one for the
+      directory). Two pure functions leave forbidden modules for shared ones: the
+      process-ancestry walk (`db.session_pid`) and the elapsed-span rule
+      (`derive.elapsed_span`); `db` and `derive` import them back.
+    - *The router's tools call acts (7.10d).* Six of the seven tools keep their argument
+      checks, their file reads and their replies' wording, and call acts whose bodies are
+      the rest of today's tool, moved to `hub/routing.py`: `definitions_get()`,
+      `definitions_save(document)`, `dry_run(briefs)` with the briefs as `{name: text}`,
+      `preflight(request)` with the brief's text in it (the act answers the `avoid_job`
+      refusal, which needs the store), `scorecard_view(request)` with `recompute` and the
+      installed set's version in the request, `explain(job_id)`, `queue_view(request)` with
+      the endpoint filter in it, `drop(job_id)` and `verdict(request)`. The tools' own
+      database connection goes; the process's hub is `boot.local()`. For `verdict` the tool
+      first asks `job_brief(job_id)` for `{"task", "cwd", "ticketed"}`, reads the pointer
+      when the job has no ticket or the verdict carries a correction (both branches read it
+      today, `feedback.py:613` and `:653`), and sends `brief` as `{"text"}` or `{"error"}`.
+      The hub decides as today: without a ticket an unreadable brief is the refusal, and for
+      a correction it falls back to the task. `feedback.apply_verdict` stops reading files.
+      The `calibrate` tool waits for 7.10e, so `router/mcp.py` joins `JOB_SIDE` there.
+    - *Calibration is a front that asks the hub for its state (7.10e).* The runner's loop
       (`calibrate.run`) stays where the fixtures, the trees, the sessions and the checker
-      are, which is the job side, and reaches the hub through `launch.start_job`,
-      `wait_admitted`, `wait`, `job_record`, `job_log` and five acts whose bodies are
-      today's functions in `calibrate.py`, moved to `hub/calibration.py`:
-      `calibration_open(request)` (the scorecard row, the run row, the plan's stored half
-      and the estimate), `calibration_result(run_id, result)`, `calibration_facts(run_id,
-      facts)`, `calibration_close(run_id, outcome)` (the terminal writes and the pass) and
-      `throughput_probe(request)` (the endpoint probe and the capacity writes, which are the
-      hub's: it reaches the endpoints). The run's lock file stays with the runner (point 9).
-      The `calibrate` tool and the CLI build their hub through `boot.local()` like the
-      server. `calibrate.py` joins `JOB_SIDE`.
-    - *The smoke goes through the real path (7.10d).* `monitor/smoke.py` launches its job
-      through `launch.start_job` like any front, so it gets a queue entry, a ticket and an
-      admission, where today it records a bare job; a smoke that skips the queue proves less.
-      Its checks read through `job_record`, `job_log` and one new view, `job_requests(
-      job_id)`, the count of the job's request rows by status. Its direct requests to the
-      endpoint are the monitor's own and stay.
-    - *Order.* 7.10a first. 7.10b and 7.10c do not touch each other and run on two lanes
-      after it. 7.10d needs `launch.py` and follows.
+      are. It reads the store in a dozen places, before and inside the loop, so the acts are
+      cut around what it asks, with bodies in `hub/calibration.py`:
+      `calibration_plan(request)` does everything up to the estimate and answers the facts
+      the estimate is computed from (the endpoint checks and their refusals, the opening
+      probe, the scorecard row unless a reset is asked, the capacity curve and the
+      throughput probe that fills it, the row's speed factor, a resumed run and its finished
+      probes, an open run on the endpoint for the tool's "already running" answer, and the
+      two config values the probes need, `allowed_tools` and `max_turns`). It writes what an
+      estimate writes today and no run. `calibration_open(request)` does the reset when
+      asked and writes the run row. `calibration_state(run_id)` answers the run's results:
+      the loop's four reads (earlier results, the seconds for the revised estimate, the
+      unreliable set, completeness) become pure functions over that answer.
+      `calibration_result(run_id, result)` and `calibration_facts(run_id, facts)` write.
+      `calibration_close(run_id, outcome)` does the terminal writes and the pass and answers
+      the row's fresh speed factor. The foreign-load sample during a probe's wait reads the
+      endpoint through `fleet_view`. The runner waits with `wait` in its `job` form, which
+      holds a job at its cap until it settles where the store's own wait returned at the
+      cap; `job_log`'s error answers read as an empty transcript, as today's helper does.
+      The run's lock file stays with the runner (point 9). The command and the tool open a
+      session with `open_session` and keep it alive with `launch.keep_alive`; named
+      consequences: opening a session sweeps lost jobs, which the calibration process did
+      not do, and an estimate-only run no longer starts the relay it never used.
+      `calibrate.py` and `router/mcp.py` join `JOB_SIDE`.
+    - *The smoke goes through the real path (7.10f).* `monitor/smoke.py` takes its hub from
+      `boot.local()`, opens a session, keeps it alive and launches its job through
+      `launch.start_job` like any front, so the job gets a queue entry and an admission,
+      where today it is a bare record with a grant built by hand. Its own store, relay,
+      acts object and beat loop go. It submits with `admit="now"`: on a busy endpoint the
+      smoke says the endpoint is busy and that the job check did not run, where a queued
+      smoke would wait without a deadline. Its checks read through `job_record`, `job_log`
+      and one new view, `job_requests(job_id)`, the count of the job's request rows by
+      status. Its direct requests to the endpoint are the monitor's own and stay.
+    - *Order.* 7.10a first. 7.10b and 7.10c on two lanes after it (they share no source
+      file; both edit the boundary test's lists). 7.10d after 7.10b (both edit
+      `router/feedback.py`). 7.10e after 7.10d (both edit `router/mcp.py`). 7.10f needs only
+      7.10a and can run beside 7.10d.
     - *Not in 7.10.* The hub keeps `Job` as its live record. `Hub`'s three callables stay.
       The lists of state fields and the "job is live" rule get their one owner in 7.11.
 
@@ -651,6 +691,10 @@ this section:
    hub's, and the session is no longer stalled at that point (review of 7.8b, 2026-12-27).
    The stall scan skips a held-open job today, so the overwritten state is reached only by
    another writer of the activity line; the test writes it by hand and says so.
+5. `definitions` (dry run) and `preflight`, asked with both an unreadable brief and no router
+   entry in the config, answer `brief_unresolved`, where today they answer
+   `no_router_entry` or `config_error`: the tool reads the caller's files before it calls
+   the act that reads the config (7.10d).
 
 ## The boundary test
 
@@ -707,10 +751,12 @@ and "the test's list may only shrink".
 | 7.9a | The tree is the job side's (design review, 18): `git`, `tree_diff`, `read_diff` and the file-list limit to `tree.py`; the runner reads the diff facts and hands them to the gates, with the 4 MiB limit; the worktree helpers take plain data, not a `Job` | medium |
 | 7.9b | `begin`, `finish`, `close` and the `ended` and `clock` events (design review, 18): the runner off the `Job` | large; the ending is cancel-shaped, so the review constructs it |
 | 7.9c | Three ways a row could stay `running` that the 7.9b race review reproduced in the old code too: text sqlite cannot encode, the done event behind a failing transcript row, the stall scan writing after its probe | small |
-| 7.10a | The hub is built by `hub/boot.py`; launching a job is `launch.py` and answers an id; `Hub.live` deleted; `brief.py`; `wait_admitted`; the brief's text rides with the job (design review, 19) | large: about 210 test lines move by script |
-| 7.10b | `status_view` and the status line off the store (design review, 19) | medium |
-| 7.10c | The router's tools as a front over ten acts (design review, 19) | medium |
-| 7.10d | Calibration as a front with five scorecard acts; the smoke through the real path (design review, 19) | large |
+| 7.10a | The hub is built by `hub/boot.py`; launching a job is `launch.py` and answers an id; `Hub.live` deleted; `brief.py`; `wait_admitted`; calibration and the router's tools rewired to keep working (design review, 19) | large: about 210 test lines move by script |
+| 7.10b | The brief's text rides with the job; the hub stops reading the job's directory for the gates (design review, 19) | small; it changes what the gates judge, so it has its own review |
+| 7.10c | `status_view` and the status line off the store (design review, 19) | medium |
+| 7.10d | Six of the router's tools over nine acts and `job_brief` (design review, 19) | medium |
+| 7.10e | Calibration as a front over six acts that answer its state; `router/mcp.py` and `calibrate.py` join the job side (design review, 19) | large |
+| 7.10f | The smoke through the real path (design review, 19) | medium |
 | 7.11 | Close: the list empty, parts 2 and 3 of the boundary test on for the whole suite, docs, handoff, retrospective | coordinator |
 
 7.1 to 7.3 do not depend on the interface and can start at once. 7.4 onward run in order.
