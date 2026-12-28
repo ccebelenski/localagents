@@ -159,6 +159,18 @@ def usage_totals(conn: sqlite3.Connection, job_id: str) -> dict[str, int]:
     }
 
 
+def request_status_counts(conn: sqlite3.Connection, job_id: str) -> dict[str, int]:
+    """The job's requests rows grouped by ``http_status`` as text, a NULL status under
+    ``"none"``: the counts behind ``hub.job_requests`` (story 7.10f), beside ``usage_totals``'s
+    reads of the same table."""
+    rows = conn.execute(
+        "SELECT COALESCE(CAST(http_status AS TEXT), 'none'), COUNT(*) FROM requests"
+        " WHERE job_id = ? GROUP BY 1",
+        (job_id,),
+    ).fetchall()
+    return {r[0]: r[1] for r in rows}
+
+
 def tool_counts(conn: sqlite3.Connection, job_id: str) -> dict[str, dict[str, int]]:
     """Calls and errors grouped by tool (spec: ``SUM(is_error)``; a pending result counts 0)."""
     rows = conn.execute(

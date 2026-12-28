@@ -5,7 +5,7 @@ itself before this story, now performed by the hub on the runner's behalf.
 Three bodies (``begin(job)``, ``finish(job, diff)``, ``close(job, ending)``, the ``Job``
 methods and the hub's own reads restating none of them) and three ``(store, job_id, ...)``
 wrappers the ``Hub`` acts call. The bodies are also what a caller that *is* the hub composes
-its acts from directly (``monitor/smoke.py``, ``tests/sessions.py``).
+its acts from directly (``tests/sessions.py``).
 
 The rule these three keep (spec, "THE ENDING NEVER STRANDS A JOB"): ``begin`` raises what
 ``fetch_metrics`` raises (the runner's ``try`` turns it into a failed job, as before the

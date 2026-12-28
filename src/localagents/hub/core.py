@@ -492,6 +492,32 @@ class Hub:
             return _database_error(e)
 
     @data_only
+    async def job_requests(self, job_id: str) -> dict[str, Any]:
+        """The job's requests rows counted by status (story 7.10f, the smoke's read):
+        ``{"total": <rows in requests for the job>, "by_status": {"200": n, ...}}`` — the keys
+        are the ``http_status`` as text and a NULL status counts under ``"none"``. Own job or
+        another server's alike (the rows are the shared table's); an unknown id answers
+        ``unknown_job`` and a store failure ``database_error``, exactly as ``job_record`` and
+        ``job_log`` do (interface rule 4). The count itself is ``derive.request_status_counts``,
+        beside the table's other readers."""
+        store = self._store_of()
+        try:
+            store.get(job_id)  # the neighbours' unknown_job answer is keyed on its message;
+            # the count below reads the shared rows for this process's job and another's alike
+        except KeyError as e:
+            try:
+                row = store.conn.execute("SELECT 1 FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            except (sqlite3.Error, db.SchemaError) as db_e:
+                return _database_error(db_e)
+            if row is None:
+                return {"error": "unknown_job", "message": e.args[0]}
+        try:
+            by_status = derive.request_status_counts(store.conn, job_id)
+        except (sqlite3.Error, db.SchemaError) as e:
+            return _database_error(e)
+        return {"total": sum(by_status.values()), "by_status": by_status}
+
+    @data_only
     async def status_view(self) -> dict[str, Any]:
         """The status line's read for every live session, taking no caller (spec point 7):
         ``{"entries", "loads"}`` — the job entries ``status.collect`` builds, each tagged with

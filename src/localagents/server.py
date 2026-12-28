@@ -362,16 +362,13 @@ async def cancel_job(job_id: str, ctx: Context | None = None) -> dict[str, Any]:
     # the act (7.7b) marks the cancel as asked and drops a queued job there and then; a
     # refusal (unknown_job, foreign_job, database_error) has no "session" key and is the
     # whole answer, as the store.get guard's dict was before
-    reply = await hub.cancel(job_id)
-    if "session" not in reply:
-        return reply
     # No suspension between the answer and the cancel: a session that is running now is
     # stopped now, and a done job's task is left alone (the act's `session` is false for it
-    # — its finally is finishing a session nobody asked to stop twice)
-    if reply["session"]:
-        task = launch._tasks.get(job_id)
-        if task is not None:
-            task.cancel()
+    # — its finally is finishing a session nobody asked to stop twice). launch.cancel is the
+    # pair's one owner.
+    reply = await launch.cancel(job_id)
+    if "session" not in reply:
+        return reply
     # a done job whose finally is still finishing its worktree gets the same wait as a cancelled
     # one: the record handed back is the settled one, with kept/note (DeepSeek review of 6005f94).
     # The wait is the settle hold alone (no cap of its own: 0): a cancelled or done job is held

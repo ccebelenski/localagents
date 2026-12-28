@@ -196,6 +196,20 @@ async def start_job(
     return job_id
 
 
+async def cancel(job_id: str) -> dict[str, Any]:
+    """Stop a job this front launched: the hub's ``cancel`` act marks the cancel as asked and
+    drops a queued job there and then; when it answers that a session is running, the job's
+    task is cancelled with no suspension between the answer and the cancel. Answers the act's
+    reply (a refusal has no ``session`` key and is the whole answer). The one owner of the
+    pair for every front: the server's cancel tool and the smoke's give-up both call it."""
+    reply = await boot.local().cancel(job_id)
+    if reply.get("session"):
+        task = _tasks.get(job_id)
+        if task is not None:
+            task.cancel()
+    return reply
+
+
 _sampler: asyncio.Task | None = None  # the beat loop's task (story 7.5: the tick is the hub's)
 # (story 7.7c: the relay port's once-flag went with its record into the submit act)
 

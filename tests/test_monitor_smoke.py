@@ -3,6 +3,10 @@
 The unit half of the story stays offline: the network parts run against fakes (httpx
 MockTransport, the story-2.1 refused route) and the live run — the story's gate — is a
 separate step, not a test.
+
+Story 7.10f moved the job half through the front (``launch.start_job`` and the hub's acts):
+the fakes here drive that path — ``launch.run_job`` is the runner's seam and ``boot.shim``
+the relay's, as in tests/test_launch.py and tests/router/test_calibration_jobs.py.
 """
 
 import argparse
@@ -17,7 +21,9 @@ import time
 import httpx
 import pytest
 
-from localagents import db, jobs
+from localagents import db, jobs, launch
+from localagents.hub import boot
+from localagents.hub import run as hub_run
 from localagents.monitor import smoke
 from localagents.monitor.smoke import Check, Checklist, exit_code
 from localagents.registry import Defaults, Endpoint, Registry
@@ -92,18 +98,20 @@ def test_direct_requests_bodies_are_the_short_ping_and_the_endpoint_key():
 
 # ---------------------------------------------------------------- item 3: real_job
 
-class _FakeShim:
-    """stand-in for the real Shim: starts instantly, hands out the base URL run_job wants"""
+def _stub_relay(monkeypatch, port=4321):
+    """``boot.shim`` as the tests' relay: startable without binding and counted — the relay is
+    the process's and ``submit`` starts it (7.10f: the smoke builds no relay of its own, so the
+    old ``_FakeShim`` and its ``started == 1`` are this), a fixed port so the grant's relay URL
+    is the shape the real one answers."""
+    counts = {"starts": 0}
 
-    def __init__(self):
-        self.started = 0
+    async def start():
+        counts["starts"] += 1
+        return port
 
-    async def start(self):
-        self.started += 1
-        return 4321
-
-    def base_url_for(self, job_id):
-        return f"http://127.0.0.1:4321/job/{job_id}"
+    monkeypatch.setattr(boot.shim, "start", start)
+    monkeypatch.setattr(boot.shim, "port", port)
+    return counts
 
 
 def _registry(monkeypatch):
@@ -121,49 +129,76 @@ def _registry(monkeypatch):
     )
 
 
-def _fake_run_job(store, **writes):
-    """A run_job that writes what a real Bash+date run would: one 200 request row, one Bash
-    tool-call row with a result, status succeeded (and optionally a date line in the transcript).
-    Records the grant real_job passed so the call shape is pinned (7.7c: the run's settings
-    arrive as the grant, resolved through the hub's own builders in real_job; 7.9b: the acts
-    come too). The ``acts`` are taken and unused: this fake stands for the whole runner,
-    writes land on the job directly, read back off the store by the grant's id."""
+async def _no_metrics(*a, **kw):
+    return None  # the metrics reads of begin/finish: nothing served, nothing measured
+
+
+def _launch_path(monkeypatch, reg):
+    """The launch path's offline setup, the shape tests/test_launch.py and
+    tests/router/test_calibration_jobs.py give: the canned registry is what ``Registry.load``
+    answers (the hub's ``reg_of`` reads it through ``boot``), the relay is stubbed, and the
+    metrics probe answers None. ``launch.run_job`` is the seam each test replaces with its
+    fake — the run happens inside ``launch`` now (7.10f), never on ``smoke``."""
+    monkeypatch.setattr(Registry, "load", classmethod(lambda cls, *a, **k: reg))
+    relay = _stub_relay(monkeypatch)
+    monkeypatch.setattr(hub_run, "fetch_metrics", _no_metrics)
+    return relay
+
+
+def _fake_run_job(**writes):
+    """A run_job that writes what a real Bash+date run would, through the acts ``launch``
+    hands it (7.9b: the grant and the four acts, nothing of the record): the tool-call row and
+    the transcript lines ride ``acts.report`` (the runner's own path — the harness reports the
+    events), the ending is ``close``'s decision, and the one 200 request row has no act (the
+    shim's record owns that write in production) so it lands on the live record the way the
+    old fake wrote it. Records the grant the job ran on so the call shape is pinned. The
+    ``writes`` flags and ``status``/``error`` pick what a real run leaves behind."""
     seen = {}
 
     async def fake(grant, acts):
         seen.update(grant)
         seen["args"] = (grant["job"]["id"], grant["served_model"], grant["endpoint"])
-        job = store.get(grant["job"]["id"])
+        await acts.begin()
+        events = []
+        if writes.get("tool", True):
+            events += [
+                {"kind": "tool_call", "t": time.time(), "tool": "Bash", "tool_use_id": "tu-1",
+                 "input": "date"},
+                {"kind": "tool_result", "tool_use_id": "tu-1", "t": time.time() + 0.1,
+                 "is_error": False},
+            ]
+        if writes.get("transcript", True):
+            events.append({"kind": "log", "text": "[assistant] Wed Oct 29 13:00:00 UTC 2026"})
+        if events:
+            acts.report(events)
         if writes.get("request", True):
-            job.record_request({
+            boot.store.get(grant["job"]["id"]).record_request({
                 "path": "/v1/messages", "t": time.time(), "status": 200, "ms": 900, "gen_ms": 800,
                 "stream": False, "usage": {"input_tokens": 100, "output_tokens": 7},
             })
-        if writes.get("tool", True):
-            job.record_tool_call(time.time(), "Bash", "tu-1", "date")
-            job.record_tool_result("tu-1", time.time() + 0.1, False)
-        if writes.get("transcript", True):
-            job.log_text("[assistant] Wed Oct 29 13:00:00 UTC 2026")
-        job.status = writes.get("status", "succeeded")
-        job._done.set()
-        job.changed()
+        await acts.finish(None)
+        acts.close({"worktree": None, "status": writes.get("status", "succeeded"),
+                    "error": writes.get("error"), "finished_at": time.time()})
 
     return fake, seen
 
 
 def test_real_job_builds_the_job_like_run_agent_and_reports_every_row(monkeypatch, tmp_path):
+    """7.10f: the job is built and run through the front (``launch.start_job``), so the setup
+    is the launch path's (``_launch_path``) and the grant assertions read off the grant the
+    fake ``run_job`` receives — the run happens inside ``launch`` now, on the process's relay
+    and the process's store."""
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
     reg = _registry(monkeypatch)
-    store = jobs.JobStore()
-    fake, seen = _fake_run_job(store)
-    monkeypatch.setattr(smoke, "run_job", fake)
-    shim = _FakeShim()
+    relay = _launch_path(monkeypatch, reg)
+    fake, seen = _fake_run_job()
+    monkeypatch.setattr(launch, "run_job", fake)
 
-    checks = asyncio.run(smoke.real_job(reg, store, shim, "ep", "served-model", 180))
-    assert shim.started == 1  # the shim starts once, before the job
+    checks = asyncio.run(smoke.real_job("ep", "served-model", 180))
+    assert relay["starts"] == 1  # the relay starts once, at the job's submit
     # the grant carries the fixed brief's job shape: max_turns 4, Bash only, run_agent's
-    # default permission mode (None at the grant's builder -> the config's own value), and the
-    # relay URL the smoke's shim handed out
+    # default permission mode (None at the resolver -> the config's own value), and the
+    # relay URL the process's shim hands out
     assert seen["policy"]["max_turns"] == 4 and seen["policy"]["allowed_tools"] == ["Bash"]
     assert seen["policy"]["permission_mode"] == Defaults().permission_mode
     assert seen["timeout_s"] == 180
@@ -185,11 +220,11 @@ def test_real_job_job_row_missing_when_the_run_fails(monkeypatch, tmp_path):
     checklist says which rows it did and did not find, it does not raise."""
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
     reg = _registry(monkeypatch)
-    store = jobs.JobStore()
-    fake, _ = _fake_run_job(store, status="failed", request=False, tool=False, transcript=False)
-    monkeypatch.setattr(smoke, "run_job", fake)
+    _launch_path(monkeypatch, reg)
+    fake, _ = _fake_run_job(status="failed", request=False, tool=False, transcript=False)
+    monkeypatch.setattr(launch, "run_job", fake)
 
-    checks = asyncio.run(smoke.real_job(reg, store, _FakeShim(), "ep", "served-model", 180))
+    checks = asyncio.run(smoke.real_job("ep", "served-model", 180))
     by_name = {c.name: c for c in checks}
     assert not by_name["job row terminal and succeeded"].ok
     assert "failed" in by_name["job row terminal and succeeded"].detail
@@ -205,15 +240,16 @@ def test_transcript_date_check_ignores_the_runner_own_lines(monkeypatch, tmp_pat
     20261029-... made the whole-transcript search pass without any date output."""
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
     reg = _registry(monkeypatch)
-    store = jobs.JobStore()
-    fake, _ = _fake_run_job(store, transcript=False)
+    _launch_path(monkeypatch, reg)
+    fake, _ = _fake_run_job(transcript=False)
 
     async def with_start_line_only(grant, acts):
-        store.get(grant["job"]["id"]).log_text("[start] endpoint=ep via shim http://127.0.0.1:1/job/x cwd=/state/worktrees/20261029-130838-4304e120")
+        acts.report([{"kind": "log",
+                      "text": "[start] endpoint=ep via shim http://127.0.0.1:1/job/x cwd=/state/worktrees/20261029-130838-4304e120"}])
         await fake(grant, acts)
 
-    monkeypatch.setattr(smoke, "run_job", with_start_line_only)
-    checks = asyncio.run(smoke.real_job(reg, store, _FakeShim(), "ep", "served-model", 180))
+    monkeypatch.setattr(launch, "run_job", with_start_line_only)
+    checks = asyncio.run(smoke.real_job("ep", "served-model", 180))
     by_name = {c.name: c for c in checks}
     assert not by_name["transcript has a date-shaped line"].ok
 
@@ -227,37 +263,84 @@ def _server_row(store):
 
 
 def test_real_job_heartbeats_the_server_row_while_the_job_runs(monkeypatch, tmp_path):
-    """3.5 review F2: the smoke's mcp_servers row went stale for the whole real job — the
-    heartbeat sampler lives in launch.py and the smoke command never starts it, so the row's
-    ``updated`` sat at insert time while a minutes-long job ran. real_job heartbeats its store
-    for the duration of run_job at the sampler's own interval (the constant hub/tick.py defines,
-    imported into smoke.py since 7.10a and monkeypatched there) and cancels the task when the
-    job returns."""
+    """3.5 review F2: the smoke's mcp_servers row must not sit stale for the whole real job.
+    The beat is launch's now (7.10f: the smoke's own _beat went with the hand-built job) —
+    ``keep_alive``'s loop at launch's own LOAD_SAMPLE_S — so the row's ``updated`` advances
+    while the job runs. The loop is the process's for its life (launch's contract, pinned in
+    test_launch.py), so it is no longer cancelled when the job returns, and stopping the row
+    is _run's finally's, not the job half's."""
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
     reg = _registry(monkeypatch)
-    store = jobs.JobStore()
-    monkeypatch.setattr(smoke, "LOAD_SAMPLE_S", 0.05)
-    fake, _ = _fake_run_job(store)
+    _launch_path(monkeypatch, reg)
+    monkeypatch.setattr(launch, "LOAD_SAMPLE_S", 0.05)
+    fake, _ = _fake_run_job()
     stamps: dict[str, float] = {}
 
     async def slow(grant, acts):
-        stamps["start"] = _server_row(store)["updated"]
+        stamps["start"] = _server_row(boot.store)["updated"]
         await asyncio.sleep(0.3)  # the delay the heartbeat must beat through
-        stamps["during"] = _server_row(store)["updated"]
+        stamps["during"] = _server_row(boot.store)["updated"]
         await fake(grant, acts)
 
-    monkeypatch.setattr(smoke, "run_job", slow)
-
-    async def scenario():
-        await smoke.real_job(reg, store, _FakeShim(), "ep", "served-model", 180)
-        after = _server_row(store)["updated"]
-        await asyncio.sleep(0.2)  # a task that leaked past run_job would beat here
-        return after, _server_row(store)["updated"]
-
-    after, later = asyncio.run(scenario())
+    monkeypatch.setattr(launch, "run_job", slow)
+    asyncio.run(smoke.real_job("ep", "served-model", 180))
     assert stamps["during"] > stamps["start"]  # ``updated`` advances during the run
-    assert later == after  # the task is cancelled when the job returns, not left beating
-    assert _server_row(store)["stopped"] is None  # real_job does not close the store's row
+    assert _server_row(boot.store)["stopped"] is None  # the job half does not close the row
+
+
+def test_busy_endpoint_is_one_missing_line_and_no_job_lines_and_exit_nonzero(monkeypatch, tmp_path, capsys):
+    """7.10f's one new outcome, through the real dispatch: the canned probe reports no slots,
+    so the endpoint's capacity is the one session of "unknown until probed", and a first job
+    (its fake run never settles) holds its admitted entry — the smoke's ``admit='now'``
+    submission then answers ``would_queue``, ``start_job`` raises ``JobRefused`` and the smoke
+    says the endpoint is busy and that the job checks did not run: one MISSING line named
+    ``real job through run_job``, none of the five job lines after it, exit non-zero. The
+    would_queue reply itself is pinned in test_hub_submit.py; this is the smoke's side."""
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    reg = _registry(monkeypatch)
+    monkeypatch.setattr(Registry, "load", classmethod(lambda cls, *a, **k: reg))
+    serve(monkeypatch, "http://ep:8080", {"/v1/models": None})  # answers every GET offline
+    _stub_relay(monkeypatch)
+    monkeypatch.setattr(hub_run, "fetch_metrics", _no_metrics)
+
+    async def hold(grant, acts):  # the first job holds its admitted slot for the whole run
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(launch, "run_job", hold)
+    a = argparse.Namespace(endpoint="ep", model="served-model", db=None, requests=0,
+                           timeout_s=180, skip_job=False)
+
+    async def go():
+        await launch.start_job("hold the one slot", model="served-model", endpoint="ep")
+        return await smoke._run(a)
+
+    code = asyncio.run(go())
+    out = capsys.readouterr().out
+    job_lines = ("job row terminal and succeeded", "requests row for the job (200)",
+                 "tool_calls row for the job (Bash)", "transcript has a date-shaped line",
+                 "summary usage totals non-zero")
+    assert code != 0
+    assert "[MISSING] real job through run_job" in out
+    assert "the endpoint is busy" in out and "would queue" in out
+    assert "the job checks did not run" in out
+    assert not [ln for ln in out.splitlines() if any(n in ln for n in job_lines)], out
+
+
+def test_a_refusal_that_is_not_busy_is_the_same_line_with_its_message(monkeypatch, tmp_path, capsys):
+    """Any other refusal is the same line with the reply's message (7.10f): the "busy" wording
+    keys on would_queue and every other refusal's message rides the one line, not ok, and no
+    job line follows. The hub's submit is patched to answer the dict a guard would — the
+    smoke's handling, not the refusal's making (that is test_hub_submit.py's)."""
+
+    async def refuse(request):
+        return {"error": "bad_argument", "message": "the endpoint is a lie: no such knob"}
+
+    monkeypatch.setattr(boot.local(), "submit", refuse)
+    code = _drive_run(monkeypatch, tmp_path, skip_job=False)
+    out = capsys.readouterr().out
+    assert code != 0
+    assert ("[MISSING] real job through run_job: the endpoint is a lie: no such knob; "
+            "the job checks did not run") in out
 
 
 # ---------------------------------------------------------------- item 4: dead port and collector
@@ -315,8 +398,9 @@ def test_smoke_unknown_endpoint_is_one_missing_line_and_exit_one(tmp_path):
 def _drive_run(monkeypatch, tmp_path, **over):
     """Run ``smoke._run`` in-process, offline: a canned-probe Registry.load stands in for the
     yaml, every httpx GET is served (no wire), requests are skipped and the job is skipped —
-    the only thing left on the table is the command's own bookkeeping. Returns nothing; the
-    row lands in the state-dir database the test reads back."""
+    the only thing left on the table is the command's own bookkeeping; ``skip_job=False`` in
+    ``over`` puts the job half back (the launch path's own stubs are the test's to add).
+    Returns the exit code; the row lands in the state-dir database the test reads back."""
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
     monkeypatch.delenv("LOCALAGENTS_DB", raising=False)
     reg = _registry(monkeypatch)
@@ -354,13 +438,48 @@ def test_negative_requests_is_one_line_and_exit_two_before_anything(tmp_path):
 def test_run_marks_the_server_row_stopped(monkeypatch, tmp_path):
     """3.5 review F2 (second half): the smoke process wrote its mcp_servers row and never
     stopped it — the row aged out by heartbeat, so the status line called a finished smoke
-    live for 60 s. _run closes the store on every exit path, so the row is stopped the
-    moment _run returns."""
+    live for 60 s. _run closes the session on every exit path (since 7.10f through the hub's
+    close_session act), so the row is stopped the moment _run returns."""
     _drive_run(monkeypatch, tmp_path)
     conn = db.open_db(db.db_path())
     rows = conn.execute("SELECT stopped FROM mcp_servers").fetchall()
     assert rows, "the run wrote no server row"
     assert all(r["stopped"] is not None for r in rows), rows
+
+
+def test_run_marks_the_server_row_stopped_when_a_check_raises(monkeypatch, tmp_path):
+    """3.5 review F2 (second half, the raise path): a check that raises out of _run still
+    leaves the session closed, because the close is in the finally — the row is stopped the
+    moment _run returns, exception or not."""
+
+    async def boom(*a, **k):
+        raise RuntimeError("the check blew up")
+
+    monkeypatch.setattr(smoke, "down_state", boom)
+    with pytest.raises(RuntimeError):
+        _drive_run(monkeypatch, tmp_path)
+    conn = db.open_db(db.db_path())
+    rows = conn.execute("SELECT stopped FROM mcp_servers").fetchall()
+    assert rows, "the run wrote no server row"
+    assert all(r["stopped"] is not None for r in rows), rows
+
+
+def test_run_builds_no_second_job_store(monkeypatch, tmp_path):
+    """7.10f: the states half reads through ``boot.store`` — the process's store — and the
+    job half through the hub's acts: _run constructs no JobStore of its own. The count stays
+    at zero (conftest's fresh store was built before this test's patch, as a process's own is
+    built before its command runs)."""
+    built = []
+    real = jobs.JobStore
+
+    class Counting(real):
+        def __init__(self):
+            built.append(1)
+            super().__init__()
+
+    monkeypatch.setattr(jobs, "JobStore", Counting)
+    _drive_run(monkeypatch, tmp_path)
+    assert built == []
 
 
 def test_live_tick_offline_sees_counters_and_live_state(monkeypatch, conn):
@@ -375,3 +494,31 @@ def test_live_tick_offline_sees_counters_and_live_state(monkeypatch, conn):
     row = conn.execute("SELECT * FROM probes ORDER BY id DESC LIMIT 1").fetchone()
     assert row["up"] == 1
     assert conn.execute("SELECT 1 FROM probe_counters WHERE probe_id = ?", (row["id"],)).fetchone()
+
+
+def test_a_job_still_running_when_the_wait_gives_up_is_cancelled_before_the_smoke_leaves(
+        monkeypatch, tmp_path):
+    """Rule: the smoke leaves no job running behind it (review of 7.10f: the old smoke awaited
+    the runner itself; the wait through the hub has a cap, and a job still running at the cap
+    was left `running` while the smoke closed its session and exited). The smoke cancels it
+    the way the server's cancel tool does and reads the settled record."""
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    reg = _registry(monkeypatch)
+    _launch_path(monkeypatch, reg)
+    monkeypatch.setattr(smoke, "_WAIT_MARGIN_S", 0.0)
+
+    async def stuck(grant, acts):
+        await acts.begin()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            acts.close({"worktree": None, "status": "cancelled", "error": "cancelled",
+                        "finished_at": time.time()})
+
+    monkeypatch.setattr(launch, "run_job", stuck)
+    checks = asyncio.run(smoke.real_job("ep", "served-model", 1))
+    first = checks[0]
+    assert first.name == "job row terminal and succeeded" and not first.ok
+    assert "status=cancelled" in first.detail and "did not finish" in first.detail
+    rows = boot.store.conn.execute("SELECT status FROM jobs").fetchall()
+    assert [r["status"] for r in rows] == ["cancelled"]

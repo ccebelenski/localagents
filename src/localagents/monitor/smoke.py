@@ -1,19 +1,18 @@
 """``localagents smoke``: the online acceptance script (monitor spec §7).
 
-No Claude session: direct ``/v1/messages`` requests to a named endpoint, one real job through
-``run_job`` with a fixed brief so the job/request/tool-call tables fill through the real shim
-and runner, and a temporary endpoint on a port nothing listens on so the down state is checked
-against the kernel's real refusal. Everything it found is one printed checklist of rows and
-states; a missing row exits non-zero. The monitor web app is not involved (its pages come with
-stories 3.1-3.4), and this is the monitor side only: the MCP modules import nothing here
-(the monitor → MCP direction is allowed, never the reverse).
+No Claude session: direct ``/v1/messages`` requests to a named endpoint, one real job launched
+through ``launch.start_job`` like any front, with a fixed brief, so the job/request/tool-call
+tables fill through the real shim and runner, and a temporary endpoint on a port nothing
+listens on so the down state is checked against the kernel's real refusal. Everything it found
+is one printed checklist of rows and states; a missing row exits non-zero. The monitor web app
+is not involved (its pages come with stories 3.1-3.4), and this is the monitor side only: the
+MCP modules import nothing here (the monitor → MCP direction is allowed, never the reverse).
 """
 
 from __future__ import annotations
 
 import argparse
 import asyncio
-import contextlib
 import os
 import re
 import sys
@@ -24,18 +23,13 @@ from typing import Any
 
 import httpx
 
-from .. import db, derive
+from .. import db, launch
 from ..harnesses import tools as harness_tools
-from ..hub import grant as hub_grant
-from ..hub import report as hub_report
-from ..hub import run as hub_run
-# the beat loop's period, read where it is defined (7.10a: the loop moved to launch.py, this
-# loop is the smoke's own and only shares the interval)
-from ..hub.tick import LOAD_SAMPLE_S
-from ..jobs import JobStore
+# the process's hub and store (7.10a "Who builds the hub"): the smoke is a front like the
+# server and the calibration runner — it launches through launch and reads through the hub's
+# acts, and builds no job record, grant, acts object, relay or beat loop of its own (7.10f)
+from ..hub import boot
 from ..registry import Endpoint, ModelUnavailable, Registry, backend_kind, classify_connect_failure
-from ..runner import run_job
-from ..shim import Shim
 from . import collect, state
 
 
@@ -132,121 +126,82 @@ async def direct_requests(
 # the operator is testing that day, so the checklist lines are comparable run to run.
 FIXED_BRIEF = "run `date` with Bash and report it"
 
-
-class _JobActs:
-    """run_job's four acts (story 7.9b, spec design review 18) aimed at one job on this
-    store, built from the hub bodies directly — the same code ``Hub`` wraps for a server.
-    The smoke records the job on this store itself, so it needs no store lookup; it drives
-    no other act (the grant was built through the hub's builders the same way, spec design
-    review 17)."""
-
-    def __init__(self, job) -> None:
-        self.job = job
-
-    def report(self, events: list[dict[str, Any]]) -> None:
-        hub_report.apply(self.job, events)
-
-    async def begin(self) -> dict[str, Any]:
-        return await hub_run.begin(self.job)
-
-    async def finish(self, diff: dict[str, Any] | None) -> None:
-        return await hub_run.finish(self.job, diff)
-
-    def close(self, ending: dict[str, Any]) -> None:
-        hub_run.close(self.job, ending)
+# The job's end is waited through the hub's one-job wait, whose cap counts from the job's
+# admission while the session's own deadline is armed after the preamble (the metrics probe,
+# the worktree): the margin covers that span, so the cap lands past the session's clock, where
+# jobs.wait's settle hold (SETTLE_BACKSTOP_S, the one owner of how long a teardown may take)
+# takes over from there.
+_WAIT_MARGIN_S = 30.0
 
 
-async def real_job(
-    reg: Registry,
-    store: JobStore,
-    shim: Shim,
-    endpoint: str,
-    model: str,
-    timeout_s: int,
-) -> list[Check]:
-    """One real job through the real runner and shim on the named endpoint and model, so the
-    ``jobs``/``requests``/``tool_calls`` tables fill the way any server's do. The job is built
-    and run exactly as ``run_agent`` builds one (same backend/host keys, task, isolation none,
-    cwd = this repo, the shim started once, run_agent's default permission mode, max_turns 4,
-    Bash only, the fixed brief) — the smoke is the same machine the MCP server runs on.
+async def real_job(endpoint: str, model: str, timeout_s: int) -> list[Check]:
+    """One real job through the real path — ``launch.start_job``, like any front, so the job
+    gets its queue entry and its admission — and the rows read back through the hub's acts: a
+    terminal ``succeeded`` job, a 200 request row, a Bash tool-call row, a date-shaped
+    transcript line (what ``date`` prints) and non-zero usage.
 
-    The checks then read the rows back: a terminal ``succeeded`` job row, a 200 request row, a
-    Bash tool-call row, a date-shaped transcript line (what ``date`` prints), and non-zero
-    usage as ``derive.summary_from_row`` rebuilds it — the monitor's read path over the run's
-    rows.
+    The job carries the smoke's fixed settings (the fixed brief, isolation none, cwd this
+    directory, run_agent's default permission mode, max_turns 4, Bash only, the session's wall
+    clock the command's ``--timeout-s``), resolved by the submit act against the config like
+    every front's — the smoke is the same machine the MCP server runs on. ``admit='now'``: a
+    busy endpoint answers ``would_queue`` and the job never starts, which is the one MISSING
+    line saying so (a queued smoke would wait without a deadline). The checks read through
+    acts: the record from the job's end wait, ``job_requests`` for the two request numbers,
+    ``job_log`` for the transcript text; the tool counts are the record's ``tool_calls`` and
+    ``tool_counts`` (``job_log`` answers the last N calls, not counts of all of them).
     """
-    res = await reg.resolve(model=model, endpoint=endpoint)
-    work = str(os.getcwd())  # cwd = the repo, run_agent's default when cwd is not given
-    await shim.start()
-    job = store.new(
-        task=FIXED_BRIEF,
-        model=res.served_model,
-        endpoint=res.endpoint.name,
-        base_url=res.endpoint.url,
-        cwd=work,
-        run_cwd=work,
-        isolation="none",
-        backend=res.endpoint.backend,
-        host=res.endpoint.host,
-        worktree=None,
-        dump=reg.defaults.dump_requests,
-        log_events=reg.defaults.log_events or os.environ.get("LOCALAGENTS_LOG_EVENTS") == "1",
-        context=res.context,
-    )
-    # 3.5 review F2: the heartbeat sampler lives in launch.py (server.py until 7.10a) and the
-    # smoke command never starts it, so this process's mcp_servers row sat stale for the whole
-    # (minutes-long) job — the status line called the live job's server lost-adjacent. Beat the
-    # row for the duration of run_job, at the sampler's own interval (hub/tick.py's
-    # LOAD_SAMPLE_S, read where it is defined, re-read each beat), and cancel the task when the
-    # job returns.
-    async def _beat() -> None:
-        while True:
-            store.heartbeat()
-            await asyncio.sleep(LOAD_SAMPLE_S)
-
-    # the grant the session runs on (7.7c): run_job takes it as data now, and the smoke
-    # bypasses the submit act — so it is built through the hub's own builders, the same two
-    # calls submit and wait_turn make (nothing here re-derives a session setting)
-    job._session = hub_grant.session_settings(reg.defaults, timeout_s=timeout_s,
-                                              max_turns=4, allowed_tools=["Bash"])
-    job._resolution = res
-    job._background_tasks = job._session["policy"]["background"]
-    grant = hub_grant.build(job, shim.base_url_for(job.id))
-    # the runner's four acts (7.9b), aimed at this job on this store: the session's events
-    # and the whole ending go through the hub's own bodies (the grant above was built the
-    # same way, spec design review 17)
-    heart = asyncio.create_task(_beat())
+    hub = boot.local()
     try:
-        await run_job(grant, _JobActs(job))
-    finally:
-        heart.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await heart
+        job_id = await launch.start_job(
+            task=FIXED_BRIEF, model=model, endpoint=endpoint,
+            max_turns=4, allowed_tools=["Bash"], timeout_s=timeout_s, admit="now",
+        )
+    except launch.JobRefused as e:
+        # 7.10f's one new outcome: a busy endpoint answers would_queue and start_job raises.
+        # The one line says the endpoint is busy (the reply's message) and that the job checks
+        # did not run; no job check line follows it. Any other refusal is the same line with
+        # the reply's message.
+        reply = e.reply
+        message = reply.get("message") or str(e)
+        why = f"the endpoint is busy: {message}" if reply.get("error") == "would_queue" else message
+        return [Check("real job through run_job", False, f"{why}; the job checks did not run")]
 
-    conn = store.conn
-    row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job.id,)).fetchone()
+    # the job's end: the hub's one-job wait, the session's cap plus a margin. form="job": the
+    # entry's record is the FULL record whether settled or not, built once — the checks below
+    # read it, and job_requests and job_log read the rows beside it.
+    out = await hub.wait([job_id], timeout_s + _WAIT_MARGIN_S, form="job")
+    gave_up = ""
+    if "jobs" in out and not out["jobs"][0]["settled"]:
+        # still running at the cap: the smoke leaves no job behind it. Cancel it as the
+        # server's cancel tool does (launch.cancel) and read the settled record through the
+        # settle hold (a wait with no cap of its own), so the row is terminal before the
+        # session closes; the first line then says what the job was stopped as.
+        await launch.cancel(job_id)
+        out = await hub.wait([job_id], 0, form="job")
+        gave_up = f"; it did not finish within {timeout_s + _WAIT_MARGIN_S:.0f} s and was cancelled"
+    record: dict[str, Any] = out["jobs"][0]["record"] if "jobs" in out else {}
+
+    status = record.get("status")
     checks: list[Check] = [Check(
         "job row terminal and succeeded",
-        row is not None and row["status"] == "succeeded",
-        f"job {job.id}: status={row['status'] if row is not None else 'no row'}"
-        + (f", error={row['error']}" if row is not None and row["error"] else ""),
+        status == "succeeded",
+        f"job {job_id}: status={status or 'no record'}"
+        + (f", error={record['error']}" if record.get("error") else "") + gave_up,
     )]
 
-    n200 = conn.execute(
-        "SELECT COUNT(*) FROM requests WHERE job_id = ? AND http_status = 200", (job.id,)
-    ).fetchone()[0]
-    n_req = conn.execute("SELECT COUNT(*) FROM requests WHERE job_id = ?", (job.id,)).fetchone()[0]
+    reqs = await hub.job_requests(job_id)
+    by_status = reqs.get("by_status") or {}
+    n200 = by_status.get("200", 0)
+    n_req = reqs.get("total", 0)
     checks.append(Check(
         "requests row for the job (200)", n200 >= 1,
         f"{n_req} request row(s), {n200} with http_status 200",
     ))
 
-    shells = harness_tools.vocabulary(job.harness).names("shell")  # Epic 6.5: Bash, for this Claude Code job
-    n_bash = conn.execute(
-        "SELECT COUNT(*) FROM tool_calls WHERE job_id = ? AND tool IN ("
-        + ", ".join("?" * len(shells)) + ")", (job.id, *shells),
-    ).fetchone()[0]
-    n_tools = conn.execute("SELECT COUNT(*) FROM tool_calls WHERE job_id = ?", (job.id,)).fetchone()[0]
+    shells = harness_tools.vocabulary(record.get("harness")).names("shell")  # Epic 6.5: Bash, for this Claude Code job
+    tool_counts = record.get("tool_counts") or {}
+    n_bash = sum(tool_counts.get(t, {}).get("calls", 0) for t in shells)
+    n_tools = record.get("tool_calls", 0)
     checks.append(Check(
         "tool_calls row for the job (Bash)", n_bash >= 1,
         f"{n_tools} tool-call row(s), {n_bash} for Bash",
@@ -255,19 +210,21 @@ async def real_job(
     # the year must appear where ``date``'s report lands — an assistant line or a tool result.
     # The whole transcript would also match the runner's own [start]/[init] lines when the cwd
     # is date-shaped (a worktree named 20261029-...: the live run showed exactly that).
-    report = [ln for ln in job.transcript_tail(0).splitlines() if ln.startswith(("[assistant]", "[result]"))]
+    log = await hub.job_log(job_id, tail_lines=0)
+    report = [ln for ln in (log.get("transcript") or "").splitlines()
+              if ln.startswith(("[assistant]", "[result]"))]
     date_line = next((ln for ln in report if re.search(r"20\d\d", ln)), None)
     checks.append(Check(
         "transcript has a date-shaped line", date_line is not None,
         date_line[:120] if date_line else "no 20\\d\\d in the assistant/result lines",
     ))
 
-    if row is not None:
-        usage: dict[str, Any] = derive.summary_from_row(conn, row)["usage"]
+    if record:
+        usage: dict[str, Any] = record.get("usage") or {}
         nonzero = sum(usage.values()) if usage else 0
         checks.append(Check("summary usage totals non-zero", nonzero > 0, f"usage={usage}"))
     else:
-        checks.append(Check("summary usage totals non-zero", False, "no job row to summarize"))
+        checks.append(Check("summary usage totals non-zero", False, "no job record to summarize"))
     return checks
 
 
@@ -364,17 +321,24 @@ async def _run(a: argparse.Namespace) -> int:
     else:
         cl.extend(await direct_requests(res.endpoint, res.served_model, n=a.requests))
 
-    # 3.5 review F2: the store's mcp_servers row must read stopped on every exit path —
-    # including a raise out of the checks — or it ages out by heartbeat and the status line
-    # calls a finished smoke live for 60 s. close() is idempotent and never raises.
-    store = JobStore()
+    # The session, opened and closed through the hub's acts exactly as the server does it
+    # (server.py's _startup_writes and _close_session, the one pattern): the row is filled with
+    # the transport named and, on this first open, the config path and the lost sweep. 3.5
+    # review F2's rule stands — the row must read stopped on every exit path, including a raise
+    # out of the checks, or it ages out by heartbeat and the status line calls a finished smoke
+    # live for 60 s (close_session is idempotent and never raises: store.close is). The states
+    # half reads through the process's store; the job half goes through launch (7.10f).
+    hub = boot.local()
+    hub.open_session({"transport": "smoke"})
     try:
-        conn = store.conn
+        conn = boot.store.conn
         cl.extend(await down_state(conn, reg=reg))
         cl.extend(await live_tick(conn, reg, res.endpoint))
         if not a.skip_job:
-            shim = Shim(lambda jid: store.jobs.get(jid), endpoint_lookup=lambda name: reg.endpoints.get(name))
-            cl.extend(await real_job(reg, store, shim, a.endpoint, a.model, a.timeout_s))
+            # the beat loop from the job on: launch's, for the process's life (7.10f: the
+            # smoke's own _beat went with the hand-built job)
+            launch.keep_alive()
+            cl.extend(await real_job(a.endpoint, a.model, a.timeout_s))
         else:
             cl.append(Check("real job through run_job", True, "skipped (--skip-job): rows checked are the requests and states only"))
 
@@ -382,7 +346,7 @@ async def _run(a: argparse.Namespace) -> int:
         print(cl.render(), flush=True)
         return exit_code(cl)
     finally:
-        store.close()
+        hub.close_session(hub.session_id)
 
 
 def main(argv: list[str] | None = None) -> None:

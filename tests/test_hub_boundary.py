@@ -332,6 +332,35 @@ def test_job_log_act_own_job_another_processs_job_unknown_id_bad_argument(hub_st
     assert asyncio.run(hub.job_log(mine.id, tail_lines=-1))["error"] == "bad_argument"
 
 
+def test_job_requests_act_counts_by_status_unknown_id_any_job_and_the_round_trip(hub_store):
+    """Story 7.10f's new view, beside job_log's: a job with three request rows of two statuses,
+    a job with none, the NULL status under ``none``, another server's job (the row path answers
+    the same), the unknown id — and the data-only round trip: under the suite's CHECK_DATA every
+    reply below IS the round-tripped one (the decorator raises on anything not plain data), so
+    each equality against a plain dict is the check itself."""
+    hub = core.Hub(lambda: hub_store)
+
+    mine = _new_job(hub_store)
+    for status in (200, 200, 500):
+        mine.record_request({"path": "/v1/messages", "t": 1.0, "status": status, "stream": False})
+    out = asyncio.run(hub.job_requests(mine.id))
+    assert out == {"total": 3, "by_status": {"200": 2, "500": 1}}
+    assert out == json.loads(json.dumps(out))  # the round trip changed nothing a caller sees
+
+    bare = _new_job(hub_store)
+    assert asyncio.run(hub.job_requests(bare.id)) == {"total": 0, "by_status": {}}
+
+    unstatused = _new_job(hub_store)
+    unstatused.record_request({"path": "/v1/messages", "t": 1.0, "status": None, "stream": False})
+    assert asyncio.run(hub.job_requests(unstatused.id)) == {"total": 1, "by_status": {"none": 1}}
+
+    foreign = _new_job(hub_store)
+    foreign.record_request({"path": "/v1/messages", "t": 1.0, "status": 200, "stream": False})
+    del hub_store.jobs[foreign.id]  # the row is all a second process's job leaves here
+    assert asyncio.run(hub.job_requests(foreign.id)) == {"total": 1, "by_status": {"200": 1}}
+
+    out = asyncio.run(hub.job_requests("nosuchid"))
+    assert out["error"] == "unknown_job" and "nosuchid" in out["message"]
 def test_status_view_act_answers_collect_over_live_rows(hub_store):
     """Story 7.10c (spec point 7): the act takes no caller and answers the same read as
     ``status.collect`` — one store with a queued, a running and a finished job — and the dict

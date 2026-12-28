@@ -336,8 +336,8 @@ async def run_job(grant: dict[str, Any], acts: Any) -> None:
 
     ``acts`` is any object with ``report(events)``, ``async begin()``, ``async finish(diff)``
     and ``close(ending)``, already aimed at the job (server.py builds the four one-liners over
-    ``Hub``; ``tests/sessions.py`` and ``monitor/smoke.py`` compose them from the hub bodies
-    directly). Nothing here names a ``Job``, the store, the registry or the router (the
+    ``Hub``; ``tests/sessions.py`` composes them from the hub bodies directly). Nothing here
+    names a ``Job``, the store, the registry or the router (the
     boundary test holds the line): the start is ``begin``, the session's writes ride
     ``report``, the ending is ``end``/``finish``/``close`` in that order (spec design
     review 18).
