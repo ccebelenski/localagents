@@ -1,8 +1,9 @@
 """The hub's own tick (Epic 7, story 7.5): one tick of periodic work over the store.
 
 Everything ``server._sample_tick`` did AFTER its heartbeat lives here — the load sample into
-``endpoint_load``, the stall scan, the repair of this process's settled drops. The heartbeat
-went the other way: it belongs to the session, and the ``beat`` act is where it lives now.
+``endpoint_load``, the stall scan, the repair of this process's settled drops, and (story
+7.9d) the bounded retry of a settled job's stale row. The heartbeat went the other way: it
+belongs to the session, and the ``beat`` act is where it lives now.
 The loop around one tick (``except Exception: pass``, sleep ``LOAD_SAMPLE_S``) is the hub's
 (``Hub._tick_forever``), started by ``beat``; tests call exactly one ``tick_once``.
 
@@ -30,6 +31,10 @@ LOAD_SAMPLE_S = 10.0
 # then once in this many seconds, never on every tick: it lists and stats every job directory.
 PRUNE_EVERY_S = 3600.0
 _pruned_at: float | None = None  # time.monotonic() of the last sweep that was started
+# story 7.9d: how many tries the tick gives a settled job's stale row before the give-up line
+# and no further tries. A tick is LOAD_SAMPLE_S (10 s), so six tries is a minute of ticks;
+# the operator's decision: bounded retries, then "it's a manual restart" — the line says so.
+ROW_RETRY_MAX = 6
 
 
 async def tick_once(store: JobStore, reg: Registry) -> None:
@@ -39,8 +44,11 @@ async def tick_once(store: JobStore, reg: Registry) -> None:
     requests, the server's queue depth and our sessions; idle servers write no load rows: old
     ones age out by ``updated``); run the stall scan here (§7 "Stalled sessions": once per stall
     episode, nothing cancelled), independent of the queue, so a stalled session is flagged
-    even while nothing is queued behind it; and repair this process's settled jobs whose drop
-    write failed at the drop, before the phantom queue entry blocks its endpoint for good.
+    even while nothing is queued behind it; repair this process's settled jobs whose drop
+    write failed at the drop, before the phantom queue entry blocks its endpoint for good;
+    and retry the stale row of every other settled job this process holds (story 7.9d), a
+    bounded number of times, so a terminal write that failed at a locked database does not
+    strand the row ``running`` for good.
 
     The heartbeat this function used to open with is the session act ``beat`` now, so one tick
     of the hub does the same work on the same schedule and nothing else; a failure anywhere
@@ -64,6 +72,7 @@ async def tick_once(store: JobStore, reg: Registry) -> None:
         store.record_endpoint_load(loads)
     await dispatch.stall_scan(store, store.conn, reg, time.time())
     _repair_settled_drops(store)
+    _retry_stale_rows(store)
     await _prune_if_due(reg)
 
 
@@ -129,3 +138,50 @@ def _repair_settled_drops(store: JobStore) -> None:
             dispatch.notify()  # a blocked head may have freed: the waiting loops wake now
         except Exception as e:  # noqa: BLE001 -- the tick must not die on a locked database
             j._log_safe(f"[queue-repair] retry failed: {type(e).__name__}: {e}")
+
+
+def _retry_stale_rows(store: JobStore) -> None:
+    """Story 7.9d: a settled job whose LAST row write failed — the database locked past its
+    busy timeout at the runner's close (``hub/run.py``: the settle, then ``job.changed()``) —
+    is over in memory with its row ``running`` for good: the row counts against its endpoint's
+    sessions (``live.SESSIONS``), the status line shows it running, and the next start's lost
+    sweep marks the finished job ``lost``. ``Job._row_update`` records the swallowed write on
+    the record (``_row_stale``); every tick, each job this store holds that is settled and
+    whose row the record says is stale gets its write retried through ``j.changed()`` — the
+    one writer, no second UPDATE — up to ``ROW_RETRY_MAX`` tries, then one give-up line and
+    the count is the guard (the operator's decision: bounded retries, then a manual restart).
+
+    A ``dropped`` job is ``_repair_settled_drops``'s first — it owns the row AND the queue
+    entry — so this never touches one and the two repairs act on disjoint jobs; a job that is
+    not settled is never touched here either: a running job's next state write is its own
+    retry."""
+    conn = store.conn
+    for j in list(store.jobs.values()):
+        if not j.settled or not j._row_stale or j.status == "dropped":
+            continue
+        if j._row_retries >= ROW_RETRY_MAX:
+            continue  # the count is the guard: the give-up line is written, no further tries
+        j._row_retries += 1
+        try:
+            j.changed()
+            failed = j._row_stale  # the record's own answer: the write was swallowed or not
+        except Exception:  # noqa: BLE001 -- changed() swallows its own failures; a belt, and the try still counts
+            failed = True
+        if not failed:
+            j._log_safe(f"[db-repair] the job's row was written on retry {j._row_retries}")
+            # as the drop repair notifies: a session slot the row was holding is free now —
+            # live.SESSIONS counted the row while it read running — so the waiting loops
+            # wake now instead of at their next poll
+            dispatch.notify()
+        elif j._row_retries >= ROW_RETRY_MAX:
+            # the last allowed retry failed: say it once, name what the row reads (the drop
+            # repair's bad-day guard; a row that cannot be read is "unreadable") and stop —
+            # every failed try has written _row_update's own [db-error] line, not suppressed
+            try:
+                row = conn.execute("SELECT status FROM jobs WHERE id = ?", (j.id,)).fetchone()
+                reads = row["status"] if row is not None else "unreadable"
+            except (sqlite3.Error, db.SchemaError):  # the database is having its own bad day
+                reads = "unreadable"
+            j._log_safe(f"[db-error] the job's row could not be written after {j._row_retries}"
+                        f" retries: it reads {reads} and the job is {j.status}; restart the"
+                        " server to clear it")

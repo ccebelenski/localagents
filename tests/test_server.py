@@ -1218,6 +1218,160 @@ def test_sampler_repairs_a_settled_job_whose_drop_write_failed(reg, tmp_path, mo
     assert admitted is not None                   # and the entry behind it admits now
 
 
+# --- story 7.9d: a settled job whose last row write failed gets it retried ------------------
+
+
+def _lock_the_database(store):
+    """The locked database at the write: a second connection to the same file holds
+    BEGIN IMMEDIATE (the race pattern of tests/router/test_queue.py), so every write from
+    the store's connection fails once its busy timeout passes — and the timeout is patched
+    short on the store's own connection, so a failed write costs milliseconds, not the
+    production BUSY_TIMEOUT_MS. Reads are untouched (WAL)."""
+    from localagents import db
+
+    lock = db.open_db()
+    lock.execute("BEGIN IMMEDIATE")
+    store.conn.execute("PRAGMA busy_timeout = 50")
+    return lock
+
+
+def _unlock(lock):
+    lock.execute("ROLLBACK")
+    lock.close()
+
+
+def _job_transcript(job):
+    p = Path(job.log_dir, "transcript.txt")
+    return p.read_text() if p.exists() else ""
+
+
+def _row_status(store, job):
+    return store.conn.execute("SELECT status FROM jobs WHERE id = ?",
+                              (job.id,)).fetchone()["status"]
+
+
+async def _one_tick(reg):
+    await hub_tick.tick_once(server.store, reg)
+
+
+def _settled_job_with_a_failed_last_write(store):
+    """The defect's shape (story 7.9d): a job whose runner's close settled it and then failed
+    its LAST row write — the database locked past its busy timeout — leaves the job over in
+    memory (settled, terminal status) and its row `running` for good, the record saying so
+    (``_row_stale``). The lock is still held when this returns; the caller releases it (or
+    holds it across the tries)."""
+    job = store.new(
+        task="t", model="default-model", endpoint="first", base_url="http://first:8080",
+        backend="llama.cpp", host="local", cwd="/tmp", run_cwd="/tmp", isolation="none",
+    )
+    job.status, job.started_at = "running", time.time()
+    job.changed()  # the row reads running
+    lock = _lock_the_database(store)
+    _settle(job)   # as the runner's close: the status is final, the done event is set
+    job.changed()  # the LAST write: swallowed — its [db-error] line, the flag set
+    return job, lock
+
+
+def test_the_tick_retries_a_settled_job_whose_last_row_write_failed(reg):
+    """Story 7.9d: the row write that fails at the runner's close is one [db-error] line and
+    nothing else — the job is over in memory with its row `running` for good: it counts
+    against its endpoint's sessions (live.SESSIONS), the status line shows it running, and
+    the next start's lost sweep marks the finished job lost. The record says so now
+    (``_row_stale``), and the tick retries the write through ``j.changed()`` — the one
+    writer: the retry lands, the flag clears, the [db-repair] line says so, the row reads
+    terminal."""
+    job, lock = _settled_job_with_a_failed_last_write(server.store)
+    assert job.settled and job._row_stale
+    assert _row_status(server.store, job) == "running"  # the defect: the row says running
+    _unlock(lock)
+    asyncio.run(_one_tick(reg))
+    assert _row_status(server.store, job) == "succeeded"  # the retry wrote the terminal row
+    assert job._row_stale is False and job._row_retries == 1
+    t = _job_transcript(job)
+    assert "[db-repair] the job's row was written on retry 1" in t
+    assert "[db-error] job row update" in t  # the failed write's own line, as today
+
+
+def test_the_tick_gives_up_on_a_stale_row_once_the_tries_are_spent(reg):
+    """The decision's bounds: retry a fixed number of times, then say so once and stop. The
+    database locked for ROW_RETRY_MAX ticks: the give-up line is written exactly once — the
+    row's status read with the drop repair's bad-day guard — and a further tick, even with
+    the database free, tries nothing: the count on the record is the guard. Each failed try
+    still writes _row_update's own [db-error] line; the retry does not suppress it."""
+    job, lock = _settled_job_with_a_failed_last_write(server.store)
+    try:
+        async def go():
+            for _ in range(hub_tick.ROW_RETRY_MAX):
+                await hub_tick.tick_once(server.store, reg)
+
+        asyncio.run(go())
+        t = _job_transcript(job)
+        assert t.count("[db-error] the job's row could not be written after") == 1
+        assert (f"after {hub_tick.ROW_RETRY_MAX} retries: it reads running"
+                " and the job is succeeded") in t
+        assert "restart the server to clear it" in t
+        assert "[db-repair]" not in t  # nothing landed: no repair line
+        assert t.count("[db-error] job row update") == 1 + hub_tick.ROW_RETRY_MAX
+        assert job._row_retries == hub_tick.ROW_RETRY_MAX and job._row_stale
+    finally:
+        _unlock(lock)
+    # a further tick with the database free: the count is the guard, nothing is tried
+    before = _job_transcript(job)
+    asyncio.run(_one_tick(reg))
+    assert _job_transcript(job) == before  # not one new line
+    assert job._row_retries == hub_tick.ROW_RETRY_MAX
+    assert _row_status(server.store, job) == "running"  # and the row still reads running
+
+
+def test_a_running_job_with_a_stale_row_is_not_touched_by_the_retry(reg):
+    """A job that is not settled is never the retry's: a running job's next state write is
+    its own retry (the runner's, at its own pace). The tick leaves its stale row alone."""
+    job = server.store.new(
+        task="t", model="default-model", endpoint="first", base_url="http://first:8080",
+        backend="llama.cpp", host="local", cwd="/tmp", run_cwd="/tmp", isolation="none",
+    )
+    job.status, job.started_at = "running", time.time()
+    job.changed()  # lands: the row reads running
+    lock = _lock_the_database(server.store)
+    try:
+        job.last_activity = "a write that fails"
+        job.changed()  # swallowed: the flag is set, but the job is NOT settled
+    finally:
+        _unlock(lock)
+    assert job._row_stale and not job.settled
+
+    asyncio.run(_one_tick(reg))  # the database is free: a settled stale job would be retried
+
+    assert job._row_stale is True  # untouched: the retry is for settled jobs only
+    assert job._row_retries == 0
+    assert "[db-repair]" not in _job_transcript(job)
+
+
+def test_a_settled_job_with_a_clean_row_costs_no_write(reg):
+    """The retry is for stale rows only: a settled job whose row holds its latest state is
+    not written again — no UPDATE touches its row, no line, no count."""
+    job = server.store.new(
+        task="t", model="default-model", endpoint="first", base_url="http://first:8080",
+        backend="llama.cpp", host="local", cwd="/tmp", run_cwd="/tmp", isolation="none",
+    )
+    job.status, job.started_at = "running", time.time()
+    job.changed()
+    _settle(job)
+    job.finished_at = time.time()
+    job.changed()  # the terminal write lands: the flag stays False
+    assert not job._row_stale
+    before = server.store.conn.execute("SELECT updated FROM jobs WHERE id = ?",
+                                       (job.id,)).fetchone()["updated"]
+
+    asyncio.run(_one_tick(reg))
+
+    after = server.store.conn.execute("SELECT updated FROM jobs WHERE id = ?",
+                                      (job.id,)).fetchone()["updated"]
+    assert after == before  # not one write touched the row
+    assert job._row_retries == 0
+    assert "[db-repair]" not in _job_transcript(job)
+
+
 def test_endpoint_auto_with_a_named_model_is_bad_argument(routed, tmp_path):
     """Fold 2: a router entry named as `endpoint` together with a real `model` was silently
     ignored (the router won). It is a contradiction now: bad_argument, naming both. The

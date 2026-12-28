@@ -291,6 +291,14 @@ class Job:
     _sampling_call: dict[str, Any] | None = field(default=None, repr=False)
     _done: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
     _conn: sqlite3.Connection | None = field(default=None, repr=False)  # the store's db connection
+    # story 7.9d: whether the row holds this record's latest state — ``_row_update`` records
+    # it: True after a write the database swallowed (its [db-error] line), False after one
+    # that landed, so the record always knows whether its row is behind. The tick's bounded
+    # retry (hub/tick.py) reads it; runtime state, not a row fact: repr off like this block.
+    _row_stale: bool = field(default=False, repr=False)
+    # story 7.9d: how many times the tick has retried this job's stale row; ROW_RETRY_MAX
+    # (hub/tick.py) is the guard — the count IS the guard, the give-up line's last word.
+    _row_retries: int = field(default=0, repr=False)
     _pending_tools: dict[str, int] = field(default_factory=dict, repr=False)  # tool_use_id -> rowid of its tool_calls row (spec write rule)
 
     # metrics columns written from Job.metrics (derive's one list, which reads them back); the
@@ -394,11 +402,17 @@ class Job:
         # live attributes keep what the session said.
         return {k: db.utf8_clean(v) for k, v in m.items()}
 
-    def _row_update(self) -> None:
+    def _row_update(self) -> bool:
+        """This record's state to its row, and the outcome onto the record (story 7.9d): True
+        when the UPDATE committed, False when the write was swallowed (either handler — the
+        ``[db-error]`` line as today) or the job has no connection. ``_row_stale`` is True
+        after a failed write and False after one that landed, so the record always knows
+        whether its row holds its latest state; the tick's bounded retry (hub/tick.py) acts
+        on that. ``changed()`` keeps returning None for its callers."""
         if self._conn is None:
-            return  # a Job built outside JobStore.new has no row
-        m = self.row_mapping()
+            return False  # a Job built outside JobStore.new has no row
         try:
+            m = self.row_mapping()  # inside the guard: its failure is a swallowed write too
             with db.immediate(self._conn):
                 self._conn.execute(
                     f"UPDATE jobs SET {', '.join(f'{c} = ?' for c in self._ROW_UPDATE_COLUMNS)}"
@@ -408,12 +422,18 @@ class Job:
                 )
         except sqlite3.Error as e:
             # the database observes the job; a locked or broken db must never fail the job itself
+            self._row_stale = True
             self._log_safe(f"[db-error] job row update: {e}")
+            return False
         except Exception as e:  # noqa: BLE001
             # the same rule held to every escape (7.9c): a failure that is not sqlite's — the
             # record_transcript docstring's reason, "an escaping MemoryError or bug would
             # strand the row `running` for good" — is one line too, with the type named
+            self._row_stale = True
             self._log_safe(f"[db-error] job row update: {type(e).__name__}: {e}")
+            return False
+        self._row_stale = False  # the row holds the latest state again
+        return True
 
     def record_tool_call(self, t: float, tool: str, tool_use_id: str, input_text: str | None) -> None:
         """One ``tool_calls`` row per ToolUseBlock. The ``input_text`` follows the current input

@@ -114,7 +114,8 @@ def close(job: "Job", ending: dict[str, Any]) -> None:
     Never raises, and the done event is set even when the transcript row or the row write
     fails: the inner ``finally`` reaches the settle and the row write through any failure, and
     what escapes is one transcript line. A job whose tail stops early stays ``running`` in
-    its row for good — that is the stranding this promise is against."""
+    its row — that is the stranding this promise is against; a row write that failed here
+    is retried by the hub's tick a bounded number of times (hub/tick.py, story 7.9d)."""
     if not isinstance(ending, dict):
         ending = {}  # a caller's bug: decided as an ending that names no status
     try:

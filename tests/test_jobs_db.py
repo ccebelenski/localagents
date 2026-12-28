@@ -232,6 +232,81 @@ def test_db_error_does_not_break_changed(monkeypatch, tmp_path):
     assert "[db-error]" in job.transcript_tail()
 
 
+# --- story 7.9d step 1: the row write says whether it landed -------------------------------
+
+
+def test_a_landed_row_write_leaves_the_record_knowing_its_row_holds_it(monkeypatch, tmp_path):
+    """The UPDATE committed: ``_row_update`` answers True, and the record says its row holds
+    its latest state (``_row_stale`` False). ``changed()`` keeps answering its callers None."""
+    store = _store(monkeypatch, tmp_path)
+    job = _new(store)
+    job.status, job.started_at = "running", time.time()
+    assert job.changed() is None
+    assert job._row_update() is True
+    assert job._row_stale is False
+
+
+def test_a_swallowed_row_write_is_recorded_on_the_record(monkeypatch, tmp_path):
+    """A swallowed write — either handler — sets ``_row_stale`` and writes the line as today;
+    ``_row_update`` answers False. The record then knows its row does not hold its state,
+    which is what hub/tick.py's bounded retry (step 2) acts on."""
+    store = _store(monkeypatch, tmp_path)
+    job = _new(store)
+    job.status, job.started_at = "running", time.time()
+
+    @contextmanager
+    def boom(conn):
+        raise sqlite3.OperationalError("database is locked")
+        yield  # unreachable; makes this a context manager
+
+    monkeypatch.setattr(jobs.db, "immediate", boom)
+    assert job.changed() is None  # the callers get nothing, as ever
+    assert job._row_update() is False
+    assert job._row_stale is True
+    assert "[db-error] job row update: database is locked" in job.transcript_tail()
+
+
+def test_a_later_row_write_that_lands_clears_the_record(monkeypatch, tmp_path):
+    """The flag is the record's answer about its LATEST write, not a latch: a write that
+    fails sets it, and a later write that lands clears it."""
+    store = _store(monkeypatch, tmp_path)
+    job = _new(store)
+    job.status, job.started_at = "running", time.time()
+    assert job._row_update() is True
+    assert job._row_stale is False
+
+    fired = []
+    real = jobs.db.immediate
+
+    @contextmanager
+    def once_locked(conn):
+        if not fired:  # the first write fails; the next one goes through for real
+            fired.append(1)
+            raise sqlite3.OperationalError("database is locked")
+        with real(conn) as c:
+            yield c
+
+    monkeypatch.setattr(jobs.db, "immediate", once_locked)
+    job.last_activity = "a write that fails"
+    assert job._row_update() is False
+    assert job._row_stale is True
+    job.last_activity = "a write that lands"
+    assert job._row_update() is True
+    assert job._row_stale is False
+    row = store.conn.execute("SELECT last_activity FROM jobs WHERE id = ?", (job.id,)).fetchone()
+    assert row["last_activity"] == "a write that lands"
+
+
+def test_a_job_with_no_connection_has_no_row_to_go_stale():
+    """A Job built outside JobStore.new has no row: ``_row_update`` answers False (there is
+    no write to land or fail), and the record keeps its default — nothing was ever stale."""
+    job = jobs.Job(id="x", task="t", model="m", endpoint="e", base_url="b", cwd="c",
+                   run_cwd="c", isolation="none")
+    assert job._row_update() is False
+    assert job.changed() is None
+    assert job._row_stale is False
+
+
 def test_lookup_rows_reused_across_jobs(monkeypatch, tmp_path):
     store = _store(monkeypatch, tmp_path)
     a = _new(store)
@@ -670,3 +745,24 @@ def test_record_endpoint_load_writes_by_running_jobs_endpoint(monkeypatch, tmp_p
     job.changed()
     store.record_endpoint_load({"llamacpp": "0/2 slots"})
     assert store.conn.execute("SELECT load FROM endpoint_load").fetchone()[0] == "2/2 slots"
+
+
+def test_a_row_mapping_that_raises_is_a_swallowed_write_like_any_other(monkeypatch):
+    """Rule: every failure of the row write is the same swallowed write (review of 7.9d: the
+    mapping was built outside the guard, so its failure escaped with no line and left the
+    record believing its row was current, and a terminal write lost that way was never
+    retried)."""
+    store = jobs.JobStore()
+    try:
+        job = store.new(task="t", model="m", endpoint="e", base_url="http://x:1", cwd="/srv",
+                        run_cwd="/srv", isolation="none", backend="llama.cpp", host="local")
+
+        def boom():
+            raise TypeError("the mapping died")
+
+        monkeypatch.setattr(job, "row_mapping", boom)
+        assert job._row_update() is False
+        assert job._row_stale is True
+        assert "[db-error] job row update: TypeError: the mapping died" in job.transcript_tail()
+    finally:
+        store.close()
