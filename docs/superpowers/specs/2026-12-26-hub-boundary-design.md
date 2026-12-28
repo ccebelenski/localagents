@@ -598,21 +598,23 @@ against the lines it cites and changes or sharpens the tables above.
       live. Named consequence: the gates judge the brief as it was at submit, where today
       they read the file again at the finish, so a pointer file edited, created or deleted
       while the job runs is judged differently.
-    - *`status_view()` (7.10c).* `collect` moves to `hub/status_view.py` and answers
-      `{"entries", "loads"}`, taking no caller (point 7). The status line runs every few
-      seconds in its own short process and has 100 ms: importing `hub/core.py` costs 105 to
-      120 ms against 25 to 28 ms for `status.py` (measured three times by the review), so
-      the status line calls the module's function directly and `Hub.status_view` is the same
-      function behind the data check. A test holds the module's import cost. The pure
-      helpers both sides use (`_job_root`, `_n`, `with_queued` and the text helpers the tick
-      and the monitor import) stay in `status.py`; `hub/status_view.py` imports them at
-      load, and `status.py` imports `hub/status_view.py` inside the two functions that call
-      it, so there is no cycle at load. Every failure of the read, whatever its type, is
-      raised as one exception of the hub's, `HubUnavailable`, and the renderer catches that
-      where it lists five types today (two of them for a corrupt row's values, one for the
-      directory). Two pure functions leave forbidden modules for shared ones: the
-      process-ancestry walk (`db.session_pid`) and the elapsed-span rule
-      (`derive.elapsed_span`); `db` and `derive` import them back.
+    - *`status_view()` (7.10c).* `collect` moves to `hub/status_view.py` with everything
+      only it and its helpers use, keeps its `(now, conn)` arguments and its pair of
+      results, and `Hub.status_view()` answers the same read as `{"entries", "loads"}`,
+      taking no caller (point 7). The status line runs every few seconds in its own short
+      process and has 100 ms: importing `hub/core.py` costs 105 to 120 ms against 25 to
+      28 ms for `status.py` (measured three times by the review), so the status line imports
+      the module's function directly. A test holds the module's import cost. The module
+      imports what `status.py` imports today and nothing of the job side. The helpers both
+      sides use (`_job_root`, `_n`, `with_queued`, the sample's reader and its text) move
+      with it, and `status.py` imports them from there by name, so the tick and the monitor
+      still find them on `status` and there is no cycle at load. The renderer catches every
+      exception of the read where it lists five types today (two of them for a corrupt row's
+      values, one for the directory): its rule is that it never prints a traceback, and one
+      type it did not list, a `TypeError` over a corrupt value, prints one today. Two pure
+      functions leave forbidden modules for shared ones: the process-ancestry walk
+      (`db.session_pid`) and the elapsed-span rule (`derive.elapsed_span`); `db` and
+      `derive` import them back.
     - *The router's tools call acts (7.10d).* Six of the seven tools keep their argument
       checks, their file reads and their replies' wording, and call acts whose bodies are
       the rest of today's tool, moved to `hub/routing.py`: `definitions_get()`,
