@@ -26,9 +26,17 @@ def settle(job: Job, *, transcript: bool) -> None:
     A granted turn stays granted: the handover happened, and what the front does with a
     granted turn that then dies before ``run_job``'s first line is the settle's and the
     turn's own story (spec point 15: ``wait_turn`` is the only writer of ``waiting`` and
-    ``granted``, this the only writer of ``ended``)."""
+    ``granted``, this the only writer of ``ended``).
+
+    The done event is set on every path out (7.9c): ``record_transcript`` reports its own
+    failures but keeps a last resort that can itself fail, and a waiter left hanging past
+    this call runs to its timeout over a job that is over. An exception may still propagate
+    after the event, to the callers that know what to do with one (``hub/run.py``'s ``close``
+    turns it into a line, the dispatch ones log it and their loops read the settled record)."""
     if job._turn != "granted":
         job._turn = "ended"
-    if transcript:
-        job.record_transcript()
-    job._done.set()
+    try:
+        if transcript:
+            job.record_transcript()
+    finally:
+        job._done.set()

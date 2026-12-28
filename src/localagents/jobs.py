@@ -351,7 +351,7 @@ class Job:
         ``model``, ``endpoint``, ``base_url`` — which ``summary_from_row`` reads from the
         mapping when present and derives when absent (a row read from the database never has
         them). Why memory may differ there is said at each branch in the builder."""
-        return {
+        m = {
             "id": self.id,
             "mcp_server_id": self.mcp_server_id,
             "endpoint_id": self.endpoint_id,
@@ -388,6 +388,11 @@ class Job:
             "endpoint": self.endpoint,
             "base_url": self.base_url,
         }
+        # text as it can be stored and sent (7.9c): a lone surrogate from the session becomes
+        # U+FFFD here, in the one mapping the row writes and the record are both built from,
+        # so neither the database nor a reply's encoder ever refuses a job for its text. The
+        # live attributes keep what the session said.
+        return {k: db.utf8_clean(v) for k, v in m.items()}
 
     def _row_update(self) -> None:
         if self._conn is None:
@@ -398,11 +403,17 @@ class Job:
                 self._conn.execute(
                     f"UPDATE jobs SET {', '.join(f'{c} = ?' for c in self._ROW_UPDATE_COLUMNS)}"
                     " WHERE id = ?",
+                    # the mapping's text is already what the database can hold (row_mapping, 7.9c)
                     [m[c] for c in self._ROW_UPDATE_COLUMNS] + [m["id"]],
                 )
         except sqlite3.Error as e:
             # the database observes the job; a locked or broken db must never fail the job itself
             self._log_safe(f"[db-error] job row update: {e}")
+        except Exception as e:  # noqa: BLE001
+            # the same rule held to every escape (7.9c): a failure that is not sqlite's — the
+            # record_transcript docstring's reason, "an escaping MemoryError or bug would
+            # strand the row `running` for good" — is one line too, with the type named
+            self._log_safe(f"[db-error] job row update: {type(e).__name__}: {e}")
 
     def record_tool_call(self, t: float, tool: str, tool_use_id: str, input_text: str | None) -> None:
         """One ``tool_calls`` row per ToolUseBlock. The ``input_text`` follows the current input
@@ -419,7 +430,9 @@ class Job:
                 cur = self._conn.execute(
                     "INSERT INTO tool_calls (job_id, t, tool, tool_use_id, input, is_error, finished)"
                     " VALUES (?, ?, ?, ?, ?, NULL, NULL)",
-                    (self.id, t, tool, tool_use_id, input_text),
+                    # the input is the session's text (7.9c): what cannot be encoded is
+                    # replaced at the row, the insert happens
+                    (self.id, t, tool, tool_use_id, db.utf8_clean(input_text)),
                 )
                 self._pending_tools[tool_use_id] = cur.lastrowid
         except sqlite3.Error as e:
@@ -497,12 +510,18 @@ class Job:
 
     def _log_safe(self, text: str) -> None:
         """A transcript line that must not raise: a failing write (ENOSPC, a read-only state
-        directory) falls back to stderr. The one copy (3.11a row 2): the runner's finally
-        steps, the server's shim_port line and this store's own error lines all call it."""
+        directory) falls back to stderr, and a stderr that cannot take the line either (a
+        closed pipe) is swallowed — the fallback is the last carrier, and a raise from it
+        would strand what the line sits inside (7.9c: the settle behind
+        ``record_transcript``). The one copy (3.11a row 2): the runner's finally steps, the
+        server's shim_port line and this store's own error lines all call it."""
         try:
             self.log_text(text)
         except Exception as e:  # noqa: BLE001
-            print(f"localagents: job {self.id}: {text} (transcript write failed: {e})", file=sys.stderr)
+            try:
+                print(f"localagents: job {self.id}: {text} (transcript write failed: {e})", file=sys.stderr)
+            except Exception:  # noqa: BLE001
+                pass  # a dead stderr: the line has nowhere left to go, and never a raise
 
     @property
     def done(self) -> bool:

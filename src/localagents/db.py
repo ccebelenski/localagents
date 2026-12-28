@@ -36,7 +36,7 @@ import time
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Callable, Iterator
+from typing import Any, Callable, Iterator
 
 from .paths import state_dir  # re-exported: db.state_dir is the long-standing name (7.8a moved it to paths)
 
@@ -960,6 +960,32 @@ def session_pid(start_pid: int | None = None) -> int | None:
 def new_uuid() -> str:
     """A uuid4 as text with dashes: ``mcp_servers.id`` and ``jobs.id``."""
     return str(uuid.uuid4())
+
+
+def utf8_clean(value: Any) -> Any:
+    """Text as the database can hold it: a ``str`` that encodes as UTF-8 passes through
+    unchanged; one carrying a character UTF-8 cannot encode — a lone surrogate, what
+    ``json.loads('"\\ud83d"')`` hands back for a tool call's echo text — comes back with each
+    such character replaced by U+FFFD. Any other value passes through untouched.
+
+    sqlite3 raises ``UnicodeEncodeError`` (not an ``sqlite3.Error``) when it binds such a
+    string: the row write carrying it fails, and because the value stays on the live record
+    every later write fails too, the terminal one included — the row would stay ``running``
+    and the job would hold its endpoint slot for good (7.9c). Text from a session therefore
+    never prevents a row write: what cannot be encoded is replaced and the write happens.
+    The live attributes keep what the session said. ``Job.row_mapping`` is where a job's
+    text passes through this, so the row and the record sent in a reply are both clean
+    (a reply's encoder refuses a lone surrogate as the database does); ``Job.record_tool_call``
+    binds its input through it at the statement."""
+    if not isinstance(value, str):
+        return value
+    try:
+        value.encode()
+        return value
+    except UnicodeEncodeError:
+        # a lone surrogate is the only character UTF-8 cannot encode, and an encoding failure
+        # is the only way here: the slow path walks a string that holds one, one U+FFFD each
+        return "".join(ch if not ("\ud800" <= ch <= "\udfff") else "\ufffd" for ch in value)
 
 
 @contextmanager

@@ -692,6 +692,63 @@ def test_a_failed_stall_flag_write_is_retried_and_never_stops_the_scan(two_rows,
     assert a.last_activity.startswith("stalled: no progress for 20 min")
 
 
+# --- item 9b (7.9c): the scan looks again after its probe ---------------------------------------
+
+def test_the_stall_scan_writes_nothing_for_a_job_that_ended_during_its_probe(two_rows, monkeypatch):
+    """RULE (7.9c): a decision made before a suspension is checked again after it. The runner's
+    ending sets the record terminal in memory before the finish step and the row write; with
+    the scan's probe in flight across that moment, the old ``changed()`` wrote a TERMINAL row
+    before the finish step's lines and the transcript row existed, and another server's
+    ``wait_job`` could return it as final — and a finished job kept ``stalled: no progress``
+    as its last activity (race review probe t/review79b-opus/p3_interleave.py)."""
+    from localagents.hub import report
+
+    reg, best, near = two_rows
+    a, b = _stalled_pair(reg)
+    conn = server.store.conn
+
+    async def probe(ep):
+        report.ended(a, "succeeded", None, time.time())  # memory only: the ending's own shape
+        return {"up": True}
+
+    monkeypatch.setattr(reg, "probe", probe)
+    asyncio.run(dispatch.stall_scan(server.store, conn, reg, time.time()))
+    row = conn.execute("SELECT status, last_activity FROM jobs WHERE id = ?", (a.id,)).fetchone()
+    assert row["status"] == "running"  # the terminal row belongs to the finish step, not here
+    assert row["last_activity"] == ""
+    assert a.last_activity == ""
+    assert a._stall_seen is None
+    assert "stalled" not in dispatch.read_ticket(conn, a.id)["flags"]
+    assert "[stalled]" not in a.transcript_tail()
+    assert b._stall_seen is not None  # the scan goes over the others, as its docstring says
+
+
+def test_the_stall_scan_writes_nothing_for_a_job_held_open_by_the_time_its_probe_returns(
+        two_rows, monkeypatch):
+    """RULE (7.9c), the held-open half: the harness reports its result and starts waiting on
+    a background task while the scan's probe is in flight. The scan's own rule gives a
+    held-open session no notice; the look again after the suspension applies it — no notice,
+    no flag, and ``_stall_seen`` stays unset so a real stall later still gets its one."""
+    reg, best, near = two_rows
+    a, b = _stalled_pair(reg)
+    conn = server.store.conn
+    calls = []
+
+    async def probe(ep):
+        if not calls:  # the first probe is a's; by its return the session holds its result open
+            calls.append(1)
+            a._after_result, a._tasks = True, {"b1": "sleep 3600"}
+        return {"up": True}
+
+    monkeypatch.setattr(reg, "probe", probe)
+    asyncio.run(dispatch.stall_scan(server.store, conn, reg, time.time()))
+    assert a._stall_seen is None
+    assert "stalled" not in dispatch.read_ticket(conn, a.id)["flags"]
+    assert a.last_activity == ""
+    assert "[stalled]" not in a.transcript_tail()
+    assert b._stall_seen is not None
+
+
 # --- item 10 (N4): an open tool call is activity now ------------------------------------------
 
 def test_an_open_tool_call_is_activity_now(two_rows):

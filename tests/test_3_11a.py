@@ -7,6 +7,7 @@ import json
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import httpx
@@ -337,6 +338,27 @@ def test_a_locked_database_on_a_full_disk_never_raises_out_of_a_row_writer(monke
     err = capsys.readouterr().err
     for what in ("job row update", "tool call insert", "tool result update", "record_request"):
         assert f"[db-error] {what}: database is locked" in err, what
+
+
+def test_log_safe_survives_a_stderr_that_cannot_take_the_line(monkeypatch):
+    """7.9c: ``_log_safe`` itself never raises. Its fallback print was the last unguarded step
+    on the ending's path (``record_transcript`` reports through it, and settle waits behind
+    that): with the database locked, the transcript file unwritable and stderr a closed pipe
+    — the race review's probe t/review79b-opus/p7_stderr.py — the print raised, escaped
+    ``record_transcript``, and the done event was never set. The session's copy of the rule
+    (``harnesses/session.py``, ``log_safe``) is guarded beside its own test."""
+    job = _store_job()
+
+    def no_disk(self, text):
+        raise OSError(28, "No space left on device")
+
+    class DeadPipe:
+        def write(self, *a):
+            raise BrokenPipeError(32, "Broken pipe")
+
+    monkeypatch.setattr(jobs.Job, "log_text", no_disk)
+    monkeypatch.setattr(sys, "stderr", DeadPipe())
+    job._log_safe("[cancel] nowhere left to say it")  # before the fix: BrokenPipeError escapes
 
 
 # --- row 4: a backend's usage that is not an object ------------------------------------------------

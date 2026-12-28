@@ -162,12 +162,17 @@ class Session:
         """A transcript line that must not raise (spec design review 18): the job side's
         copy of ``Job._log_safe``'s rule (jobs.py, the one wording — this is that rule read
         from the session's side), for the lines the runner writes after the session, where a
-        failed write must end in stderr and never strand the ending."""
+        failed write must end in stderr and never strand the ending — and a stderr that
+        cannot take the line either (a closed pipe, 7.9c) is swallowed too, the same last
+        carrier rule."""
         try:
             self.log_text(text)
         except Exception as e:  # noqa: BLE001
-            print(f"localagents: job {self.id}: {text} (transcript write failed: {e})",
-                  file=sys.stderr)
+            try:
+                print(f"localagents: job {self.id}: {text} (transcript write failed: {e})",
+                      file=sys.stderr)
+            except Exception:  # noqa: BLE001
+                pass  # a dead stderr: the line has nowhere left to go, and never a raise
 
     def log_event(self, obj: Any) -> None:
         """One raw SDK message. Off unless the grant said ``log_events`` — the rule

@@ -10,13 +10,14 @@ in the ending strands a job. The Hub acts' data-only round trip is pinned beside
 acts, at the bottom of this file."""
 
 import asyncio
+import contextlib
 import json
 from pathlib import Path
 
 import pytest
 
 from localagents import jobs
-from localagents.hub import core, run
+from localagents.hub import core, run, settle
 from localagents.registry import Endpoint, Resolution
 
 
@@ -257,6 +258,29 @@ def test_close_end_a_turn_that_was_not_granted_and_keeps_a_granted_one(hub_store
     other = _new_job(hub_store)
     run.close(other, {"worktree": None})
     assert other._turn == "ended"
+
+
+# --- settle: the done event is set on every path out (the race review's finding, story 7.9c) ------
+
+
+def test_settle_sets_the_done_event_when_the_transcript_row_raises(hub_store, monkeypatch):
+    """Rule: the done event is set on every path out of ``settle``. ``record_transcript``
+    reports its failures through ``Job._log_safe``, whose fallback print was the unguarded
+    last step: with the database locked, the transcript file unwritable and stderr a closed
+    pipe (the probe t/review79b-opus/p7_stderr.py), the print raised, ``record_transcript``
+    raised with it, and the event never arrived — every waiter ran to its timeout over a job
+    that was over. The exception may still propagate after the event (the callers: ``close``
+    turns it into a line, the dispatch ones log it); this pins the event, either way."""
+    job = _new_job(hub_store)
+
+    def dying():
+        raise BrokenPipeError(32, "Broken pipe")
+
+    monkeypatch.setattr(job, "record_transcript", dying)
+    with contextlib.suppress(BrokenPipeError):
+        settle.settle(job, transcript=True)
+    assert job._done.is_set()
+    assert job._turn == "ended"  # the turn was still ended ahead of the failing write
 
 
 # --- the Hub acts, data-only round trips (the boundary test, 3) -----------------------------------

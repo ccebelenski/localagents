@@ -958,6 +958,19 @@ def _last_progress(conn: sqlite3.Connection, job: Job, now: float | None = None)
     return max(moments) if moments else None
 
 
+def _stall_watch(j: Job) -> bool:
+    """The scan's condition for considering one job, its one owner (7.9c): this process's
+    ``running`` job with its row, and not a session whose reported result background tasks
+    hold open — that one waits on them, not stalled: the notice would replace the line that
+    says so (runner: last_activity). ``stall_scan``'s loop applies it before dispatching, and
+    ``_stall_one`` applies it AGAIN after its probe's suspension: a decision made before a
+    suspension is checked again after it. A session that ended while the probe was in flight
+    (the runner's ending sets the status before the finish step) must get no write at all:
+    its terminal row belongs to the finish step, not to a stall notice. The ``_merge_flags``
+    write for a routed job is under this same rule."""
+    return j.status == "running" and j._conn is not None and not j.held_open
+
+
 async def stall_scan(store: JobStore, conn: sqlite3.Connection, reg: Registry, now: float) -> None:
     """§7 "Stalled sessions": this process's running sessions with no progress for STALL_S get
     their endpoint probed, a ``[stalled]`` line, the notice as ``last_activity`` (until the next
@@ -973,7 +986,7 @@ async def stall_scan(store: JobStore, conn: sqlite3.Connection, reg: Registry, n
     scanned under its own guard: one job's failure (the flag write, the probe, its record) is a
     logged line and never stops the scan over the others."""
     for j in list(store.jobs.values()):
-        if j.status != "running" or j._conn is None:
+        if not _stall_watch(j):
             continue
         try:
             await _stall_one(conn, j, reg, now)
@@ -982,11 +995,9 @@ async def stall_scan(store: JobStore, conn: sqlite3.Connection, reg: Registry, n
 
 
 async def _stall_one(conn: sqlite3.Connection, j: Job, reg: Registry, now: float) -> None:
-    """``stall_scan`` for one running job (its docstring has the rules)."""
-    if j.held_open:
-        # its result is reported and the harness is waiting on background tasks it knows of: no
-        # requests are expected until they end, and the notice would replace the line that
-        # says so (runner: last_activity)
+    """``stall_scan`` for one running job (its docstring has the rules; the conditions are
+    ``_stall_watch``'s, applied at the entry and again after the probe)."""
+    if not _stall_watch(j):
         return
     last = _last_progress(conn, j, now)
     if last is None or now - last < STALL_S or j._stall_seen == last:
@@ -995,6 +1006,11 @@ async def _stall_one(conn: sqlite3.Connection, j: Job, reg: Registry, now: float
     up = False
     if ep is not None:
         up = bool((await reg.probe(ep)).get("up"))
+    if not _stall_watch(j):
+        # 7.9c: the look again after the suspension — the job that ended or went held-open
+        # meanwhile gets nothing of the write below: no flag, no line, no ``last_activity``,
+        # and ``_stall_seen`` stays unset so a real stall later still gets its one notice
+        return
     text = f"stalled: no progress for {int((now - last) // 60)} min, endpoint {'up' if up else 'down'}"
     if j.routed_by is not None:
         try:

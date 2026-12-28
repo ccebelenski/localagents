@@ -7,6 +7,8 @@ returned report, the ``tasks`` dict and the worktree go as copies, the runner's 
 every harness write is its own one-event report. The receiving end (where each event lands
 on the live record) is pinned in tests/test_hub_report.py."""
 
+import sys
+
 import pytest
 
 from localagents.harnesses.session import Session
@@ -214,6 +216,24 @@ def test_log_safe_never_raises_and_prints_the_job_safe_line(capsys):
     s.log_safe("[cancel] only stderr can hold it")  # never raises
     err = capsys.readouterr().err
     assert "localagents: job j2: [cancel] only stderr can hold it (transcript write failed: ENOSPC)" in err
+
+
+def test_log_safe_survives_a_stderr_that_cannot_take_the_line(monkeypatch):
+    """7.9c: the same guard as ``Job._log_safe`` — this is that rule's session-side copy, and
+    the ending writes through it after the session: a stderr whose write raises (a closed
+    pipe, the race review's probe t/review79b-opus/p7_stderr.py) is swallowed too, so the
+    line can never strand the ending it sits inside."""
+
+    def dying(events):
+        raise OSError("ENOSPC")
+
+    class DeadPipe:
+        def write(self, *a):
+            raise BrokenPipeError(32, "Broken pipe")
+
+    s = Session(id="j3", task="t", run_cwd="/w", log_dir="/l", log_events=False, report=dying)
+    monkeypatch.setattr(sys, "stderr", DeadPipe())
+    s.log_safe("[cancel] nowhere left to say it")  # before the fix: BrokenPipeError escapes
 
 
 def test_each_write_is_its_own_one_event_report():
