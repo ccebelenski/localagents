@@ -27,7 +27,10 @@ def env_redirects(monkeypatch, tmp_path):
 
 @pytest.fixture
 def conn(tmp_path):
-    """A current-schema router file (v10: dimension_definitions and the router tables exist)."""
-    c = db.open_db(tmp_path / "r.db")
+    """A current-schema router file (v10: dimension_definitions and the router tables exist).
+    Story 7.10e build 1: opened with no argument, so it is the file the hub's store opens
+    (``LOCALAGENTS_DB``, which the autouse fixture above sets per test) — the calibration acts
+    write through the hub and these tests read the rows back over a second connection."""
+    c = db.open_db()
     yield c
     c.close()

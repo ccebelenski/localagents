@@ -695,9 +695,87 @@ def test_revised_estimate_excludes_facts(conn, probes, installed):
         conn.execute("INSERT INTO calibration_results (run_id, probe_id, status, seconds)"
                      " VALUES ('rx', ?, 'pass', ?)", (pid, secs))
     plan_obj = calibrate.plan(s, "core", {"stubmcp", "git"})
+    # 7.10e build 1: the rows above are read the way the loop reads them (the state act, over
+    # the hub's store — the one file this fixture's conn reads) and the pure function decides.
+    results = asyncio.run(boot.local().calibration_state("rx"))["results"]
+    nominal = {p.id: p.nominal_s for p in plan_obj.probes if p.kind != "facts"}
     # 120 elapsed + beta's 30 nominal * median(120 / 60) = 180; with facts in the figure the
     # median ratio alone would be 16.0
-    assert calibrate._revised_estimate(conn, "rx", plan_obj, 1.0) == 180.0
+    assert calibrate.revised_estimate(results, nominal, 1.0) == 180.0
+
+
+# --- the loop's reads: pure over calibration_state's results (story 7.10e build 1) ----------------
+
+
+def _state_rows(**by_pid):
+    """A calibration_state ``results`` list from ``{probe_id: (status, seconds)}`` pairs."""
+    return [{"probe_id": pid, "status": st, "seconds": secs}
+            for pid, (st, secs) in by_pid.items()]
+
+
+def test_prior_statuses_maps_probe_ids_to_statuses():
+    """The resume's skip set and the rerun rule's prior: the status each probe already has,
+    nothing else (replaces the inline SELECT that opened the loop)."""
+    assert calibrate.prior_statuses(
+        _state_rows(alpha=("pass", 10.0), beta=("unreliable", 5.0))) == {
+        "alpha": "pass", "beta": "unreliable"}
+    assert calibrate.prior_statuses([]) == {}
+
+
+def test_revised_estimate_needs_a_ratio_and_scales_the_remaining():
+    """The rule ``_revised_estimate`` read the database with, now over the state's rows:
+    elapsed plus the undecided nominal times the median actual/nominal, the speed factor
+    dividing the ratios and scaling the remainder; None while nothing has a seconds value
+    to ratio (an all-skipped first three results stops no run)."""
+    rows = _state_rows(alpha=("pass", 120.0))
+    assert calibrate.revised_estimate(rows, {"alpha": 60.0, "beta": 30.0}, 2.0) == (
+        120.0 + 30.0 * 2.0 * (120.0 / (60.0 * 2.0)))  # 1.0 ratio: 120 + the remaining 60
+    assert calibrate.revised_estimate(_state_rows(alpha=("pass", None)),
+                                      {"alpha": 60.0}, 1.0) is None
+    assert calibrate.revised_estimate([], {"alpha": 60.0}, 1.0) is None
+
+
+def test_unreliable_reruns_are_only_those_unreliable_now():
+    """A probe unreliable when the invocation started had its one rerun in the main loop
+    (the wave's re-review: never dispatched twice); only one that turned unreliable here is
+    rerun below (replaces the inline unreliable SELECT)."""
+    rows = _state_rows(alpha=("unreliable", 5.0), beta=("unreliable", 5.0),
+                       gamma=("pass", 5.0), delta=("fail", 5.0))
+    prior = {"alpha": "unreliable", "beta": "pass", "gamma": "pass"}
+    assert calibrate.unreliable_reruns(rows, prior) == {"beta"}
+    assert calibrate.unreliable_reruns([], prior) == set()
+
+
+def test_run_is_complete_verdicts_two_thirds_and_nothing_planned(probes):
+    """The rules of ``_complete_run``, now over the state's rows: every planned probe must
+    read pass/fail/skipped (an unreliable or a missing status holds the run incomplete), and
+    two thirds of the planned probes (the environment-skipped pairs planned, their cell
+    thin) must be a verdict; a tier that planned nothing is not complete."""
+    def plan_of(ids, skipped=()):
+        return calibrate.Plan([probes[i] for i in ids],
+                              [(probes[s], "missing tool: x") for s in skipped])
+
+    assert calibrate.run_is_complete(_state_rows(alpha=("pass", 1.0), beta=("fail", 1.0)),
+                                     plan_of(["alpha", "beta"]))
+    assert not calibrate.run_is_complete(
+        _state_rows(alpha=("pass", 1.0), beta=("unreliable", 1.0)), plan_of(["alpha", "beta"]))
+    # a probe with no result row at all (never dispatched) is not a verdict either
+    assert not calibrate.run_is_complete(_state_rows(alpha=("pass", 1.0)),
+                                         plan_of(["alpha", "beta"]))
+    # the two thirds: one verdict in three is not enough, two is
+    assert not calibrate.run_is_complete(
+        _state_rows(alpha=("pass", 1.0), beta=("skipped", 0.0), facts=("skipped", 0.0)),
+        plan_of(["alpha", "beta", "facts"]))
+    assert calibrate.run_is_complete(
+        _state_rows(alpha=("pass", 1.0), beta=("fail", 1.0), facts=("skipped", 0.0)),
+        plan_of(["alpha", "beta", "facts"]))
+    # a skipped pair needs no result row: the plan's skip stamps it, and a verdict from a
+    # skipped pair's own probe would be its run's business, not the rule's
+    assert calibrate.run_is_complete(
+        _state_rows(alpha=("pass", 1.0), beta=("fail", 1.0)),
+        plan_of(["alpha", "beta"], skipped=["facts"]))
+    assert not calibrate.run_is_complete([], plan_of([], skipped=["alpha", "beta"]))
+    assert not calibrate.run_is_complete([], plan_of([]))
 
 
 def test_resumed_run_estimates_the_remaining_probes(conn, probes, monkeypatch):
@@ -1349,8 +1427,8 @@ def test_recompute_runs_a_pass(conn, tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(calibrate, "load_set", lambda path=None: s)
     reg = FakeRegistry({"ep": _endpoint()})
     monkeypatch.setattr(calibrate.Registry, "load", staticmethod(lambda path=None: reg))
-    real_open = db.open_db
-    monkeypatch.setattr(calibrate.db, "open_db", lambda path=None: real_open(tmp_path / "r.db"))
+    # story 7.10e build 1: main's own db.open_db() opens the hub's file, which is what the
+    # conn fixture now reads; the old patch to r.db went with the fixture's re-point
     cfg = tmp_path / "models.yaml"
     cfg.write_text("")
     calibrate.main(["ep", "--recompute", "--config", str(cfg)])
@@ -1376,8 +1454,8 @@ def test_recompute_uses_the_named_set(conn, tmp_path, monkeypatch, capsys):
     (named / "set.yaml").write_text(yaml.safe_dump(data))
     reg = FakeRegistry({"ep": _endpoint()})
     monkeypatch.setattr(calibrate.Registry, "load", staticmethod(lambda path=None: reg))
-    real_open = db.open_db
-    monkeypatch.setattr(calibrate.db, "open_db", lambda path=None: real_open(tmp_path / "r.db"))
+    # story 7.10e build 1: main's own db.open_db() opens the hub's file, which is what the
+    # conn fixture now reads; the old patch to r.db went with the fixture's re-point
     cfg = tmp_path / "models.yaml"
     cfg.write_text("")
     calibrate.main(["ep", "--recompute", "--set", str(named / "set.yaml"), "--config", str(cfg)])

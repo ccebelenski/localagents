@@ -19,7 +19,6 @@ capacity curve the estimate needed, the endpoint's scorecard row, and the server
 rows the command opens, and nothing else."""
 
 import asyncio
-import json
 import math
 import os
 import shutil
@@ -578,7 +577,7 @@ def _effort_verdict(texts: dict[str, str]) -> str:
 
 
 async def _run_facts(reg, store, conn, ep, served_id, probe: Probe, run_dir, timeout_s: float,
-                     row_id: int) -> ProbeOutcome:
+                     run_id: str) -> ProbeOutcome:
     """Run the probe five ways (defaults, thinking on/off, effort low/high), read the five
     transcripts and write ``scorecard_rows.facts``. Facts are a whole reading or nothing: they
     are written only when all five levers passed, and otherwise the row keeps what an earlier
@@ -606,9 +605,7 @@ async def _run_facts(reg, store, conn, ep, served_id, probe: Probe, run_dir, tim
                                 and THINKING_MARK not in texts["thinking_off"] else "inert"),
             "effort": _effort_verdict(texts),
         }
-        with db.immediate(conn):
-            conn.execute("UPDATE scorecard_rows SET facts = ? WHERE id = ?",
-                         (json.dumps(facts), row_id))
+        await boot.local().calibration_facts(run_id, facts)
         return ProbeOutcome("pass", seconds, None, job_id)
     timed_out = any(o.status == "fail" and o.reason == "timeout" for o in outcomes.values())
     capped = any(o.status == "fail" and o.reason == "tail_capped" for o in outcomes.values())
@@ -622,61 +619,47 @@ async def _run_facts(reg, store, conn, ep, served_id, probe: Probe, run_dir, tim
 # --- a run (spec §10 "Restartable", "Complete", "Time, honestly") ---------------------------------
 
 
-def _row_for(conn, name: str, served_id: str, endpoint_id: int, model_id: int, reset: bool):
-    """The live row for the pair; ``reset`` archives it by command and opens a fresh one rather
-    than reviving it (``get_or_create_row`` revives an archived pair, which is the swap-back
-    rule, not a reset)."""
-    if not reset:
-        return scorecard.get_or_create_row(conn, name, served_id, endpoint_id, model_id)
-    live = conn.execute("SELECT id FROM scorecard_rows WHERE endpoint_name = ? AND served_id = ?"
-                        " AND archived IS NULL", (name, served_id)).fetchone()
-    if live is not None:
-        scorecard.archive_row(conn, live["id"], "calibrate --reset")
-    with db.immediate(conn):
-        conn.execute("INSERT INTO scorecard_rows (endpoint_name, served_id, endpoint_id,"
-                     " model_id, created) VALUES (?, ?, ?, ?, ?)",
-                     (name, served_id, endpoint_id, model_id, time.time()))
+def _row_for(conn, name: str, served_id: str, endpoint_id: int, model_id: int):
+    """The live row for the pair. ``reset`` no longer passes through here: its branch (archive
+    the live row by command, open a fresh one rather than reviving it — ``get_or_create_row``
+    revives an archived pair, which is the swap-back rule, not a reset) moved to
+    ``hub/calibration.py``'s ``open_run`` with the run opening, and re-unites with this half
+    in build 2, when ``calibration_plan`` answers the row. Until then the opening reads its
+    row here and a reset is asked through ``calibration_open``."""
     return scorecard.get_or_create_row(conn, name, served_id, endpoint_id, model_id)
 
 
-def _open_run(conn, row_id: int, tier: str, probe_set: ProbeSet, plan_obj: Plan,
-              estimate: float) -> tuple[str, float]:
-    """The newest unfinished run for this row, tier and set version, or a new one. A resumed
-    run keeps its ``started`` (the actual is its whole life, not this invocation)."""
-    existing = conn.execute(
-        "SELECT id, started FROM calibration_runs WHERE row_id = ? AND tier = ?"
-        " AND set_version = ? AND status != 'complete'"
-        " ORDER BY started DESC, rowid DESC LIMIT 1",
-        (row_id, tier, probe_set.version)).fetchone()
-    if existing is not None:
-        return existing["id"], float(existing["started"])
-    run_id = db.new_uuid()
-    started = time.time()
-    doc = {"probes": [probe.id for probe in plan_obj.probes],
-           "skipped": [[probe.id, why] for probe, why in plan_obj.skipped]}
-    with db.immediate(conn):
-        conn.execute("INSERT INTO calibration_runs (id, row_id, tier, set_version, plan,"
-                     " estimate_s, started, status) VALUES (?, ?, ?, ?, ?, ?, ?, 'running')",
-                     (run_id, row_id, tier, probe_set.version, json.dumps(doc), estimate, started))
-    return run_id, started
+# --- the loop's reads: pure over calibration_state's results (story 7.10e build 1) ----------------
+#
+# The run loop reads its state four times, at four fixed points (prior, the revised estimate,
+# the unreliable set, completeness — never per probe); each point takes
+# ``await hub.calibration_state(run_id)`` and applies one of these functions to its ``results``.
+# Each replaces one SELECT or SQL-reading function, so the rules have their one home and read
+# the act's reply, not the database.
 
 
-def _write_result(conn, run_id: str, probe_id: str, outcome: ProbeOutcome) -> None:
-    with db.immediate(conn):
-        conn.execute("INSERT OR REPLACE INTO calibration_results"
-                     " (run_id, probe_id, job_id, status, seconds, reason)"
-                     " VALUES (?, ?, ?, ?, ?, ?)",
-                     (run_id, probe_id, outcome.job_id, outcome.status, outcome.seconds,
-                      outcome.reason))
+def prior_statuses(results: list[dict]) -> dict[str, str]:
+    """What the run already holds, keyed by probe: the resume's skip set and the rerun rule's
+    ``prior``. Replaces the inline SELECT that opened the loop."""
+    return {r["probe_id"]: r["status"] for r in results}
 
 
-def _complete_run(conn, run_id: str, plan_obj: Plan) -> bool:
+def unreliable_reruns(results: list[dict], prior: dict[str, str]) -> set[str]:
+    """Probes that turned ``unreliable`` in this invocation's main loop: unreliable now and not
+    unreliable when the invocation started — one that was already unreliable had its single
+    rerun in the main loop above (the re-review of the wave: it was dispatched twice).
+    Replaces the inline SELECT that fed the rerun dispatch."""
+    return {r["probe_id"] for r in results
+            if r["status"] == "unreliable" and prior.get(r["probe_id"]) != "unreliable"}
+
+
+def run_is_complete(results: list[dict], plan_obj: Plan) -> bool:
     """Every planned probe reads pass, fail or skipped, and at least two thirds of the planned
     probes are pass or fail (spec §10: an unreliable probe is rerun before the run counts, so a
     status that is not a verdict — unreliable above all — holds the run incomplete). A tier that
-    planned nothing is not complete: an empty set has measured nothing."""
-    statuses = {r["probe_id"]: r["status"] for r in conn.execute(
-        "SELECT probe_id, status FROM calibration_results WHERE run_id = ?", (run_id,))}
+    planned nothing is not complete: an empty set has measured nothing.
+    Replaces ``_complete_run``; the SQL read is the state act's now."""
+    statuses = {r["probe_id"]: r["status"] for r in results}
     for probe, _why in plan_obj.skipped:
         statuses[probe.id] = "skipped"
     ids = [probe.id for probe in plan_obj.probes] + [probe.id for probe, _ in plan_obj.skipped]
@@ -688,17 +671,17 @@ def _complete_run(conn, run_id: str, plan_obj: Plan) -> bool:
     return decided >= math.ceil(2 * len(ids) / 3)
 
 
-def _revised_estimate(conn, run_id: str, plan_obj: Plan, speed_factor: float) -> float | None:
+def revised_estimate(results: list[dict], nominal: dict[str, float],
+                     speed_factor: float) -> float | None:
     """After three results, the estimate again: the actuals so far plus the remaining nominal
-    times scaled by the median ``actual / nominal`` seen in this run. The facts probe stays
-    out of it: its row's seconds are five jobs summed against one nominal_s, and that ratio
-    would carry the median and every projection behind it (final review M9)."""
-    nominal = {probe.id: probe.nominal_s for probe in plan_obj.probes if probe.kind != "facts"}
+    times scaled by the median ``actual / nominal`` seen in this run. ``nominal`` carries only
+    the timed probes: the facts probe stays out of it, its row's seconds are five jobs summed
+    against one nominal_s, and that ratio would carry the median and every projection behind it
+    (final review M9). Replaces ``_revised_estimate``; the SQL read is the state act's now."""
     elapsed = 0.0
     decided: set[str] = set()
     ratios: list[float] = []
-    for r in conn.execute("SELECT probe_id, seconds FROM calibration_results WHERE run_id = ?",
-                          (run_id,)).fetchall():
+    for r in results:
         if r["probe_id"] not in nominal:
             continue  # the facts probe: a whole reading of the levers, not a timed probe
         decided.add(r["probe_id"])
@@ -818,7 +801,7 @@ async def run(reg, store, conn, endpoint: str, tier: str = "core", reset: bool =
     # archive and fresh row happen after the estimate and the busy check, just before the run
     # opens. Until then the factor reads the live row when there is one to read (no reset: the
     # row the run will use; reset: nothing is written, and a fresh row has no speed factor).
-    row = None if reset else _row_for(conn, ep.name, served_id, endpoint_id, model_id, False)
+    row = None if reset else _row_for(conn, ep.name, served_id, endpoint_id, model_id)
 
     # the probe runs whenever this model has no probe points on the endpoint: no row, a row
     # the speed-sample fold made (no probe), or a probe taken on another served model
@@ -839,8 +822,8 @@ async def run(reg, store, conn, endpoint: str, tier: str = "core", reset: bool =
     resumed = None
     if row is not None:
         # a resume has already paid for its finished probes: the estimate line and the twice
-        # rule below both speak of the remaining ones, so the lookup _open_run makes again
-        # runs first here (final review M10)
+        # rule below both speak of the remaining ones, so the lookup calibration_open makes
+        # again runs first here (final review M10)
         resumed = conn.execute(
             "SELECT id FROM calibration_runs WHERE row_id = ? AND tier = ? AND set_version = ?"
             " AND status != 'complete' ORDER BY started DESC, rowid DESC LIMIT 1",
@@ -868,10 +851,23 @@ async def run(reg, store, conn, endpoint: str, tier: str = "core", reset: bool =
     if estimate_only:
         return "estimate"
 
-    if reset:
-        # past the estimate and the busy check: now the archive and the fresh row the run uses
-        row = _row_for(conn, ep.name, served_id, endpoint_id, model_id, True)
-    run_id, run_started = _open_run(conn, row.id, tier, probe_set, plan_obj, low)
+    # The hub's acts from here on (story 7.10e build 1): the reset and the run row are one
+    # calibration_open, the loop's four reads are calibration_state over pure functions, and
+    # every write — result, facts, the terminal stretch — is an act. The opening above still
+    # works on conn as build 2 leaves it; the lock, the report lines and the refusal wordings
+    # are the runner's (spec point 9 and the 7.10e bullet).
+    hub = boot.local()
+    # past the estimate and the busy check, and now one act: the archive and the fresh row
+    # when a reset was asked (the request's reset flag; its row_id is then ignored), and the
+    # run row. The reply's row_id is the row the run opened on — the fresh one after a reset.
+    opened = await hub.calibration_open({
+        "endpoint_name": ep.name, "served_id": served_id,
+        "endpoint_id": endpoint_id, "model_id": model_id,
+        "reset": reset, "tier": tier, "set_version": probe_set.version,
+        "plan_doc": {"probes": [p.id for p in plan_obj.probes],
+                     "skipped": [[p.id, why] for p, why in plan_obj.skipped]},
+        "estimate_s": low, "row_id": None if reset else row.id})
+    run_id = opened["run_id"]
     run_dir = state_dir() / "calibration" / run_id
     if not _acquire_run_lock(run_dir):
         # another process is driving this run: joining it would double-dispatch its probes
@@ -882,9 +878,7 @@ async def run(reg, store, conn, endpoint: str, tier: str = "core", reset: bool =
             # the row exists and the lock is ours: a caller running us in the background can
             # answer its caller now, and follow the progress in the scorecard rows
             on_open(run_id)
-        prior = {r["probe_id"]: r["status"] for r in conn.execute(
-            "SELECT probe_id, status FROM calibration_results WHERE run_id = ?",
-            (run_id,))}
+        prior = prior_statuses((await hub.calibration_state(run_id))["results"])
         results_this_run = 0
         stopped = False
         for probe in plan_obj.probes:
@@ -893,11 +887,13 @@ async def run(reg, store, conn, endpoint: str, tier: str = "core", reset: bool =
             timeout_s = TIMEOUT_MULTIPLIER * probe.nominal_s * factor
             if probe.kind == "facts":
                 outcome = await _run_facts(reg, store, conn, ep, served_id, probe, run_dir,
-                                           timeout_s, row.id)
+                                           timeout_s, run_id)
             else:
                 outcome = await run_probe_job(reg, store, conn, ep, served_id, probe, run_dir,
                                               timeout_s)
-            _write_result(conn, run_id, probe.id, outcome)
+            await hub.calibration_result(run_id, {
+                "probe_id": probe.id, "job_id": outcome.job_id, "status": outcome.status,
+                "seconds": outcome.seconds, "reason": outcome.reason})
             results_this_run += 1
             detail = f"; {outcome.reason}" if outcome.reason else ""
             report(f"{probe.id}: {outcome.status} ({outcome.seconds:.1f}s{detail})")
@@ -907,7 +903,12 @@ async def run(reg, store, conn, endpoint: str, tier: str = "core", reset: bool =
                 report("stopping: a capped probe stops the tier")
                 break
             if not keep_going and results_this_run == 3:
-                revised = _revised_estimate(conn, run_id, plan_obj, factor)
+                # the nominal map is the timed probes only (the facts row is five jobs
+                # against one nominal_s, final review M9) — the pure function's rule, built
+                # where _revised_estimate built it
+                nominal = {p.id: p.nominal_s for p in plan_obj.probes if p.kind != "facts"}
+                state = await hub.calibration_state(run_id)
+                revised = revised_estimate(state["results"], nominal, factor)
                 if revised is not None and revised > 2.0 * low:
                     # low is the estimate this invocation budgeted: the whole plan on a fresh
                     # run, the remaining probes on a resume (final review M10)
@@ -922,9 +923,8 @@ async def run(reg, store, conn, endpoint: str, tier: str = "core", reset: bool =
             # unreliable when this invocation started had its one rerun in the main loop above
             # (the re-review of the wave: it was dispatched twice), so only a probe that turned
             # unreliable in this invocation's main loop is rerun here.
-            unreliable = {r["probe_id"] for r in conn.execute(
-                "SELECT probe_id FROM calibration_results WHERE run_id = ? AND status = 'unreliable'",
-                (run_id,)) if prior.get(r["probe_id"]) != "unreliable"}
+            state = await hub.calibration_state(run_id)
+            unreliable = unreliable_reruns(state["results"], prior)
             for probe in plan_obj.probes:
                 if probe.id not in unreliable:
                     continue
@@ -932,31 +932,28 @@ async def run(reg, store, conn, endpoint: str, tier: str = "core", reset: bool =
                 timeout_s = TIMEOUT_MULTIPLIER * probe.nominal_s * factor
                 if probe.kind == "facts":
                     outcome = await _run_facts(reg, store, conn, ep, served_id, probe, run_dir,
-                                               timeout_s, row.id)
+                                               timeout_s, run_id)
                 else:
                     outcome = await run_probe_job(reg, store, conn, ep, served_id, probe, run_dir,
                                                   timeout_s)
-                _write_result(conn, run_id, probe.id, outcome)
+                await hub.calibration_result(run_id, {
+                    "probe_id": probe.id, "job_id": outcome.job_id, "status": outcome.status,
+                    "seconds": outcome.seconds, "reason": outcome.reason})
                 detail = f"; {outcome.reason}" if outcome.reason else ""
                 report(f"{probe.id}: {outcome.status} ({outcome.seconds:.1f}s{detail})")
         if stopped:
             status = "stopped"
-        elif _complete_run(conn, run_id, plan_obj):
-            status = "complete"
         else:
-            status = "incomplete"
-        finished = time.time()
-        with db.immediate(conn):
-            conn.execute("UPDATE calibration_runs SET status = ?, actual_s = ?, finished = ?"
-                         " WHERE id = ?", (status, finished - run_started, finished, run_id))
+            state = await hub.calibration_state(run_id)
+            status = "complete" if run_is_complete(state["results"], plan_obj) else "incomplete"
+        # the terminal writes, the pass and the row's fresh speed factor are the act's
+        # (calibration_close stamps finished and actual_s from its one clock reading, as
+        # today's pair came from one reading); the reply's factor feeds the report line
+        closed = await hub.calibration_close(run_id, {
+            "status": status, "set_version": probe_set.version,
+            "labels": probe_set.labels()})
         if status == "complete":
-            with db.immediate(conn):
-                conn.execute("UPDATE scorecard_rows SET set_version = ? WHERE id = ?",
-                             (probe_set.version, row.id))
-            scorecard.run_pass(conn, row.id, probes=probe_set.labels())
-            fresh = conn.execute("SELECT speed_factor FROM scorecard_rows WHERE id = ?",
-                                 (row.id,)).fetchone()
-            speed = fresh["speed_factor"] if fresh is not None else None
+            speed = closed["speed_factor"]
             report(f"complete: speed factor {speed:.2f}" if speed is not None
                    else "complete: speed factor unmeasured")
         report(f"run {run_id}: {status}")

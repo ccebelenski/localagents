@@ -858,3 +858,69 @@ class Hub:
         from . import run as _run
         _run.close_act(self._store_of(), job_id, ending)
 
+    # ----- calibration (story 7.10e build 1) -----
+
+    @data_only
+    async def calibration_open(self, request: dict[str, Any]) -> dict[str, Any]:
+        """The run row: the reset when asked (archive the live row by command, open a fresh
+        one) and the run's opening — the newest unfinished run for the row, tier and set
+        version resumed with its ``started``, else a new ``running`` row (spec point 19's
+        7.10e bullet: "``calibration_open(request)`` does the reset when asked and writes the
+        run row"). No refusals: open writes or resumes; the only refusal in this stretch is
+        the runner's lock, job side, taken after the run row exists. Request and reply keys
+        are the act body's contract (``t/REVIEW-7.10e-design.md`` Part 2, plus ``row_id``:
+        the row the run opened on, the fresh one after a reset). The body is
+        ``calibration.open_run``; it reads no config — ``calibration_plan`` (build 2) carries
+        every step that does."""
+        from . import calibration as _calibration  # call time, like the other bodies (7.10c)
+        return _calibration.open_run(self._store_of(), request)
+
+    @data_only
+    async def calibration_state(self, run_id: str) -> dict[str, Any]:
+        """The run's results: ``{"results": [{"probe_id", "status", "seconds"}]}`` — one
+        SELECT over ``calibration_results`` (spec point 19's 7.10e bullet: "the loop's four
+        reads (earlier results, the seconds for the revised estimate, the unreliable set,
+        completeness) become pure functions over that answer"). The pure functions live job
+        side with the loop; a run of N probes calls this at four fixed points, never per
+        probe. The body is ``calibration.run_state``."""
+        from . import calibration as _calibration
+        return _calibration.run_state(self._store_of(), run_id)
+
+    @data_only
+    async def calibration_result(self, run_id: str, result: dict[str, Any]) -> None:
+        """One probe's result row: ``INSERT OR REPLACE`` keyed ``(run_id, probe_id)``, so a
+        rerun replaces its probe's reading (spec point 19's 7.10e bullet:
+        "``calibration_result(run_id, result)`` … write[s]"). ``result`` is the
+        ``ProbeOutcome``'s fields as data: ``probe_id``, ``job_id``, ``status``, ``seconds``,
+        ``reason``. No reply, no refusals — the moved statement returned nothing. The body is
+        ``calibration.write_result``."""
+        from . import calibration as _calibration
+        _calibration.write_result(self._store_of(), run_id, result)
+
+    @data_only
+    async def calibration_facts(self, run_id: str, facts: dict[str, Any]) -> None:
+        """The run's row's thinking/effort facts (spec point 19's 7.10e bullet:
+        "``calibration_facts(run_id, facts)`` write[s]"). Today's UPDATE is keyed by the row
+        id, the act is keyed by the run id, so the body resolves the run's row first.
+        ``facts`` is the whole reading: ``default_thinking``, ``thinking_switch``,
+        ``effort``; the whole-reading-or-nothing rule stays with the runner, which calls this
+        only when all five levers passed. The body is ``calibration.write_facts``."""
+        from . import calibration as _calibration
+        _calibration.write_facts(self._store_of(), run_id, facts)
+
+    @data_only
+    async def calibration_close(self, run_id: str, outcome: dict[str, Any]) -> dict[str, Any]:
+        """The terminal writes and the pass (spec point 19's 7.10e bullet:
+        "``calibration_close(run_id, outcome)`` does the terminal writes and the pass and
+        answers the row's fresh speed factor"): the run row's ``status``/``actual_s``/
+        ``finished`` — both clock fields stamped here, from one reading against the run's
+        ``started`` — and on ``complete`` the row's ``set_version``, the scorecard pass and
+        the fresh ``speed_factor`` read. ``outcome`` is ``{"status", "set_version",
+        "labels"}``: the runner's decision from the pure functions and the manifest's labels
+        as data. Reply ``{"status", "speed_factor"}`` — the status beside the factor is the
+        cut's settled answer for the command's exit code and the tool's reply, which read
+        today's final status back from the run row after the run returned. No refusals; the
+        body is ``calibration.close_run``."""
+        from . import calibration as _calibration
+        return _calibration.close_run(self._store_of(), run_id, outcome)
+
