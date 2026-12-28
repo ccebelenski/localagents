@@ -702,6 +702,16 @@ class Hub:
         return await fleet.fleet_view(self._store_of(), self._reg_of())
 
     @data_only
+    async def endpoint_load(self, name: str) -> dict[str, Any]:
+        """One endpoint's liveness and load facts (story 7.10e build 2): the config's entry by
+        name and one probe — the calibration runner's foreign-load guard's sample, which
+        ``fleet_view`` would answer at the cost of probing every endpoint and re-reading the
+        config, the queue, the scorecard and the manifest for two keys (design review E9).
+        An unknown name is the ``unknown_endpoint`` refusal shape. The body is
+        ``fleet.endpoint_load``."""
+        return await fleet.endpoint_load(self._reg_of, name)
+
+    @data_only
     async def register_endpoint(self, name: str, base_url: str, backend: str, host: str,
                                 notes: str) -> dict[str, Any]:
         """Add or update an endpoint in the config and probe it. The whole of the tool of
@@ -956,6 +966,33 @@ class Hub:
         return await _routing.verdict(self._store_of(), self._reg_of, request)
 
     # ----- calibration (story 7.10e build 1) -----
+
+    @data_only
+    async def calibration_running(self, endpoint: str) -> dict[str, Any]:
+        """The endpoint's unfinished run's id — ``_open_run_of``'s SQL whole, moved from
+        ``router/mcp.py`` (story 7.10e build 2): the tool's "already running" pre-check is this
+        act plus the job-side lock half (``calibrate.lock_held``), and it writes nothing, as
+        today. Reply ``{"run_id": <id or None>}``; the lock file is the caller's (point 9 — a
+        stale lock is not an open run, and the row alone cannot tell). The body is
+        ``calibration.running_run``."""
+        from . import calibration as _calibration  # call time, like the other bodies
+        return _calibration.running_run(self._store_of(), endpoint)
+
+    @data_only
+    async def calibration_plan(self, request: dict[str, Any]) -> dict[str, Any]:
+        """Everything ``run`` does before the estimate that touches the config, the endpoint or
+        the store, and the facts the estimate is computed from (spec point 19's 7.10e bullet,
+        story 7.10e build 2): the endpoint checks and their refusals, the opening probe, the
+        scorecard row unless a reset is asked, the capacity curve and the throughput probe that
+        fills it, the resumed run and its finished probes, and the two config values the probes
+        need (``allowed_tools``, ``max_turns``). It writes what an estimate writes today and no
+        run row — ``calibration_open`` keeps the reset and the run opening. The manifest stays
+        job side: the request carries the tier's plan as data (``probes``, ``skipped``), so
+        ``no_probes`` is answered before any write, at the point in the order where ``run``
+        refuses it today. The body is ``calibration.plan``; it reads the config through
+        ``reg_of``."""
+        from . import calibration as _calibration  # call time, like the other bodies
+        return await _calibration.plan(self._store_of(), self._reg_of, request)
 
     @data_only
     async def calibration_open(self, request: dict[str, Any]) -> dict[str, Any]:

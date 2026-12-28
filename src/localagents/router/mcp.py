@@ -10,26 +10,27 @@ model reading the answer, not a stack trace.
 
 Story 7.10d (design review 19): six of the tools keep their argument checks, their reads of the
 caller's files and their replies' wording, and call acts of the process's hub
-(``boot.local()`); the bodies moved to ``hub/routing.py`` as they were. ``calibrate`` is 7.10e's
-and still holds this module's own database connection, opened once per process, lazily, the way
-``server.py`` holds its job store."""
+(``boot.local()``); the bodies moved to ``hub/routing.py`` as they were. ``calibrate`` followed
+in story 7.10e build 2. Its pre-check, its start-up and its run go through the hub's acts and
+the calibration runner, and this module's own database connection went with them."""
 
 from __future__ import annotations
 
 import asyncio
 import os
-import sqlite3
 import sys
 from pathlib import Path
 from typing import Any
 
 from mcp.server.mcpserver import MCPServer
 
-from localagents import db
+# the pointer read's canonical home (7.10a): decision re-exports both names for the
+# router-side importers that still name them there
+from localagents.brief import BriefUnresolved, resolve_brief
 from localagents.hub import boot
-from localagents.registry import Registry
-from localagents.router import definitions as defsmod
-from localagents.router.decision import BriefUnresolved, resolve_brief
+# the definitions document's shape check lives in shared.py since story 7.10e build 2: the
+# definitions tool keeps its argument check job side, and shared is the both-sides home
+from localagents.shared import validate
 
 INSTRUCTIONS = (
     "Command and control for the localagents router: read and edit the dimension definitions "
@@ -45,17 +46,6 @@ INSTRUCTIONS = (
 PRIORITIES = ("urgent", "normal", "background")
 
 mcp = MCPServer("localagents-router", instructions=INSTRUCTIONS)
-
-_conn: sqlite3.Connection | None = None
-
-
-def _db() -> sqlite3.Connection:
-    """The shared database, opened once per process like the job store in server.py — the
-    calibrate tool's alone since 7.10d moved the other six tools' reads to the hub's acts."""
-    global _conn
-    if _conn is None:
-        _conn = db.open_db()
-    return _conn
 
 
 @mcp.tool()
@@ -82,7 +72,7 @@ async def definitions(
     if action == "get":
         return await hub.definitions_get()
     try:
-        defsmod.validate(document)
+        validate(document)
     except ValueError as e:
         # validate's own complaints about the document the caller passed in
         return {"error": "invalid_document", "message": str(e)}
@@ -153,21 +143,6 @@ async def preflight(
 _RUN_TASKS: set[asyncio.Task] = set()
 
 
-def _open_run_of(conn, endpoint: str) -> str | None:
-    """The id of this endpoint's unfinished run when a live process holds its lock, else None.
-    A stale lock (the holder crashed) is not an open run: a fresh call will resume that run and
-    take the lock over, which is what a crashed run's resume is."""
-    from localagents.router import calibrate as calibrate_mod
-
-    r = conn.execute(
-        "SELECT r.id FROM calibration_runs r JOIN scorecard_rows s ON s.id = r.row_id"
-        " WHERE s.endpoint_name = ? AND r.status = 'running'"
-        " ORDER BY r.started DESC, r.rowid DESC LIMIT 1", (endpoint,)).fetchone()
-    if r is None:
-        return None
-    return r["id"] if calibrate_mod.lock_held(r["id"]) else None
-
-
 @mcp.tool()
 async def calibrate(
     endpoint: str,
@@ -197,30 +172,27 @@ async def calibrate(
         lines.append(line)
         print(line, file=sys.stderr, flush=True)
 
+    hub = boot.local()
     try:
-        reg = Registry.load()
-    except Exception as e:  # a config file is operator input; every failure answers
-        return {"error": "config_error", "message": f"{type(e).__name__}: {e}"}
-    ep = reg.endpoints.get(endpoint)
-    if ep is None:
-        return {"error": "unknown_endpoint", "message": f"unknown endpoint {endpoint!r}"}
-    if ep.is_router:
-        return {"error": "not_calibratable",
-                "message": f"endpoint {endpoint!r} is a router; a router entry is not calibratable"}
-    try:
-        conn = _db()
         if not estimate_only:
-            open_run = _open_run_of(conn, endpoint)
-            if open_run is not None:  # a live process already drives this endpoint
+            # the "already running" pre-check (story 7.10e build 2): the act's SQL -- which
+            # writes nothing, as today's pre-check wrote nothing -- plus the job-side lock
+            # half. A stale lock (the holder crashed) is not an open run: a fresh call will
+            # resume that run and take the lock over, which is what a crashed run's resume is
+            running = await hub.calibration_running(endpoint)
+            open_run = running["run_id"]
+            if open_run is not None and calibrate_mod.lock_held(open_run):
                 return {"error": "run_in_progress", "run_id": open_run}
-        await boot.shim.start()
-        boot.store.describe_server(config=str(getattr(reg, "path", None) or "") or None,
-                                   transport="calibrate")
+        # the front's start (intended difference 1 names the consequence): the session row
+        # opens through the hub -- which fills the config path itself and, on the first open,
+        # sweeps the jobs a crashed server left -- then the sampler beat. No shim start:
+        # submit starts the relay at the first job (intended difference 2)
+        hub.open_session({"transport": "calibrate"})
         launch.keep_alive()
 
         if estimate_only:
             # it stops after the estimate and opens no run: nothing to wait for in the background
-            result = await calibrate_mod.run(reg, boot.store, conn, endpoint, tier=tier,
+            result = await calibrate_mod.run(endpoint, tier=tier,
                                              reset=reset, estimate_only=True,
                                              keep_going=keep_going, report=report)
         else:
@@ -232,7 +204,7 @@ async def calibrate(
 
             async def drive() -> None:
                 try:
-                    result = await calibrate_mod.run(reg, boot.store, conn, endpoint,
+                    result = await calibrate_mod.run(endpoint,
                                                      tier=tier, reset=reset,
                                                      estimate_only=estimate_only,
                                                      keep_going=keep_going, report=report,
@@ -258,16 +230,26 @@ async def calibrate(
             result = value
     except Exception as e:  # the tool answers a dict, never a stack trace
         return {"error": "calibrate_failed", "message": f"{type(e).__name__}: {e}"}
-    if result == "run_in_progress":  # the runner's cross-process lock answered, not our pre-check
-        return {"error": "run_in_progress", "run_id": _open_run_of(conn, endpoint) or None}
-    if result in ("unknown_endpoint", "not_calibratable", "model_unavailable", "endpoint_busy",
-                  "no_probes"):
-        return {"error": result, "lines": lines}
-    if result == "estimate":
+    # run's settled return (story 7.10e build 2): ``outcome`` is today's string -- the run id,
+    # a refusal's name or ``estimate`` -- with the final status, the refused run's id and the
+    # config failure's message riding beside it when they exist. The replies below are the
+    # tool's dicts of today: the pre-check's and the start-up's refusals, the run refusals'
+    # ``lines``, the estimate's and the finished run's
+    outcome = result["outcome"]
+    if outcome == "run_in_progress":  # the runner's cross-process lock answered, not our pre-check
+        return {"error": "run_in_progress", "run_id": result["run_id"]}
+    if outcome == "config_error":
+        return {"error": "config_error", "message": result["message"]}
+    if outcome == "unknown_endpoint":
+        return {"error": "unknown_endpoint", "message": f"unknown endpoint {endpoint!r}"}
+    if outcome == "not_calibratable":
+        return {"error": "not_calibratable",
+                "message": f"endpoint {endpoint!r} is a router; a router entry is not calibratable"}
+    if outcome in ("model_unavailable", "endpoint_busy", "no_probes"):
+        return {"error": outcome, "lines": lines}
+    if outcome == "estimate":
         return {"run_id": None, "status": "estimate", "lines": lines}
-    row = conn.execute("SELECT status FROM calibration_runs WHERE id = ?", (result,)).fetchone()
-    return {"run_id": result, "status": row["status"] if row is not None else "unknown",
-            "lines": lines}
+    return {"run_id": outcome, "status": result["status"], "lines": lines}
 
 
 @mcp.tool()

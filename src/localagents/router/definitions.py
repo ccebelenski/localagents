@@ -15,11 +15,11 @@ import time
 from dataclasses import dataclass
 
 from localagents import db
+# the shape check and the vocabulary it reads moved to shared.py (story 7.10e build 2: the
+# definitions tool keeps its argument check job side, and shared is the both-sides home);
+# they are used here (questions, save) and re-exported for the importers that name them here
+from localagents.shared import BANDS, DIMENSIONS, validate
 
-# the seven dimensions, in the order d3's request carries them (router-design spec §5)
-DIMENSIONS = ("software_dev", "language", "tool_use", "computer_use", "complexity", "specification",
-              "context_load")
-BANDS = ("0", "1", "2", "3", "4")
 # the acceptance bar per question type (calibration set spec; the spike's confidence field and
 # top-option probability behave differently, so the bar is per type)
 THRESHOLDS = {"choice": 0.5, "score": 0.4, "noul": 0.2}
@@ -110,46 +110,6 @@ DEFAULT_DOCUMENT: dict[str, dict] = {
         },
     },
 }
-
-
-def validate(document) -> None:
-    """The document's shape: all seven dimensions, each an entry with the type the spec pins
-    for it (``choice`` for language, ``score`` for the other six — §5), a non-empty
-    instruction and a non-empty criteria. A ``score`` entry's criteria are keyed exactly by the
-    five bands; a ``choice`` entry's by its options, ``none`` among them. Raises ValueError
-    naming the missing or malformed key."""
-    if not isinstance(document, dict):
-        raise ValueError(f"the document is a mapping of dimension to entry, got {type(document).__name__}")
-    missing = [d for d in DIMENSIONS if d not in document]
-    if missing:
-        raise ValueError(f"the document is missing the dimensions: {', '.join(missing)}")
-    unknown = sorted(set(document) - set(DIMENSIONS))
-    if unknown:
-        raise ValueError(f"the document carries dimensions the router does not ask: {', '.join(unknown)}")
-    for name in DIMENSIONS:
-        entry = document[name]
-        if not isinstance(entry, dict):
-            raise ValueError(f"{name}: an entry is a mapping, got {type(entry).__name__}")
-        # the spec pins each dimension's kind (§5): language is the one choice question
-        # (its answer is an option), the other six score (their answer is a band). A
-        # revision that reshaped one would move every scorecard cell citing it
-        expected_type = "choice" if name == "language" else "score"
-        if entry.get("type") != expected_type:
-            raise ValueError(f"{name}: type is '{expected_type}', got {entry.get('type')!r}")
-        instruction = entry.get("instruction")
-        if not isinstance(instruction, str) or not instruction.strip():
-            raise ValueError(f"{name}: the instruction is a non-empty string")
-        criteria = entry.get("criteria")
-        if not isinstance(criteria, dict) or not criteria:
-            raise ValueError(f"{name}: criteria is a non-empty mapping")
-        if not all(isinstance(k, str) and k and isinstance(v, str) and v.strip() for k, v in criteria.items()):
-            raise ValueError(f"{name}: every criterion is a non-empty string under a non-empty key")
-        if entry["type"] == "score":
-            if set(criteria) != set(BANDS):
-                raise ValueError(f"{name}: a score's criteria are keyed exactly by the bands 0..4")
-        elif "none" not in criteria:
-            # language is neutral when none or uncertain (router-design §5), so none must be askable
-            raise ValueError(f"{name}: a choice over languages carries 'none'")
 
 
 def questions(document: dict) -> dict:

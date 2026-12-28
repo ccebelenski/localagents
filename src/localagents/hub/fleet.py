@@ -149,6 +149,28 @@ async def fleet_view(store: JobStore, reg: Registry) -> dict[str, Any]:
     return out
 
 
+async def endpoint_load(reg_of: Callable[[], Registry], name: str) -> dict[str, Any]:
+    """One endpoint's liveness and load facts: the config's entry by name and one ``reg.probe``
+    (story 7.10e build 2). The calibration runner's foreign-load guard samples one endpoint
+    every ``FOREIGN_LOAD_SAMPLE_S`` for the whole life of a probe's wait, and ``fleet_view``
+    would answer it at the cost of probing every endpoint and re-reading the config, the
+    queue, the scorecard and the manifest (design review E9); this is the one endpoint's read,
+    and the reply carries the fields the guard reads under the probe dict's own key names,
+    and ``router``: whether the entry is the router's own (the ``--recompute`` command's check).
+    An unknown name is the ``unknown_endpoint`` refusal shape the config acts answer with, and
+    a config that cannot be read the ``config_error`` one."""
+    try:
+        reg = reg_of()
+    except Exception as e:  # a config file is operator input; every failure answers
+        return {"error": "config_error", "message": f"{type(e).__name__}: {e}"}
+    ep = reg.endpoints.get(name)
+    if ep is None:
+        return {"error": "unknown_endpoint", "message": f"no endpoint named {name!r}"}
+    live = await reg.probe(ep)
+    return {"up": live.get("up"), "load": live.get("load"), "slots": live.get("slots"),
+            "router": ep.is_router}
+
+
 async def register_endpoint(reg_of: Callable[[], Registry], name: str, base_url: str,
                             backend: str, host: str, notes: str) -> dict[str, Any]:
     """The whole of ``register_endpoint`` of before this moved: today's edit of

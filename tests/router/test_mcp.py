@@ -29,17 +29,14 @@ from localagents import launch
 
 @pytest.fixture
 def dbconn(conn, monkeypatch):
-    """The tool's database is the fixture's file: the module's once-per-process connection
-    stays shut for the whole test (monkeypatch restores ``_db`` and no conn was opened) — the
-    calibrate tool still holds it (7.10d leaves calibrate to 7.10e). The moved tools read the
-    hub's store (7.10d), and the hub reads ``boot.store`` at call time, so boot.store is a
-    store on the SAME connection: the fixture's file is ``r.db``, not the conftest's
-    ``LOCALAGENTS_DB``, and a second connection to it would not see the fixture's uncommitted
-    writes."""
-    monkeypatch.setattr(router, "_db", lambda: conn)
+    """The tools read the hub's store (7.10d; the calibrate tool's own once-per-process
+    database connection went with its move to the acts in story 7.10e build 2, and the module
+    holds none now), and the hub reads ``boot.store`` at call time, so boot.store is a store on
+    the SAME connection as the fixture's file: the conftest's ``conn`` on ``LOCALAGENTS_DB``,
+    where a second connection would not see the fixture's uncommitted writes."""
     from localagents import jobs
     store = jobs.JobStore()
-    store._conn = conn  # the lazy _open returns on a set connection: this store serves r.db
+    store._conn = conn  # the lazy _open returns on a set connection: this store serves the file
     monkeypatch.setattr(boot, "store", store)
     return conn
 
@@ -331,20 +328,15 @@ ESTIMATE = "estimate: 1 probes, ~0.5-1.0 min (speed factor 1.00, margin 50%)"
 
 
 def _calibrate_setup(monkeypatch):
-    """A registry with one calibratable endpoint and the server's start-ups pinned to no-ops:
-    the shim and the sampler belong to the real server, not to the tool's answer."""
-    from localagents import server
-
+    """A registry with one calibratable endpoint -- installed where the acts read the config
+    (``boot._reg``, story 7.10e build 2's seam) -- and the sampler pinned to a no-op: the beat
+    loop belongs to the real server, not to the tool's answer. Nothing of the start-up is
+    patched shut: the session row it opens is the tool's own now (intended difference 1), and
+    the relay starts at the first job -- which the estimate-only test pins never happens."""
     ep = Endpoint(name="ep", base_url="http://ep:1/v1", backend="llama.cpp", host="local")
     reg = Registry(path=None, endpoints={"ep": ep}, defaults=Defaults(), raw={}, local={})
-    monkeypatch.setattr(Registry, "load", staticmethod(lambda path=None: reg))
-
-    async def no_start():
-        return 0
-
-    monkeypatch.setattr(boot.shim, "start", no_start)
+    monkeypatch.setattr(boot, "_reg", lambda: reg)
     monkeypatch.setattr(launch, "keep_alive", lambda: None)
-    monkeypatch.setattr(boot.store, "describe_server", lambda **kw: None)
 
 
 def _served_row(conn):
@@ -357,12 +349,15 @@ def _served_row(conn):
 def _fake_open_run(monkeypatch, row):
     """A stand-in for ``calibrate.run``: opens the running row and the holder's lock, reports
     the estimate, announces the opening through ``on_open``, then waits on the returned event
-    -- a run the tool must answer while it is still working."""
+    -- a run the tool must answer while it is still working. The signature and the settled-dict
+    return follow run's since 7.10e build 2 (no reg, store, conn; the outcome dict, which the
+    tool never reads because it answers at ``on_open``); the run-row write goes through
+    ``boot.store.conn``, the fixture's connection, which is the one the tool's acts read."""
     hold = asyncio.Event()
 
-    async def fake_run(reg, store, conn, endpoint, **kw):
+    async def fake_run(endpoint, **kw):
         run_id = "run-bg"
-        conn.execute(
+        boot.store.conn.execute(  # the dbconn fixture puts it on the fixture's connection
             "INSERT INTO calibration_runs (id, row_id, tier, set_version, plan, started, status)"
             " VALUES (?, ?, 'core', '2026.11', '{\"probes\": [\"alpha\"], \"skipped\": []}',"
             " ?, 'running')", (run_id, row.id, time.time()))
@@ -372,7 +367,7 @@ def _fake_open_run(monkeypatch, row):
         kw["report"](ESTIMATE)
         kw["on_open"](run_id)
         await hold.wait()
-        return run_id
+        return {"outcome": run_id}
 
     monkeypatch.setattr(calibrate_mod, "run", fake_run)
     return hold
@@ -415,6 +410,61 @@ def test_calibrate_tool_refuses_a_second_run_in_progress(dbconn, monkeypatch):
         await _drain()
 
     asyncio.run(go())
+
+
+def test_a_refused_tool_call_has_opened_a_session_first(conn, monkeypatch):
+    """Intended difference 1 (story 7.10e build 2): "A refused calibration command or tool
+    call has opened a session first, so it has swept lost jobs and left a server row." The
+    tool's config and endpoint refusals come from the run now (they are calibration_plan's),
+    and the tool's start-up opens the session before it -- so a call today answered with its
+    own dict having written nothing has swept the crashed servers' jobs and left a row."""
+    # a crashed server with a job still running: the sweep's material (stopped set: its pid
+    # is not consulted, the spec's rule). No dbconn: the process hub's own store opens the
+    # fixture's file lazily, row and all, the way a real front's does
+    conn.execute("INSERT INTO mcp_servers (id, pid, owner, started, updated, cwd, version, stopped)"
+                 " VALUES ('dead-srv', 999999, 1, ?, ?, '/cwd', 'test', ?)",
+                 (time.time(), time.time(), time.time()))
+    conn.execute("INSERT INTO jobs (id, mcp_server_id, status, created_at)"
+                 " VALUES ('job-lost', 'dead-srv', 'running', ?)", (time.time(),))
+    _calibrate_setup(monkeypatch)
+
+    async def go():
+        out = await router.calibrate("nosuch")
+        assert out == {"error": "unknown_endpoint", "message": "unknown endpoint 'nosuch'"}
+        await _drain()
+
+    asyncio.run(go())
+    # the sweep ran and this process left its row, described as the calibrate transport
+    assert conn.execute("SELECT status FROM jobs WHERE id = 'job-lost'").fetchone()[0] == "lost"
+    row = boot.store.conn.execute("SELECT transport FROM mcp_servers WHERE id = ?",
+                                  (boot.store.server_id,)).fetchone()
+    assert row["transport"] == "calibrate"
+
+
+def test_an_estimate_only_tool_call_does_not_start_the_relay(dbconn, monkeypatch):
+    """Intended difference 2 (story 7.10e build 2): "An estimate-only run no longer starts the
+    relay (it never used it)." The tool's start-up called ``boot.shim.start`` around every run;
+    ``submit`` starts the relay at the first job now, and an estimate-only run starts no job --
+    so the relay never starts for it."""
+    _calibrate_setup(monkeypatch)
+    started = []
+
+    async def no_start():
+        started.append(1)
+
+    monkeypatch.setattr(boot.shim, "start", no_start)
+
+    async def fake_run(endpoint, **kw):
+        return {"outcome": "estimate"}
+
+    monkeypatch.setattr(calibrate_mod, "run", fake_run)
+
+    async def go():
+        out = await router.calibrate("ep", estimate_only=True)
+        assert out == {"run_id": None, "status": "estimate", "lines": []}
+
+    asyncio.run(go())
+    assert started == []
 
 
 def test_scorecard_reports_the_latest_run(dbconn):

@@ -25,7 +25,7 @@ from localagents import db, jobs
 from localagents.registry import Defaults, Endpoint, Registry
 from localagents.router import calibrate, capacity, scorecard
 from localagents.router import mcp as router
-from localagents.hub import boot
+from localagents.hub import boot, calibration
 from localagents import launch
 
 SET_PATH = Path(__file__).resolve().parents[1] / "fixtures" / "router" / "probeset" / "set.yaml"
@@ -51,7 +51,25 @@ def _endpoint(name="ep", backend="llama.cpp", **kw):
 
 
 def _reg(probe=None):
-    return FakeRegistry({"ep": _endpoint()}, probe)
+    """The fake the tests hand ``run``, installed as the hub's config too (story 7.10e build
+    2's config seam): the acts read the config through ``boot._reg`` at call time, not the
+    ``reg`` a test hands ``run`` — the tests/router/test_calibration_jobs.py ``reg`` fixture's
+    pattern — so every test that calls this reaches the act with the same fake. The helper has
+    no monkeypatch of its own (a fixture that returns a builder would touch every caller of
+    ``_run`` and ``_estimate``), so the autouse ``_hub_config`` below puts the real loader
+    back after each test, as monkeypatch would."""
+    r = FakeRegistry({"ep": _endpoint()}, probe)
+    boot._reg = lambda: r
+    return r
+
+
+@pytest.fixture(autouse=True)
+def _hub_config():
+    """Restores ``boot._reg`` after each test: ``_reg`` installs its fake as the hub's config
+    directly (the acts read it at call time), and the install must not outlive the test."""
+    original = boot._reg
+    yield
+    boot._reg = original
 
 
 def _store(conn):
@@ -111,6 +129,12 @@ def _outcome(status="pass", seconds=10.0, reason=None, job_id=None):
     return calibrate.ProbeOutcome(status, seconds, reason, job_id)
 
 
+# The plan reply's ``defaults`` data as run_probe_job takes it since 7.10e build 2: the config's
+# two values the job reads (``allowed_tools``, ``max_turns``), as the fakes' FakeRegistry carried
+# them. The direct run_probe_job tests pass it where run threads it from the plan's reply.
+JOB_DEFAULTS = {"allowed_tools": Defaults().allowed_tools, "max_turns": Defaults().max_turns}
+
+
 class FakeSeam:
     """The replaced ``run_probe_job``: canned outcomes, every call recorded."""
 
@@ -118,11 +142,44 @@ class FakeSeam:
         self.outcomes = outcomes
         self.calls = []
 
-    async def __call__(self, reg, store, conn, ep, served_id, probe, run_dir, timeout_s,
-                       levers=None):
+    async def __call__(self, endpoint, served_id, probe, run_dir, timeout_s,
+                       defaults=None, levers=None):
         self.calls.append({"id": probe.id, "levers": dict(levers or {}), "timeout_s": timeout_s})
         out = self.outcomes[probe.id]
         return out(levers or {}) if callable(out) else out
+
+
+@pytest.fixture
+def hub_wait(monkeypatch):
+    """The one helper the direct ``run_probe_job`` tests share since 7.10e build 2: a fake
+    ``wait`` installed on the process hub that answers the ``job`` form from the live job's own
+    fields — the record run_probe_job reads — after waiting on the job's settle, as the store's
+    wait did. Chosen over a real job settled through the store: the fakes are hand-built (outside
+    ``JobStore.new``), and the real act's record builders read rows and derivations the fakes
+    carry no reason to have; the fake answers the seven fields and nothing else. The job is read
+    from the process store at call time (the environment-failure test swaps its job between
+    calls). Returns the installer: ``hub_wait()`` — and the list the fake recorded admissions
+    in, which the admission test reads."""
+
+    def install():
+        admissions: list[bool] = []
+
+        async def fake_wait(job_ids, timeout_s, mode="all", progress=None, form="jobs"):
+            jid = job_ids[0]
+            job = boot.store.jobs[jid]
+            admissions.append(job._admitted.is_set())
+            await job._done.wait()
+            return {"jobs": [{"id": jid, "settled": job.settled,
+                              "record": {"id": jid, "status": job.status,
+                                         "started_at": job.started_at,
+                                         "finished_at": job.finished_at,
+                                         "result": job.result, "error": job.error,
+                                         "num_turns": job.num_turns}}]}
+
+        monkeypatch.setattr(boot.hub, "wait", fake_wait)
+        return admissions
+
+    return install
 
 
 @pytest.fixture
@@ -154,8 +211,19 @@ def installed(monkeypatch):
 
 
 def _run(conn, *, tier="core", store=None, reg=None, **kw):
-    return asyncio.run(calibrate.run(reg or _reg(), store or _store(conn), conn, "ep",
-                                     tier=tier, report=lambda line: None, **kw))
+    """The call convention the tests keep: run lost ``reg``, ``store`` and ``conn`` in 7.10e
+    build 2's step 3 (the hub comes from ``boot.local()``, the config from ``boot._reg``), so
+    this installs the fake as the hub's config — the act reads it — and accepts ``store`` and
+    ``conn`` unused (the tests' fake jobs live in ``boot.store`` through ``_fake_job``).
+    ``report`` is a no-op unless the test overrides it. Step 4: run answers the settled dict
+    (the outcome beside the final status, the refused run's id and the config failure's
+    message); the helper keeps the convention the tests read — the outcome string."""
+    if reg is None:
+        _reg()
+    else:
+        boot._reg = lambda: reg
+    out = asyncio.run(calibrate.run("ep", tier=tier, report=lambda line: None, **kw))
+    return out["outcome"]
 
 
 def _run_status(conn, run_id):
@@ -349,8 +417,8 @@ def test_throughput_probe_refuses_a_busy_endpoint(conn, monkeypatch):
     ep = _endpoint()
     for busy in ({"load": {"requests_running": 1}}, {"slots": {"busy": 1}}):
         reg = FakeRegistry({"ep": ep}, probe={"up": True, **busy})
-        with pytest.raises(calibrate.EndpointBusy):
-            asyncio.run(calibrate.throughput_probe(reg, ep, "served", conn))
+        with pytest.raises(calibration.EndpointBusy):
+            asyncio.run(calibration.throughput_probe(reg, ep, "served", conn))
 
 
 def test_throughput_probe_measures_and_saves(conn, monkeypatch):
@@ -363,8 +431,8 @@ def test_throughput_probe_measures_and_saves(conn, monkeypatch):
         seen.append(max_tokens)
         return answers.pop(0)
 
-    monkeypatch.setattr(calibrate, "_completion", completion)
-    curve, tps = asyncio.run(calibrate.throughput_probe(reg, ep, "served", conn))
+    monkeypatch.setattr(calibration, "_completion", completion)
+    curve, tps = asyncio.run(calibration.throughput_probe(reg, ep, "served", conn))
     assert seen == [32, 2000, 2000, 2000]  # warm-up discarded, then the single, then the pair
     assert tps == 1000.0  # the single is measured warm, never on the discarded first call
     assert curve.points == {1: 1.0, 2: 0.8}
@@ -386,8 +454,8 @@ def test_throughput_probe_discards_a_warm_up_and_reads_per_session(conn, monkeyp
     async def completion(ep_, served_id, max_tokens):
         return answers.pop(0)
 
-    monkeypatch.setattr(calibrate, "_completion", completion)
-    curve, tps = asyncio.run(calibrate.throughput_probe(reg, ep, "served", conn))
+    monkeypatch.setattr(calibration, "_completion", completion)
+    curve, tps = asyncio.run(calibration.throughput_probe(reg, ep, "served", conn))
     assert tps == 200.0  # the single after the warm-up, not the warm-up itself
     assert curve.points[2] == 1.875  # median(500, 250) / 200, never the batched (4000 / 8) / 2
     assert curve.points[2] > 1.0  # a point above 1.0 is recorded, not clamped to the plausible
@@ -405,12 +473,14 @@ def _probe_answers(monkeypatch, seen):
         seen.append(served_id)
         return answers.pop(0)
 
-    monkeypatch.setattr(calibrate, "_completion", completion)
+    monkeypatch.setattr(calibration, "_completion", completion)
 
 
 def _estimate(conn, lines):
-    return asyncio.run(calibrate.run(_reg(), _store(conn), conn, "ep", estimate_only=True,
-                                     report=lines.append))
+    _reg()  # the act reads the hub's config: the fake installed here is the one it reads
+    # the settled dict's outcome, as the _run helper answers it since step 4
+    out = asyncio.run(calibrate.run("ep", estimate_only=True, report=lines.append))
+    return out["outcome"]
 
 
 def test_a_row_a_fold_created_is_still_probed_at_first_calibrate(conn, probes, installed, seam,
@@ -473,7 +543,7 @@ def test_a_reprobe_refolds_the_samples_at_once(conn, monkeypatch):
     reg = FakeRegistry({"ep": ep}, probe={"up": True})
     seen = []
     _probe_answers(monkeypatch, seen)
-    curve, tps = asyncio.run(calibrate.throughput_probe(reg, ep, "served", conn))
+    curve, tps = asyncio.run(calibration.throughput_probe(reg, ep, "served", conn))
     assert curve == capacity.Curve({1: 1.0, 2: 0.8}, "probed", 2, frozenset({1, 2}), "served")
     saved = capacity.load_capacity(conn, eid, "served")
     assert saved.points == pytest.approx({1: 1.0, 2: 0.8, 3: 0.15})
@@ -485,13 +555,13 @@ def test_a_reprobe_refolds_the_samples_at_once(conn, monkeypatch):
 
 
 def test_run_estimate_only_runs_nothing(conn, probes, installed, seam):
+    _reg()
     _row(conn)
     eid = _save_capacity(conn)
     installed(probes["alpha"])
     fake = seam({"alpha": _outcome()})
     lines = []
-    result = asyncio.run(calibrate.run(_reg(), _store(conn), conn, "ep", estimate_only=True,
-                                       report=lines.append))
+    result = asyncio.run(calibrate.run("ep", estimate_only=True, report=lines.append))["outcome"]
     assert result == "estimate"
     assert fake.calls == []
     assert conn.execute("SELECT COUNT(*) FROM calibration_runs").fetchone()[0] == 0
@@ -503,23 +573,23 @@ def test_run_estimate_only_runs_nothing(conn, probes, installed, seam):
 def test_estimate_line_flags_a_curve_point_above_one(conn, probes, installed, seam):
     # the probe never clamps the point, but a 2-session curve above 1.0 usually says the box
     # was not quiet while it was probed; the estimate line carries that warning onward
+    _reg()
     _row(conn)
     eid, _ = _ids(conn)
     capacity.save_capacity(conn, eid, "unknown", capacity.Curve({1: 1.0, 2: 1.4}, "probed", 2))
     installed(probes["alpha"])
     seam({"alpha": _outcome()})
     lines = []
-    result = asyncio.run(calibrate.run(_reg(), _store(conn), conn, "ep", estimate_only=True,
-                                       report=lines.append))
+    result = asyncio.run(calibrate.run("ep", estimate_only=True, report=lines.append))["outcome"]
     assert result == "estimate"
     assert any(line.endswith("(curve point above 1.0 at 2 sessions: check the box)")
                for line in lines)
 
 
 def test_run_refuses_a_down_model(conn, capsys):
-    reg = FakeRegistry({"ep": _endpoint()}, probe={"up": False, "models": []})
+    _reg(probe={"up": False, "models": []})  # installed as the hub's config: the act reads it
     lines = []
-    result = asyncio.run(calibrate.run(reg, _store(conn), conn, "ep", report=lines.append))
+    result = asyncio.run(calibrate.run("ep", report=lines.append))["outcome"]
     assert result == "model_unavailable"
     # a refusal is not a report line: it goes to stderr, so the operator sees why nothing
     # ran even when the report lines are piped somewhere else
@@ -531,6 +601,7 @@ def test_empty_tier_is_refused_before_running(conn, probes, installed, monkeypat
     """A tier with nothing to run has measured nothing: the refusal is no_probes (the CLI's
     exit-2 family) on stderr, and it happens before anything runs or writes -- no throughput
     probe, no scorecard row, no run row that could never complete (final review M6)."""
+    _reg()
     installed(probes["alpha"])  # the set has one core probe and nothing under "large"
     seen = []
 
@@ -538,10 +609,9 @@ def test_empty_tier_is_refused_before_running(conn, probes, installed, monkeypat
         seen.append(a)
         raise AssertionError("the throughput probe ran for an empty tier")
 
-    monkeypatch.setattr(calibrate, "throughput_probe", no_throughput)
+    monkeypatch.setattr(calibration, "throughput_probe", no_throughput)
     lines = []
-    result = asyncio.run(calibrate.run(_reg(), _store(conn), conn, "ep", tier="large",
-                                       report=lines.append))
+    result = asyncio.run(calibrate.run("ep", tier="large", report=lines.append))["outcome"]
     assert result == "no_probes"
     assert seen == [] and lines == []  # a refusal is stderr, not the piped report
     assert "no_probes" in capsys.readouterr().err
@@ -795,8 +865,9 @@ def test_resumed_run_estimates_the_remaining_probes(conn, probes, monkeypatch):
                      " VALUES ('r', ?, 'pass', 60.0)", (pid,))
     fake = FakeSeam({f"p{i}": _outcome(seconds=150.0) for i in (2, 3, 4)})
     monkeypatch.setattr(calibrate, "run_probe_job", fake)
+    _reg()
     lines = []
-    run_id = asyncio.run(calibrate.run(_reg(), _store(conn), conn, "ep", report=lines.append))
+    run_id = asyncio.run(calibrate.run("ep", report=lines.append))["outcome"]
     assert run_id == "r"
     est = next(ln for ln in lines if ln.startswith("estimate:"))
     assert "resuming run r: 3 of 5 probes left" in est
@@ -838,8 +909,9 @@ def test_complete_run_writes_set_version_speed_factor_and_runs_a_pass(conn, prob
     installed(probes["alpha"], beta, gamma)
     seam({"alpha": _outcome(seconds=120.0), "beta": _outcome(seconds=60.0),
           "gamma": _outcome(seconds=180.0)})
+    _reg()
     lines = []
-    run_id = asyncio.run(calibrate.run(_reg(), _store(conn), conn, "ep", report=lines.append))
+    run_id = asyncio.run(calibrate.run("ep", report=lines.append))["outcome"]
     assert _run_status(conn, run_id) == "complete"
     refreshed = scorecard.get_or_create_row(conn, "ep", "served", row.endpoint_id, row.model_id)
     assert refreshed.set_version == "2026.11"
@@ -881,9 +953,9 @@ def test_reset_with_estimate_only_or_busy_leaves_the_row(conn, probes, installed
     assert len(scorecard.rows(conn)) == 1  # no fresh row opened for an estimate
 
     async def busy(*a, **k):
-        raise calibrate.EndpointBusy("endpoint 'ep' is serving requests; run when quiet")
+        raise calibration.EndpointBusy("endpoint 'ep' is serving requests; run when quiet")
 
-    monkeypatch.setattr(calibrate, "throughput_probe", busy)
+    monkeypatch.setattr(calibration, "throughput_probe", busy)
     monkeypatch.setattr(capacity, "load_capacity", lambda conn, eid, served_id=None: None)
     result = _run(conn, reset=True)
     assert result == "endpoint_busy" and fake.calls == []
@@ -920,11 +992,11 @@ def test_facts_probe_runs_five_ways_and_writes_row_facts(conn, probes, installed
             return "thinking_off"
         return "effort_low" if levers.get("effort") == "low" else "effort_high"
 
-    async def fake(reg, store_, conn_, ep, served_id, probe, run_dir, timeout_s, levers=None):
+    async def fake(endpoint, served_id, probe, run_dir, timeout_s, defaults=None, levers=None):
         name = lever_name(levers or {})
         seen.append(name)
         jid = f"facts-{name}"
-        _fake_job(store_, jid, texts[name], tmp_path)
+        _fake_job(store, jid, texts[name], tmp_path)
         return _outcome("pass", 1.0, None, jid)
 
     monkeypatch.setattr(calibrate, "run_probe_job", fake)
@@ -949,21 +1021,21 @@ def test_capped_facts_lever_fails_facts_without_stopping_the_tier(conn, probes, 
     store = _store(conn)
     called = []
 
-    async def fake(reg, store_, conn_, ep, served_id, probe, run_dir, timeout_s, levers=None):
+    async def fake(endpoint, served_id, probe, run_dir, timeout_s, defaults=None, levers=None):
         if probe.kind != "facts":
             called.append(probe.id)
             return _outcome("pass", 1.0)
         if levers and levers.get("effort") == "high":  # the capped lever
             jid = "cap-job"
-            _fake_job(store_, jid, "[thinking] x", tmp_path)
+            _fake_job(store, jid, "[thinking] x", tmp_path)
             called.append("capped-lever")
             return _outcome("fail", 1.0, "tail_capped", jid)
         jid = f"facts-{len(called)}"
-        _fake_job(store_, jid, "[assistant] x", tmp_path)
+        _fake_job(store, jid, "[assistant] x", tmp_path)
         return _outcome("pass", 1.0, None, jid)
 
     monkeypatch.setattr(calibrate, "run_probe_job", fake)
-    run_id = _run(conn, store=store)
+    run_id = _run(conn)
     result = conn.execute("SELECT status, reason FROM calibration_results WHERE run_id = ?"
                           " AND probe_id = 'facts'", (run_id,)).fetchone()
     assert result["status"] == "fail" and result["reason"] == "tail_capped"
@@ -991,22 +1063,22 @@ def test_facts_fail_closed_and_a_skipped_lever_is_retried(conn, probes, installe
             return "thinking_off"
         return "effort_low" if levers.get("effort") == "low" else "effort_high"
 
-    async def fake(reg, store_, conn_, ep, served_id, probe, run_dir, timeout_s, levers=None):
+    async def fake(endpoint, served_id, probe, run_dir, timeout_s, defaults=None, levers=None):
         name = lever_name(levers or {})
         if broken.get(name):
             return _outcome("skipped", 0.0, "endpoint went down", None)
         if broken.get("fail_" + name):
             jid = f"broken-{name}"
-            _fake_job(store_, jid, "[thinking] x", tmp_path)
+            _fake_job(store, jid, "[thinking] x", tmp_path)
             return _outcome("fail", 1.0, "timeout", jid)
         jid = f"facts-{name}"
-        _fake_job(store_, jid, "[thinking] x\n[assistant] y", tmp_path)
+        _fake_job(store, jid, "[thinking] x\n[assistant] y", tmp_path)
         return _outcome("pass", 1.0, None, jid)
 
     monkeypatch.setattr(calibrate, "run_probe_job", fake)
 
     broken["effort_high"] = True  # the one lever the reading still needs
-    run_id = _run(conn, store=store)
+    run_id = _run(conn)
     result = conn.execute("SELECT status, job_id FROM calibration_results WHERE run_id = ?"
                           " AND probe_id = 'facts'", (run_id,)).fetchone()
     assert result["status"] == "skipped"  # not a fail: a resume runs the whole reading again
@@ -1016,7 +1088,7 @@ def test_facts_fail_closed_and_a_skipped_lever_is_retried(conn, probes, installe
     assert _run_status(conn, run_id) == "incomplete"
 
     broken.clear()
-    assert _run(conn, store=store) == run_id  # resume: the skipped probe is retried
+    assert _run(conn) == run_id  # resume: the skipped probe is retried
     result = conn.execute("SELECT status FROM calibration_results WHERE run_id = ?"
                           " AND probe_id = 'facts'", (run_id,)).fetchone()
     assert result["status"] == "pass"
@@ -1026,7 +1098,7 @@ def test_facts_fail_closed_and_a_skipped_lever_is_retried(conn, probes, installe
 
     # a failing lever with a job of its own names that job, and still writes no facts
     broken["fail_effort_high"] = True
-    run2 = _run(conn, store=store)
+    run2 = _run(conn)
     assert run2 != run_id  # the completed run is history; this is a fresh reading
     result = conn.execute("SELECT status, reason, job_id FROM calibration_results"
                           " WHERE run_id = ? AND probe_id = 'facts'", (run2,)).fetchone()
@@ -1052,62 +1124,49 @@ def test_thinking_chars_reads_the_recorded_length():
 # --- the unreliable seam (spec §10 "Reliable") ----------------------------------------------------
 
 
-def test_unreliable_when_foreign_load_was_seen(conn, probes, monkeypatch, tmp_path):
-    ep = _endpoint()
-    reg = FakeRegistry({"ep": ep}, probe={"up": True, "models": ["served"],
-                                          "load": {"requests_running": 2}})
+def test_unreliable_when_foreign_load_was_seen(conn, probes, monkeypatch, tmp_path, hub_wait):
+    _reg(probe={"up": True, "models": ["served"], "load": {"requests_running": 2}})
     job = _fake_job(_store(conn), "job-1", "", tmp_path)
 
     async def start_job(**kw):
         return job.id
 
-    class Store:
-        async def wait(self, jid, timeout_s):
-            return job
-
+    hub_wait()
     monkeypatch.setattr(calibrate.launch, "start_job", start_job)
     outcome = asyncio.run(calibrate.run_probe_job(
-        reg, Store(), conn, ep, "served", probes["alpha"], tmp_path / "run", 30.0))
+        "ep", "served", probes["alpha"], tmp_path / "run", 30.0, defaults=JOB_DEFAULTS))
     assert outcome.status == "unreliable"
 
 
-def test_unreliable_from_slots_busy_on_llamacpp(conn, probes, monkeypatch, tmp_path):
+def test_unreliable_from_slots_busy_on_llamacpp(conn, probes, monkeypatch, tmp_path, hub_wait):
     """llama.cpp reports ``slots``, not ``load`` (Registry.probe's real shape): the sampler
     reads slots.busy when requests_running is absent, as capacity.from_probe does, or the
     foreign-session guard would never fire on exactly the box it was written for."""
-    ep = _endpoint()
-    reg = FakeRegistry({"ep": ep}, probe={"up": True, "models": ["served"],
-                                          "slots": {"total": 2, "busy": 2, "free": 0}})
+    _reg(probe={"up": True, "models": ["served"],
+                "slots": {"total": 2, "busy": 2, "free": 0}})
     job = _fake_job(_store(conn), "job-1b", "", tmp_path)
 
     async def start_job(**kw):
         return job.id
 
-    class Store:
-        async def wait(self, jid, timeout_s):
-            return job
-
+    hub_wait()
     monkeypatch.setattr(calibrate.launch, "start_job", start_job)
     outcome = asyncio.run(calibrate.run_probe_job(
-        reg, Store(), conn, ep, "served", probes["alpha"], tmp_path / "run", 30.0))
+        "ep", "served", probes["alpha"], tmp_path / "run", 30.0, defaults=JOB_DEFAULTS))
     assert outcome.status == "unreliable" and outcome.reason == "foreign load"
 
 
-def test_environment_failure_is_skipped_not_failed(conn, probes, monkeypatch, tmp_path):
+def test_environment_failure_is_skipped_not_failed(conn, probes, monkeypatch, tmp_path, hub_wait):
     """A job that ends failed with no result, cancelled or lost measured nothing: skipped
     with the job's error (or status) as the reason, retried on resume. A capability fail
     would be kept and poison the run; timeout and tail_capped stay fail as now."""
-    ep = _endpoint()
-    reg = FakeRegistry({"ep": ep}, probe={"up": True, "models": ["served"]})
+    _reg(probe={"up": True, "models": ["served"]})
     held = {}
 
     async def start_job(**kw):
         return held["job"].id
 
-    class Store:
-        async def wait(self, jid, timeout_s):
-            return held["job"]
-
+    hub_wait()
     monkeypatch.setattr(calibrate.launch, "start_job", start_job)
 
     async def one(status, error=None, result=None):
@@ -1115,7 +1174,7 @@ def test_environment_failure_is_skipped_not_failed(conn, probes, monkeypatch, tm
         job.error, job.result = error, result
         held["job"] = job
         return await calibrate.run_probe_job(
-            reg, Store(), conn, ep, "served", probes["alpha"], tmp_path / "run", 30.0)
+            "ep", "served", probes["alpha"], tmp_path / "run", 30.0, defaults=JOB_DEFAULTS)
 
     for status, error, reason in (("failed", "connection reset", "connection reset"),
                                   ("cancelled", None, "cancelled"),
@@ -1127,16 +1186,15 @@ def test_environment_failure_is_skipped_not_failed(conn, probes, monkeypatch, tm
     assert asyncio.run(one("failed", result="some output")).status == "fail"
 
 
-def test_calibrate_wait_counts_from_admission(conn, probes, monkeypatch, tmp_path):
+def test_calibrate_wait_counts_from_admission(conn, probes, monkeypatch, tmp_path, hub_wait):
     """§7 "Accepted" (the clock): both clocks start at admission. A probe job queued behind
     another session must not spend its timeout waiting in the queue: the wait begins when the
-    job is admitted (run_agent's mechanism, the hub's wait_admitted act then store.wait), not
-    at enqueue. And a probe job dropped before it was admitted (the reference row went down)
-    measured nothing: skipped with the drop's own reason, like cancelled and lost."""
-    ep = _endpoint()
-    reg = FakeRegistry({"ep": ep}, probe={"up": True, "models": ["served"]})
+    job is admitted (run_agent's mechanism, the hub's wait_admitted act then the hub's wait
+    act), not at enqueue. And a probe job dropped before it was admitted (the reference row
+    went down) measured nothing: skipped with the drop's own reason, like cancelled and lost."""
+    _reg(probe={"up": True, "models": ["served"]})
     store = _store(conn)
-    admitted_at_wait: list[bool] = []
+    admitted_at_wait = hub_wait()  # the fake wait's admission list
 
     async def one(job, settle):
         keep: list = []  # story 7.7b: Job._task is gone; the queue phase now waits on the
@@ -1154,15 +1212,9 @@ def test_calibrate_wait_counts_from_admission(conn, probes, monkeypatch, tmp_pat
             keep.append(asyncio.create_task(background()))
             return job.id
 
-        class Store:
-            async def wait(self, jid, timeout_s):
-                admitted_at_wait.append(job._admitted.is_set())
-                await job._done.wait()
-                return job
-
         monkeypatch.setattr(calibrate.launch, "start_job", start_job)
         return await calibrate.run_probe_job(
-            reg, Store(), conn, ep, "served", probes["facts"], tmp_path / "run", 30.0)
+            "ep", "served", probes["facts"], tmp_path / "run", 30.0, defaults=JOB_DEFAULTS)
 
     async def admit_then_finish(job):
         job._admitted.set()
@@ -1185,10 +1237,54 @@ def test_calibrate_wait_counts_from_admission(conn, probes, monkeypatch, tmp_pat
     assert outcome.status == "skipped" and outcome.reason == "row_down"
 
 
-def test_materialize_failure_is_skipped(conn, probes, installed, monkeypatch, tmp_path):
+def test_a_job_at_its_cap_is_held_until_it_settles(conn, monkeypatch, tmp_path):
+    """Intended difference 3 (7.10e build 2): the wait for a probe's job is the hub's ``wait``
+    in its ``job`` form, which holds a job at its cap until it settles (up to the settle
+    backstop) where the store's own wait returned at the cap. The record the old wait returned
+    at the cap, named: the job mid-teardown — ``status`` whatever the session last left it,
+    ``finished_at`` still None (so the runner's ``seconds`` measured 0.0) and its checker run
+    on a half-built tree. Under the hold the read happens after the settle: the settled status
+    and the job's real span. The wait's cap is ``timeout_s + 60`` in the runner, far too long
+    to reach here, so this drives the act the runner calls — the hold is the act's."""
+    monkeypatch.setattr(jobs, "SETTLE_BACKSTOP_S", 2.0)  # read at call time so tests can shorten it
+    job = jobs.Job(id="job-held", task="t", model="served", endpoint="ep",
+                   base_url="http://ep:1/v1", cwd=str(tmp_path), run_cwd=str(tmp_path),
+                   isolation="none", status="running", started_at=1.0, finished_at=None,
+                   num_turns=1)
+    job._session_over = True  # the session is over; run_job's finally has not settled it
+    boot.store.jobs["job-held"] = job
+
+    async def settle_soon():
+        await asyncio.sleep(0.1)
+        job.status, job.finished_at = "succeeded", 4.0
+        job._done.set()
+
+    async def go():
+        # the store's own wait, as the runner called it before: it returns at the cap
+        old = await boot.store.wait("job-held", 0.05)
+        # the cap's observation, taken as it returned: the job object is the same one the
+        # settle below mutates, so the reading cannot be taken after the fact
+        seen_old = (old.settled, old.finished_at)
+        task = asyncio.create_task(settle_soon())
+        out = await boot.local().wait(["job-held"], 0.05, form="job")
+        await task
+        return seen_old, out
+
+    seen_old, out = asyncio.run(go())
+    assert seen_old == (False, None)  # the cap returned it mid-teardown: unsettled, no finish
+    entry = out["jobs"][0]
+    assert entry["settled"] is True  # held past the cap, answered after the settle
+    assert entry["record"]["status"] == "succeeded"
+    assert entry["record"]["started_at"] == 1.0 and entry["record"]["finished_at"] == 4.0
+    # the runner's seconds from this record: the real span, not the 0.0 the cap would have read
+    assert entry["record"]["finished_at"] - entry["record"]["started_at"] == 3.0
+
+
+def test_materialize_failure_is_skipped(conn, probes, installed, monkeypatch, tmp_path, hub_wait):
     """A tree that cannot be built (a broken fixture, a box without git) is an environment
     reason: the probe is skipped with the environment's own words, and the run goes on to the
     next probe instead of dying on the first bad tree (final review M5)."""
+    _reg()
     _row(conn)
     _save_capacity(conn)
     installed(probes["alpha"], probes["beta"])
@@ -1207,14 +1303,10 @@ def test_materialize_failure_is_skipped(conn, probes, installed, monkeypatch, tm
         dispatched.append(kw["task"])
         return job.id
 
-    class Store:
-        async def wait(self, jid, timeout_s):
-            return job
-
+    hub_wait()
     monkeypatch.setattr(calibrate, "materialize", materialize)
     monkeypatch.setattr(calibrate.launch, "start_job", start_job)
-    run_id = asyncio.run(calibrate.run(_reg(), Store(), conn, "ep", tier="core",
-                                       report=lambda line: None))
+    run_id = asyncio.run(calibrate.run("ep", tier="core", report=lambda line: None))["outcome"]
     rows = {r["probe_id"]: r for r in conn.execute(
         "SELECT probe_id, status, reason FROM calibration_results WHERE run_id = ?", (run_id,))}
     assert rows["alpha"]["status"] == "skipped"
@@ -1223,9 +1315,8 @@ def test_materialize_failure_is_skipped(conn, probes, installed, monkeypatch, tm
     assert dispatched  # beta really was dispatched
 
 
-def test_seconds_come_from_the_job_row(conn, probes, monkeypatch, tmp_path):
-    ep = _endpoint()
-    reg = FakeRegistry({"ep": ep}, probe={"up": True, "models": ["served"]})
+def test_seconds_come_from_the_job_row(conn, probes, monkeypatch, tmp_path, hub_wait):
+    _reg(probe={"up": True, "models": ["served"]})
     job = _fake_job(_store(conn), "job-2", "", tmp_path, started=10.0, finished=16.5)
     root = tmp_path / "run" / "alpha" / "1" / "repo"
 
@@ -1234,23 +1325,20 @@ def test_seconds_come_from_the_job_row(conn, probes, monkeypatch, tmp_path):
         assert kw["isolation"] == "none" and kw["cwd"] == str(root)
         return job.id
 
-    class Store:
-        async def wait(self, jid, timeout_s):
-            return job
-
+    hub_wait()
     monkeypatch.setattr(calibrate.launch, "start_job", start_job)
     outcome = asyncio.run(calibrate.run_probe_job(
-        reg, Store(), conn, ep, "served", probes["alpha"], tmp_path / "run", 30.0))
+        "ep", "served", probes["alpha"], tmp_path / "run", 30.0, defaults=JOB_DEFAULTS))
     assert outcome.status == "fail" and outcome.reason  # the stub tree has no answer.txt
     assert outcome.seconds == 6.5
 
 
-def test_retried_probe_gets_a_fresh_attempt_directory(conn, probes, monkeypatch, tmp_path):
+def test_retried_probe_gets_a_fresh_attempt_directory(conn, probes, monkeypatch, tmp_path,
+                                                       hub_wait):
     """A retried probe (resume, unreliable rerun) materialises into a fresh attempt directory:
     two attempts get two roots under ``<n>/repo``, and the first one's leftovers stay out of
     the new base."""
-    ep = _endpoint()
-    reg = FakeRegistry({"ep": ep}, probe={"up": True, "models": ["served"]})
+    _reg(probe={"up": True, "models": ["served"]})
     store = _store(conn)
     roots = []
 
@@ -1258,21 +1346,18 @@ def test_retried_probe_gets_a_fresh_attempt_directory(conn, probes, monkeypatch,
         roots.append(Path(kw["cwd"]))
         return _fake_job(store, f"job-{len(roots)}", "", tmp_path).id
 
-    class Store:
-        async def wait(self, jid, timeout_s):
-            return store.jobs[jid]
-
+    hub_wait()
     monkeypatch.setattr(calibrate.launch, "start_job", start_job)
     for _attempt in range(2):
         asyncio.run(calibrate.run_probe_job(
-            reg, Store(), conn, ep, "served", probes["alpha"], tmp_path / "run", 30.0))
+            "ep", "served", probes["alpha"], tmp_path / "run", 30.0, defaults=JOB_DEFAULTS))
     assert roots == [tmp_path / "run" / "alpha" / "1" / "repo",
                      tmp_path / "run" / "alpha" / "2" / "repo"]
     assert calibrate._git_head(roots[1], calibrate.PROBE_BASE_REF) is not None
     # the first attempt's work survives as evidence and is not the new attempt's tree
     (roots[0] / "answer.txt").write_text("previous attempt's work\n")
     asyncio.run(calibrate.run_probe_job(
-        reg, Store(), conn, ep, "served", probes["alpha"], tmp_path / "run", 30.0))
+        "ep", "served", probes["alpha"], tmp_path / "run", 30.0, defaults=JOB_DEFAULTS))
     assert roots[2] == tmp_path / "run" / "alpha" / "3" / "repo"
     assert (roots[0] / "answer.txt").read_text() == "previous attempt's work\n"
     assert not (roots[2] / "answer.txt").exists()
@@ -1281,12 +1366,11 @@ def test_retried_probe_gets_a_fresh_attempt_directory(conn, probes, monkeypatch,
     assert n_commits == "1"  # the leftover did not become a base commit under the retry
 
 
-def test_stub_log_path_reaches_the_checker(conn, probes, monkeypatch, tmp_path):
+def test_stub_log_path_reaches_the_checker(conn, probes, monkeypatch, tmp_path, hub_wait):
     """The checker of a stubmcp probe reads the recording the stub writes: the job's
     LOCALAGENTS_STUB_LOG reaches it with the same value the stub's mcp_servers env carried (the
     file under the attempt directory). Without it the adherence half passes vacuously."""
-    ep = _endpoint()
-    reg = FakeRegistry({"ep": ep}, probe={"up": True, "models": ["served"]})
+    _reg(probe={"up": True, "models": ["served"]})
     job = _fake_job(_store(conn), "job-stub", "", tmp_path)
     seen = {}
 
@@ -1294,30 +1378,27 @@ def test_stub_log_path_reaches_the_checker(conn, probes, monkeypatch, tmp_path):
         seen["mcp"] = kw["mcp_servers"]
         return job.id
 
-    class Store:
-        async def wait(self, jid, timeout_s):
-            return job
-
     printed = tmp_path / "stubpath.txt"
     probe = dataclasses.replace(
         probes["alpha"], needs=["stubmcp"],
         checker=f'test -n "$LOCALAGENTS_STUB_LOG" && printf "%s" "$LOCALAGENTS_STUB_LOG"'
                 f' > {printed}')
+    hub_wait()
     monkeypatch.setattr(calibrate.launch, "start_job", start_job)
     outcome = asyncio.run(calibrate.run_probe_job(
-        reg, Store(), conn, ep, "served", probe, tmp_path / "run", 30.0))
+        "ep", "served", probe, tmp_path / "run", 30.0, defaults=JOB_DEFAULTS))
     assert outcome.status == "pass"  # the checker sees a path set
     env_path = seen["mcp"]["localagents"]["env"]["LOCALAGENTS_STUB_LOG"]
     assert printed.read_text() == env_path
     assert env_path == str(tmp_path / "run" / "alpha" / "1" / "stub.jsonl")
 
 
-def test_attempt_layout_keeps_the_stub_log_outside_the_repo(conn, probes, monkeypatch, tmp_path):
+def test_attempt_layout_keeps_the_stub_log_outside_the_repo(conn, probes, monkeypatch, tmp_path,
+                                                            hub_wait):
     """The attempt directory holds ``repo/`` (the materialised root the job works in) and
     ``stub.jsonl`` beside it (final review, layout): the recording is not a file in the tree
     the checker reads as untouched, so a stubmcp probe's own log never shows up as work."""
-    ep = _endpoint()
-    reg = FakeRegistry({"ep": ep}, probe={"up": True, "models": ["served"]})
+    _reg(probe={"up": True, "models": ["served"]})
     job = _fake_job(_store(conn), "job-layout", "", tmp_path)
     seen = {}
 
@@ -1326,14 +1407,11 @@ def test_attempt_layout_keeps_the_stub_log_outside_the_repo(conn, probes, monkey
         seen["stub"] = Path(kw["mcp_servers"]["localagents"]["env"]["LOCALAGENTS_STUB_LOG"])
         return job.id
 
-    class Store:
-        async def wait(self, jid, timeout_s):
-            return job
-
     probe = dataclasses.replace(probes["alpha"], needs=["stubmcp"])
+    hub_wait()
     monkeypatch.setattr(calibrate.launch, "start_job", start_job)
     asyncio.run(calibrate.run_probe_job(
-        reg, Store(), conn, ep, "served", probe, tmp_path / "run", 30.0))
+        "ep", "served", probe, tmp_path / "run", 30.0, defaults=JOB_DEFAULTS))
     attempt = tmp_path / "run" / "alpha" / "1"
     assert seen["cwd"] == attempt / "repo"
     assert seen["stub"] == attempt / "stub.jsonl"  # beside repo/, not inside it
@@ -1341,14 +1419,13 @@ def test_attempt_layout_keeps_the_stub_log_outside_the_repo(conn, probes, monkey
 
 
 def test_stubmcp_probe_allows_the_stub_server_and_pins_mcp_config(conn, probes, monkeypatch,
-                                                                  tmp_path):
+                                                                  tmp_path, hub_wait):
     """C1: a stubmcp probe's session is allowed the stub (the registry defaults plus the
     server name), or every ``mcp__localagents__*`` call is permission-denied and the probe
     measures a refusal, never a dispatch. And every calibration job is pinned: strict MCP
     config (the stub only, never an operator's real localagents server) and no setting
     sources (no ancestor CLAUDE.md or settings reach a probe session)."""
-    ep = _endpoint()
-    reg = FakeRegistry({"ep": ep}, probe={"up": True, "models": ["served"]})
+    _reg(probe={"up": True, "models": ["served"]})
     job = _fake_job(_store(conn), "job-c1", "", tmp_path)
     seen = {}
 
@@ -1356,20 +1433,17 @@ def test_stubmcp_probe_allows_the_stub_server_and_pins_mcp_config(conn, probes, 
         seen.update(kw)
         return job.id
 
-    class Store:
-        async def wait(self, jid, timeout_s):
-            return job
-
+    hub_wait()
     monkeypatch.setattr(calibrate.launch, "start_job", start_job)
     stub_probe = dataclasses.replace(probes["alpha"], needs=["stubmcp"])
     asyncio.run(calibrate.run_probe_job(
-        reg, Store(), conn, ep, "served", stub_probe, tmp_path / "run", 30.0))
+        "ep", "served", stub_probe, tmp_path / "run", 30.0, defaults=JOB_DEFAULTS))
     assert seen["allowed_tools"] == Defaults().allowed_tools + [calibrate.STUB_SERVER_NAME]
     assert seen["strict_mcp_config"] is True
     assert seen["setting_sources"] == []
     # a probe needing no stub keeps the defaults (None) but is pinned the same way
     asyncio.run(calibrate.run_probe_job(
-        reg, Store(), conn, ep, "served", probes["beta"], tmp_path / "run", 30.0))
+        "ep", "served", probes["beta"], tmp_path / "run", 30.0, defaults=JOB_DEFAULTS))
     assert seen["allowed_tools"] is None
     assert seen["strict_mcp_config"] is True and seen["setting_sources"] == []
 
@@ -1380,7 +1454,11 @@ def test_stubmcp_probe_allows_the_stub_server_and_pins_mcp_config(conn, probes, 
 def test_cli_refuses_a_router_endpoint(tmp_path, monkeypatch, capsys):
     auto = _endpoint(name="auto", backend="router", decision_url="http://d3.test:1")
     reg = Registry(path=None, endpoints={"auto": auto}, defaults=Defaults(), raw={}, local={})
-    monkeypatch.setattr(calibrate.Registry, "load", staticmethod(lambda path=None: reg))
+    # story 7.10e build 2: main reads no config itself -- the refusal is calibration_plan's,
+    # and the act reads the config through boot._reg; the command opens a session now, so the
+    # sampler beat is pinned to a no-op like every other front's test
+    monkeypatch.setattr(boot, "_reg", lambda: reg)
+    monkeypatch.setattr(launch, "keep_alive", lambda: None)
     cfg = tmp_path / "models.yaml"
     cfg.write_text("")
     with pytest.raises(SystemExit) as exc:
@@ -1390,6 +1468,54 @@ def test_cli_refuses_a_router_endpoint(tmp_path, monkeypatch, capsys):
     with pytest.raises(SystemExit) as exc:
         calibrate.main(["nosuch", "--config", str(cfg)])
     assert exc.value.code == 2
+
+
+def test_a_refused_command_has_opened_a_session_first(conn, monkeypatch, capsys):
+    """Intended difference 1 (story 7.10e build 2): "A refused calibration command or tool
+    call has opened a session first, so it has swept lost jobs and left a server row." The
+    command's endpoint checks ride calibration_plan inside run now, and run's session opens
+    before it -- so ``calibrate nosuch``, which today exited 2 having touched nothing, has
+    swept the crashed servers' jobs and left this process's row behind."""
+    # a crashed server with a job still running: the sweep's material (stopped set: its pid
+    # is not consulted, the spec's rule)
+    conn.execute("INSERT INTO mcp_servers (id, pid, owner, started, updated, cwd, version, stopped)"
+                 " VALUES ('dead-srv', 999999, 1, ?, ?, '/cwd', 'test', ?)",
+                 (time.time(), time.time(), time.time()))
+    conn.execute("INSERT INTO jobs (id, mcp_server_id, status, created_at)"
+                 " VALUES ('job-lost', 'dead-srv', 'running', ?)", (time.time(),))
+    _reg()
+    monkeypatch.setattr(launch, "keep_alive", lambda: None)
+    with pytest.raises(SystemExit) as exc:
+        calibrate.main(["nosuch"])
+    assert exc.value.code == 2
+    assert "unknown_endpoint" in capsys.readouterr().err
+    # the sweep ran: the dead server's unfinished job is lost
+    assert conn.execute("SELECT status FROM jobs WHERE id = 'job-lost'").fetchone()[0] == "lost"
+    # and the command left its server row, described as the calibrate transport
+    row = boot.store.conn.execute("SELECT transport FROM mcp_servers WHERE id = ?",
+                                  (boot.store.server_id,)).fetchone()
+    assert row["transport"] == "calibrate"
+
+
+def test_an_estimate_only_run_does_not_start_the_relay(conn, probes, installed, seam, monkeypatch):
+    """Intended difference 2 (story 7.10e build 2): "An estimate-only run no longer starts the
+    relay (it never used it)." The command's start-up called ``boot.shim.start`` before every
+    run; ``submit`` starts the relay at the first job now, and an estimate-only run starts no
+    job -- so the relay never starts for it."""
+    _reg()
+    _row(conn)
+    _save_capacity(conn)  # the curve carries probe points: the throughput probe never runs
+    installed(probes["alpha"])
+    seam({"alpha": _outcome()})
+    started = []
+
+    async def no_start():
+        started.append(1)
+
+    monkeypatch.setattr(boot.shim, "start", no_start)
+    monkeypatch.setattr(launch, "keep_alive", lambda: None)
+    calibrate.main(["ep", "--estimate"])
+    assert started == []
 
 
 def test_cli_flushes_each_report_line():
@@ -1425,17 +1551,42 @@ def test_recompute_runs_a_pass(conn, tmp_path, monkeypatch, capsys):
                  " VALUES ('old', 'alpha', NULL, 'pass', 60.0)")
     s = calibrate.load_set(SET_PATH)
     monkeypatch.setattr(calibrate, "load_set", lambda path=None: s)
-    reg = FakeRegistry({"ep": _endpoint()})
-    monkeypatch.setattr(calibrate.Registry, "load", staticmethod(lambda path=None: reg))
-    # story 7.10e build 1: main's own db.open_db() opens the hub's file, which is what the
-    # conn fixture now reads; the old patch to r.db went with the fixture's re-point
+    # story 7.10e build 2: main opens no database and reads no config -- the pass and the cells
+    # read through the hub's scorecard_view act, on boot.store's connection to the same file
+    # the conn fixture reads
     cfg = tmp_path / "models.yaml"
     cfg.write_text("")
+    _reg()  # the command checks the name against the hub's config first
     calibrate.main(["ep", "--recompute", "--config", str(cfg)])
     assert conn.execute("SELECT COUNT(*) FROM scorecard_passes WHERE row_id = ?",
                         (row.id,)).fetchone()[0] == 1
     out = capsys.readouterr().out
     assert "software_dev/python:" in out and "complexity:" in out
+
+
+def test_recompute_refuses_a_name_the_config_does_not_hold(conn, tmp_path, monkeypatch, capsys):
+    """``--recompute`` for an endpoint the config does not name, for a router entry, and with
+    a config that cannot be read exits 2 with the command's line, as it did when main read
+    the config itself (build 2's first cut printed nothing and exited 0)."""
+    auto = _endpoint(name="auto", backend="router", decision_url="http://d3.test:1")
+    reg = Registry(path=None, endpoints={"auto": auto}, defaults=Defaults(), raw={}, local={})
+    monkeypatch.setattr(boot, "_reg", lambda: reg)
+    cfg = tmp_path / "models.yaml"
+    cfg.write_text("")
+    for name, word in (("nosuch", "unknown endpoint 'nosuch'"), ("auto", "is a router")):
+        with pytest.raises(SystemExit) as exc:
+            calibrate.main([name, "--recompute", "--config", str(cfg)])
+        assert exc.value.code == 2
+        assert word in capsys.readouterr().err
+
+    def bad():
+        raise ValueError("no such file")
+    monkeypatch.setattr(boot, "_reg", bad)
+    with pytest.raises(SystemExit) as exc:
+        calibrate.main(["ep", "--recompute", "--config", str(cfg)])
+    assert exc.value.code == 2
+    assert "cannot read the config" in capsys.readouterr().err
+    assert conn.execute("SELECT COUNT(*) FROM scorecard_passes").fetchone()[0] == 0
 
 
 def test_recompute_uses_the_named_set(conn, tmp_path, monkeypatch, capsys):
@@ -1452,12 +1603,11 @@ def test_recompute_uses_the_named_set(conn, tmp_path, monkeypatch, capsys):
     data = yaml.safe_load((named / "set.yaml").read_text())
     data["probes"][0]["language"] = "go"  # the pass's labels speak the named manifest's language
     (named / "set.yaml").write_text(yaml.safe_dump(data))
-    reg = FakeRegistry({"ep": _endpoint()})
-    monkeypatch.setattr(calibrate.Registry, "load", staticmethod(lambda path=None: reg))
-    # story 7.10e build 1: main's own db.open_db() opens the hub's file, which is what the
-    # conn fixture now reads; the old patch to r.db went with the fixture's re-point
+    # story 7.10e build 2: main reads no config -- the named set's labels ride to the act in
+    # the request, and the pass reads through the hub's store on the conn fixture's file
     cfg = tmp_path / "models.yaml"
     cfg.write_text("")
+    _reg()  # the command checks the name against the hub's config first
     calibrate.main(["ep", "--recompute", "--set", str(named / "set.yaml"), "--config", str(cfg)])
     out = capsys.readouterr().out
     assert "software_dev/go:" in out  # alpha's language cell as the named set defines it
@@ -1541,12 +1691,12 @@ def test_check_reads_the_recorded_base_not_head(tmp_path):
     assert calibrate._probe_base(root) != base  # nothing recorded: HEAD, the job's commit
 
 
-def test_a_calibration_job_runs_in_claude_code_whatever_the_default(conn, probes, monkeypatch, tmp_path):
+def test_a_calibration_job_runs_in_claude_code_whatever_the_default(conn, probes, monkeypatch,
+                                                                    tmp_path, hub_wait):
     """Epic 6.9 is on hold (operator 2026-11-18); the probes are built for Claude Code (its stub
     prefix, its [thinking] lines), so a calibration job names its harness rather than taking
     defaults.harness, which may say opencode."""
-    ep = _endpoint()
-    reg = FakeRegistry({"ep": ep}, probe={"up": True, "models": ["served"]})
+    _reg(probe={"up": True, "models": ["served"]})
     job = _fake_job(_store(conn), "job-h", "", tmp_path)
     seen = {}
 
@@ -1554,10 +1704,8 @@ def test_a_calibration_job_runs_in_claude_code_whatever_the_default(conn, probes
         seen.update(kw)
         return job.id
 
-    class Store:
-        async def wait(self, jid, timeout_s):
-            return job
-
+    hub_wait()
     monkeypatch.setattr(calibrate.launch, "start_job", start_job)
-    asyncio.run(calibrate.run_probe_job(reg, Store(), conn, ep, "served", probes["alpha"], tmp_path / "run", 30.0))
+    asyncio.run(calibrate.run_probe_job(
+        "ep", "served", probes["alpha"], tmp_path / "run", 30.0, defaults=JOB_DEFAULTS))
     assert seen["harness"] == "claude-code"

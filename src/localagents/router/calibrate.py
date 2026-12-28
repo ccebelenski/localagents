@@ -28,15 +28,13 @@ import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
-import httpx
 import yaml
 
-from localagents import db, launch
+from localagents import launch
 from localagents.hub import boot
-from localagents.jobs import state_dir
-from localagents.registry import Registry, backend_kind
-from localagents.router import capacity, scorecard
+from localagents.paths import state_dir  # the jobs re-export is the store side's (review E2)
 
 # calibration-set spec §8: every field a probe entry must carry. ``nominal_source`` and ``kind``
 # are the manifest's optional fields; the rest are the spec's required ones.
@@ -70,16 +68,6 @@ FOREIGN_LOAD_SAMPLE_S = 30.0
 # §10 "Restartable" means restart, not double-run: this file inside the run directory holds the
 # holder's pid and the start time, so a fresh launch tells a live run from a crashed one.
 LOCK_FILE = "lock"
-
-# The throughput probe (§10: "from the throughput probe, run first, which needs the endpoint
-# quiet"): a short completion to warm the box and one 2k-token completion alone, then two
-# concurrently (the calibration-set spec §7's curves are shapes; the probe replaces the prior's
-# shape with this box's). The warm-up is discarded, never measured: a cold box pays prompt setup
-# and slot warm-up inside its first completion's wall time, and a single measured that way sits
-# low enough to push the concurrency-2 curve point past 1.0 on a two-slot box.
-THROUGHPUT_WARMUP_TOKENS = 32
-THROUGHPUT_MAX_TOKENS = 2000
-THROUGHPUT_PROMPT = "Count upward from 1, one number per line."
 
 
 @dataclass
@@ -144,10 +132,6 @@ class ProbeOutcome:
     seconds: float
     reason: str | None
     job_id: str | None
-
-
-class EndpointBusy(Exception):
-    """The throughput probe refuses to measure an endpoint someone else is using (§10)."""
 
 
 # --- the loader (spec §8; spec §11 "Loader") ------------------------------------------------------
@@ -362,77 +346,25 @@ def check(probe: Probe, root, env_extra: dict | None = None) -> tuple[bool, str 
     return False, (lines[0][:200] if lines else f"exit {proc.returncode}")
 
 
-# --- the throughput probe (spec §7; §10 "run first, which needs the endpoint quiet") --------------
-
-
-async def _completion(ep, served_id: str, max_tokens: int) -> tuple[int, float]:
-    """One non-streaming completion on the endpoint's own ``/v1/messages`` route, with the
-    generated tokens and the wall time it took. ``localagents.server``'s ``local_complete`` is
-    the completion path this mirrors."""
-    body = {"model": served_id, "max_tokens": max_tokens,
-            "messages": [{"role": "user", "content": THROUGHPUT_PROMPT}]}
-    headers = {**ep.auth_headers(), "anthropic-version": "2023-06-01"}
-    t0 = time.monotonic()
-    async with httpx.AsyncClient(timeout=600.0) as client:
-        response = await client.post(f"{ep.url}/v1/messages", json=body, headers=headers)
-    elapsed = time.monotonic() - t0
-    response.raise_for_status()
-    data = response.json()
-    tokens = int((data.get("usage") or {}).get("output_tokens") or 0)
-    return tokens, elapsed
-
-
-async def throughput_probe(reg, ep, served_id: str, conn) -> tuple[capacity.Curve, float]:
-    """This box's throughput curve and its single-session tokens/s. Refuses an endpoint that is
-    serving anything (``EndpointBusy``). One short completion runs first and is discarded; the
-    single figure is the completion after it, so the baseline both ratios divide by is a warm
-    box's own rate. Point 2 is the median of the two concurrent completions' own tokens/s over
-    the single's: one session's share of the batched run, read per session (the batch as a whole
-    says nothing about what a routed session gets). The point is recorded as measured and never
-    clamped: above 1.0 is the box's own signal, and the estimate line carries it onward. The
-    curve is saved as ``probed`` with n = 2 and both points marked measured (§6: a measured
-    point is one the throughput probe wrote)."""
-    live = await reg.probe(ep)
-    load = live.get("load") or {}
-    slots = live.get("slots") or {}
-    if int(load.get("requests_running") or 0) > 0 or int(slots.get("busy") or 0) > 0:
-        raise EndpointBusy(f"endpoint {ep.name!r} is serving requests; run when quiet")
-    await _completion(ep, served_id, THROUGHPUT_WARMUP_TOKENS)  # warms the box; never measured
-    single_tokens, single_s = await _completion(ep, served_id, THROUGHPUT_MAX_TOKENS)
-    if single_tokens <= 0 or single_s <= 0:
-        raise EndpointBusy(f"endpoint {ep.name!r} returned no measurable completion")
-    tps_single = single_tokens / single_s
-    pair = await asyncio.gather(_completion(ep, served_id, THROUGHPUT_MAX_TOKENS),
-                                _completion(ep, served_id, THROUGHPUT_MAX_TOKENS))
-    shares = [tokens / seconds for tokens, seconds in pair if tokens > 0 and seconds > 0]
-    ratio = statistics.median(shares) / tps_single if shares else 1.0
-    # both points are the probe's own measurement, taken on this served model: §6's
-    # bottleneck rule may hold on point 2, and only for this model
-    curve = capacity.Curve({1: 1.0, 2: ratio}, "probed", 2, frozenset({1, 2}), served_id)
-    endpoint_id = db.lookup_id(conn, "endpoints", name=ep.name, base_url=ep.url,
-                               backend=ep.backend, host=ep.host)
-    # the schema's own kind list (partitioned | pooled | unknown), read from the live probe
-    # exactly as the capacity model reads it
-    kind = capacity.from_probe(ep, live, served_id, curve).kind
-    capacity.save_capacity(conn, endpoint_id, kind, curve)
-    # the endpoint's speed samples folded onto the new probe at once (the fold re-derives from
-    # the probe's points), so a re-probe over a refined row loses no sample-measured point
-    capacity.fold_samples(conn, endpoint_id, served_id,
-                          db.lookup_id(conn, "models", served_id=served_id),
-                          backend_kind(ep.backend))
-    return curve, tps_single
-
-
 # --- one probe's job (the module seam the tests replace) ------------------------------------------
 
 
-async def run_probe_job(reg, store, conn, ep, served_id, probe: Probe, run_dir, timeout_s: float,
-                        levers: dict | None = None) -> ProbeOutcome:
+async def run_probe_job(endpoint: str, served_id: str, probe: Probe, run_dir, timeout_s: float,
+                        *, defaults: dict, levers: dict | None = None) -> ProbeOutcome:
     """Materialise the probe, start its calibration job, wait for it while sampling foreign
     load, then read the gate: foreign sessions make the reading ``unreliable``; a timeout or a
-    turn cap is a fail with the spec's reason; otherwise the checker decides."""
+    turn cap is a fail with the spec's reason; otherwise the checker decides.
+
+    Story 7.10e build 2: the job side reaches the hub through acts only — the wait is the
+    hub's ``wait`` in its ``job`` form (which holds a job at its cap until it settles, up to
+    the settle backstop, where the store's own wait returned at the cap) and the foreign-load
+    sample is ``endpoint_load`` for the one endpoint. The two config values the job needs ride
+    in from the plan's reply as ``defaults`` data (``allowed_tools``, ``max_turns``), the
+    endpoint is the name the runner was asked with, and ``reg``, ``store`` and the dead
+    ``conn`` parameter are gone."""
     levers = levers or {}
     run_dir = Path(run_dir)
+    hub = boot.local()
     attempt = _next_attempt_dir(run_dir / probe.id)
     try:
         root = materialize(probe, attempt / "repo")
@@ -453,12 +385,12 @@ async def run_probe_job(reg, store, conn, ep, served_id, probe: Probe, run_dir, 
         # C1: the session must be allowed to call the stub (the defaults plus the server
         # name), or every mcp__localagents__* call is permission-denied and the probe
         # measures a refusal instead of a dispatch
-        allowed_tools = list(reg.defaults.allowed_tools) + [STUB_SERVER_NAME]
+        allowed_tools = list(defaults["allowed_tools"]) + [STUB_SERVER_NAME]
     try:
         job_id = await launch.start_job(
             task=probe.brief_text(),
             model=served_id,
-            endpoint=ep.name,
+            endpoint=endpoint,
             cwd=str(root),
             isolation="none",
             permission_mode=None,
@@ -484,17 +416,18 @@ async def run_probe_job(reg, store, conn, ep, served_id, probe: Probe, run_dir, 
         return ProbeOutcome("skipped", 0.0, str(e.reply.get("error") or e), None)
 
     # §7 "Accepted" (the clock), fold 2: both clocks start at admission — the run_agent
-    # blocking wait's own mechanism (7.10a: the hub's `wait_admitted` act, then
-    # `store.wait`). A probe job queued
+    # blocking wait's own mechanism (7.10a: the hub's `wait_admitted` act, then the hub's
+    # `wait` act in its `job` form, which holds a job at its cap until it settles — up to
+    # the settle backstop — where the store's own wait returned at the cap). A probe job queued
     # behind a session must not spend its timeout in the queue: the result wait begins when
     # the job is admitted (and a job that settled without ever admitting falls straight
     # through to the skip check below with its settle's words).
-    await boot.local().wait_admitted(job_id)
+    await hub.wait_admitted(job_id)
     max_running = 0
-    wait_task = asyncio.create_task(store.wait(job_id, timeout_s + 60))
+    wait_task = asyncio.create_task(hub.wait([job_id], timeout_s + 60, form="job"))
     while True:
         try:
-            live = await reg.probe(ep)
+            live = await hub.endpoint_load(endpoint)
             # the same reading capacity.from_probe uses: vLLM and strata report a ``load``
             # section, llama.cpp reports only ``slots`` — on that box the foreign-session
             # guard would otherwise never see the one busy slot that is not ours
@@ -510,44 +443,46 @@ async def run_probe_job(reg, store, conn, ep, served_id, probe: Probe, run_dir, 
         done, _ = await asyncio.wait({wait_task}, timeout=FOREIGN_LOAD_SAMPLE_S)
         if done:
             break
-    job = wait_task.result()
+    record = wait_task.result()["jobs"][0]["record"]
     seconds = 0.0
-    if job.started_at is not None and job.finished_at is not None:
-        seconds = float(job.finished_at - job.started_at)
+    if record["started_at"] is not None and record["finished_at"] is not None:
+        seconds = float(record["finished_at"] - record["started_at"])
     # a job the environment took down (failed with nothing to show), cancelled, lost to a
     # server exit, or dropped before its session (row down at admission, folded 2) measures
     # nothing: skipped with the environment's own words as the reason, and a skipped probe is
     # retried on resume. timeout and tail_capped stay fail.
-    if (job.status == "failed" and not job.result) or job.status in ("cancelled", "lost", "dropped"):
-        return ProbeOutcome("skipped", seconds, job.error or job.status, job.id)
+    if (record["status"] == "failed" and not record["result"]) or record["status"] in ("cancelled", "lost", "dropped"):
+        return ProbeOutcome("skipped", seconds, record["error"] or record["status"], record["id"])
     if max_running > 1:
-        return ProbeOutcome("unreliable", seconds, "foreign load", job.id)
-    if job.status == "timeout":
-        return ProbeOutcome("fail", seconds, "timeout", job.id)
-    cap = getattr(reg.defaults, "max_turns", None)
-    if cap and job.num_turns >= cap:
-        return ProbeOutcome("fail", seconds, "tail_capped", job.id)
+        return ProbeOutcome("unreliable", seconds, "foreign load", record["id"])
+    if record["status"] == "timeout":
+        return ProbeOutcome("fail", seconds, "timeout", record["id"])
+    cap = defaults.get("max_turns")
+    if cap and record["num_turns"] >= cap:
+        return ProbeOutcome("fail", seconds, "tail_capped", record["id"])
     if probe.kind == "facts":
-        return ProbeOutcome("pass", seconds, None, job.id)
+        return ProbeOutcome("pass", seconds, None, record["id"])
     # the checker reads the same recording the stub wrote: without this the adherence half of a
     # stubmcp probe's checker sees no log and passes vacuously
     env_extra = {"LOCALAGENTS_STUB_LOG": str(stub_log)} if stub_log is not None else None
     ok, reason = check(probe, root, env_extra)
     if ok:
-        return ProbeOutcome("pass", seconds, None, job.id)
-    return ProbeOutcome("fail", seconds, reason or "checker failed", job.id)
+        return ProbeOutcome("pass", seconds, None, record["id"])
+    return ProbeOutcome("fail", seconds, reason or "checker failed", record["id"])
 
 
 # --- the facts probe (spec §6) --------------------------------------------------------------------
 
 
-def _transcript_text(store, job_id: str | None) -> str:
+async def _transcript_text(hub, job_id: str | None) -> str:
+    """The job's whole transcript through the hub's ``job_log`` act (story 7.10e build 2):
+    ``tail_lines=0`` is the whole transcript, and every error answer and a missing or pruned
+    transcript read as "", as this helper's old ``except`` did (the pruned case answers ""
+    beside its note, which this drops, as today's helper did)."""
     if not job_id:
         return ""
-    try:
-        return store.get(job_id).transcript_tail(0)
-    except Exception:  # a pruned or foreign job has no transcript to judge
-        return ""
+    out = await hub.job_log(job_id, tail_lines=0)
+    return out["transcript"] if isinstance(out, dict) and "transcript" in out else ""
 
 
 def _thinking_chars(text: str) -> int:
@@ -576,8 +511,8 @@ def _effort_verdict(texts: dict[str, str]) -> str:
     return "honoured" if high >= EFFORT_RATIO * low else "inert"
 
 
-async def _run_facts(reg, store, conn, ep, served_id, probe: Probe, run_dir, timeout_s: float,
-                     run_id: str) -> ProbeOutcome:
+async def _run_facts(endpoint, served_id, probe: Probe, run_dir, timeout_s: float,
+                     run_id: str, defaults: dict) -> ProbeOutcome:
     """Run the probe five ways (defaults, thinking on/off, effort low/high), read the five
     transcripts and write ``scorecard_rows.facts``. Facts are a whole reading or nothing: they
     are written only when all five levers passed, and otherwise the row keeps what an earlier
@@ -585,14 +520,18 @@ async def _run_facts(reg, store, conn, ep, served_id, probe: Probe, run_dir, tim
     the probe, so a resume runs the whole reading again; a timed-out or capped lever fails it
     with that reason (a capped reading is not a fact), but the facts probe is not a capability
     probe, so a cap here does not stop the tier (§10's cap rule is about capability ceilings).
-    The result names the job of the lever that broke when it has one, else the defaults'."""
+    The result names the job of the lever that broke when it has one, else the defaults'.
+    Story 7.10e build 2: no ``reg``, ``store`` or ``conn`` — the hub comes from ``boot.local()``
+    and the two config values the jobs need ride in from the plan's reply as ``defaults``."""
     texts: dict[str, str] = {}
     outcomes: dict[str, ProbeOutcome] = {}
+    hub = boot.local()
     for name, levers in FACTS_LEVERS:
-        outcome = await run_probe_job(reg, store, conn, ep, served_id, probe,
-                                      Path(run_dir) / name, timeout_s, levers=levers)
+        outcome = await run_probe_job(endpoint, served_id, probe,
+                                      Path(run_dir) / name, timeout_s,
+                                      defaults=defaults, levers=levers)
         outcomes[name] = outcome
-        texts[name] = _transcript_text(store, outcome.job_id)
+        texts[name] = await _transcript_text(hub, outcome.job_id)
     seconds = sum(o.seconds for o in outcomes.values())
     broken = next((o for o in outcomes.values() if o.status != "pass"), None)
     job_id = broken.job_id if broken is not None and broken.job_id else outcomes["defaults"].job_id
@@ -605,7 +544,7 @@ async def _run_facts(reg, store, conn, ep, served_id, probe: Probe, run_dir, tim
                                 and THINKING_MARK not in texts["thinking_off"] else "inert"),
             "effort": _effort_verdict(texts),
         }
-        await boot.local().calibration_facts(run_id, facts)
+        await hub.calibration_facts(run_id, facts)
         return ProbeOutcome("pass", seconds, None, job_id)
     timed_out = any(o.status == "fail" and o.reason == "timeout" for o in outcomes.values())
     capped = any(o.status == "fail" and o.reason == "tail_capped" for o in outcomes.values())
@@ -617,16 +556,11 @@ async def _run_facts(reg, store, conn, ep, served_id, probe: Probe, run_dir, tim
 
 
 # --- a run (spec §10 "Restartable", "Complete", "Time, honestly") ---------------------------------
-
-
-def _row_for(conn, name: str, served_id: str, endpoint_id: int, model_id: int):
-    """The live row for the pair. ``reset`` no longer passes through here: its branch (archive
-    the live row by command, open a fresh one rather than reviving it — ``get_or_create_row``
-    revives an archived pair, which is the swap-back rule, not a reset) moved to
-    ``hub/calibration.py``'s ``open_run`` with the run opening, and re-unites with this half
-    in build 2, when ``calibration_plan`` answers the row. Until then the opening reads its
-    row here and a reset is asked through ``calibration_open``."""
-    return scorecard.get_or_create_row(conn, name, served_id, endpoint_id, model_id)
+#
+# ``_row_for`` is gone from here (story 7.10e build 2): its no-reset half re-united with its
+# reset twin in ``hub/calibration.py`` — the no-reset half in ``calibration_plan``'s body (the
+# row the estimate reads), the reset half in ``open_run`` (the archive and the fresh row, after
+# the estimate and before the run opens).
 
 
 # --- the loop's reads: pure over calibration_state's results (story 7.10e build 1) ----------------
@@ -758,80 +692,64 @@ def _refuse(line: str) -> None:
     print(line, file=sys.stderr, flush=True)
 
 
-async def run(reg, store, conn, endpoint: str, tier: str = "core", reset: bool = False,
+async def run(endpoint: str, tier: str = "core", reset: bool = False,
               estimate_only: bool = False, keep_going: bool = False, set_path=None,
-              report=cli_report, on_open=None) -> str:
-    """Run a tier of the set against one endpoint and return the run id (or the refusal's error
-    name when nothing ran). ``estimate`` is the return when ``estimate_only`` stopped after the
-    estimate; what that stop leaves written is the capacity curve the estimate needed, the
-    scorecard row the estimate read or opened, and the server bookkeeping rows the command
-    opened -- no run and no results (final review, docs).
+              report=cli_report, on_open=None) -> dict[str, Any]:
+    """Run a tier of the set against one endpoint and answer the settled dict: ``outcome`` is
+    today's string -- the run id, a refusal's error name when nothing ran, ``estimate`` when
+    ``estimate_only`` stopped after the estimate, ``run_in_progress`` when the cross-process
+    lock answered -- with the run's final ``status`` (``calibration_close``'s reply, which both
+    the command's exit code and the tool's reply read today from the run row after the run),
+    the refused run's ``run_id`` (the id the runner held at the lock refusal, review E8) and
+    the config failure's ``message`` riding beside it when they exist. What an estimate-only
+    stop leaves written is the capacity curve the estimate needed, the scorecard row the
+    estimate read or opened, and the server bookkeeping rows the command opened -- no run and
+    no results (final review, docs).
     ``on_open``, when given, is called with the run id the moment the run is ours to drive
     (the run row exists and the lock is held): how the MCP tool learns the id it is waiting
-    on without waiting for the run itself."""
-    ep = reg.endpoints.get(endpoint)
-    if ep is None:
-        _refuse(f"unknown_endpoint: no endpoint named {endpoint!r}")
-        return "unknown_endpoint"
-    if ep.is_router:
-        _refuse(f"not_calibratable: endpoint {endpoint!r} is a router")
-        return "not_calibratable"
-    live = await reg.probe(ep)
-    models = live.get("models") or []
-    if not live.get("up") or not models:
-        _refuse(f"model_unavailable: endpoint {endpoint!r} is down or serves nothing")
-        return "model_unavailable"
-    served_id = str(models[0])
-    endpoint_id = db.lookup_id(conn, "endpoints", name=ep.name, base_url=ep.url,
-                               backend=ep.backend, host=ep.host)
-    model_id = db.lookup_id(conn, "models", served_id=served_id)
+    on without waiting for the run itself.
+    Story 7.10e build 2: no ``reg``, ``store`` or ``conn`` — the hub comes from ``boot.local()``,
+    the opening is ``calibration_plan``, and the two config values the probe jobs need ride in
+    from that reply as ``defaults``."""
+    hub = boot.local()
     probe_set = load_set(set_path)
     tools = present_tools(probe_set)
     plan_obj = plan(probe_set, tier, tools)
-    if not plan_obj.probes:
-        # an empty tier has measured nothing and a run of it could never complete: refused
-        # before any row, curve or run is written, with the skip reasons on stderr if the
-        # plan skipped everything (final review M6)
-        detail = "; ".join(f"{p.id}: {why}" for p, why in plan_obj.skipped)
-        _refuse("no_probes: tier " + repr(tier) + " has nothing to run"
-                + (f" ({detail})" if detail else ""))
-        return "no_probes"
-
-    # A reset is not applied yet: an estimate or a refusal must leave the row as it was, so the
-    # archive and fresh row happen after the estimate and the busy check, just before the run
-    # opens. Until then the factor reads the live row when there is one to read (no reset: the
-    # row the run will use; reset: nothing is written, and a fresh row has no speed factor).
-    row = None if reset else _row_for(conn, ep.name, served_id, endpoint_id, model_id)
-
-    # the probe runs whenever this model has no probe points on the endpoint: no row, a row
-    # the speed-sample fold made (no probe), or a probe taken on another served model
-    curve = capacity.load_capacity(conn, endpoint_id, served_id)
-    tps_single = None
-    if curve is None or not curve.probe_points(served_id):
-        try:
-            curve, tps_single = await throughput_probe(reg, ep, served_id, conn)
-        except EndpointBusy as e:
-            _refuse(f"endpoint_busy: {e}")
-            return "endpoint_busy"
-    if row is not None and row.speed_factor is not None:
-        factor = float(row.speed_factor)
+    # Everything the opening does that touches the config, the endpoint or the store is the
+    # act's now (story 7.10e build 2), in today's order; the tier's plan rides as data, so the
+    # act answers no_probes before any write, at the point in the order where this function
+    # refuses it today. The estimate lines below read the act's reply.
+    planned = await hub.calibration_plan({
+        "endpoint": endpoint, "tier": tier, "reset": reset,
+        "set_version": probe_set.version,
+        "probes": [{"id": p.id, "nominal_s": p.nominal_s, "kind": p.kind}
+                   for p in plan_obj.probes],
+        "skipped": [[p.id, why] for p, why in plan_obj.skipped]})
+    if "error" in planned:
+        name = planned["error"]
+        if name == "config_error":
+            # the config failure's line is the command's own (it prints the reply's message
+            # under today's frame); the tool's reply carries the act's message whole
+            return {"outcome": name, "message": planned["message"]}
+        # today's stderr line, rebuilt from the act's name and the words after it
+        _refuse(f"{name}: {planned['detail']}")
+        return {"outcome": name}
+    served_id = planned["served_id"]
+    endpoint_id = planned["endpoint_id"]
+    model_id = planned["model_id"]
+    row = planned["row"]  # {"id", "speed_factor"} or None when a reset is asked
+    curve = planned["curve"]  # the capacity curve as data, or None
+    tps_single = planned["tps_single"]
+    resumed = planned["resumed"]  # {"id", "finished_probes"} or None
+    defaults = planned["defaults"]
+    if row is not None and row["speed_factor"] is not None:
+        factor = float(row["speed_factor"])
     elif probe_set.reference_tps is not None and tps_single:
         factor = float(probe_set.reference_tps) / tps_single
     else:
         factor = 1.0
-    resumed = None
-    if row is not None:
-        # a resume has already paid for its finished probes: the estimate line and the twice
-        # rule below both speak of the remaining ones, so the lookup calibration_open makes
-        # again runs first here (final review M10)
-        resumed = conn.execute(
-            "SELECT id FROM calibration_runs WHERE row_id = ? AND tier = ? AND set_version = ?"
-            " AND status != 'complete' ORDER BY started DESC, rowid DESC LIMIT 1",
-            (row.id, tier, probe_set.version)).fetchone()
     if resumed is not None:
-        finished_probes = {r["probe_id"] for r in conn.execute(
-            "SELECT probe_id FROM calibration_results WHERE run_id = ?"
-            " AND status IN ('pass', 'fail')", (resumed["id"],))}
+        finished_probes = set(resumed["finished_probes"])
         left = [probe for probe in plan_obj.probes if probe.id not in finished_probes]
         low, high = estimate_s(Plan(left, plan_obj.skipped), factor)
         line = (f"estimate: resuming run {resumed['id']}: {len(left)} of {len(plan_obj.probes)}"
@@ -841,38 +759,40 @@ async def run(reg, store, conn, endpoint: str, tier: str = "core", reset: bool =
         low, high = estimate_s(plan_obj, factor)
         line = (f"estimate: {len(plan_obj.probes)} probes, ~{low / 60:.1f}-{high / 60:.1f} min"
                 f" (speed factor {factor:.2f}, margin 50%)")
-    if curve is not None and float(curve.points.get(2, 0.0)) > 1.0:
+    if curve is not None and float(curve["points"].get("2", 0.0)) > 1.0:
         # the probe never clamps (the curve is the box's own record), but a point above 1.0 at
         # two sessions on a small box usually means the box was not quiet; say so once, here
+        # (the reply carries the curve as data, and JSON turns its int keys to strings)
         line += " (curve point above 1.0 at 2 sessions: check the box)"
     report(line)
     for skipped_probe, why in plan_obj.skipped:
         report(f"skip {skipped_probe.id}: {why}")
     if estimate_only:
-        return "estimate"
+        return {"outcome": "estimate"}
 
     # The hub's acts from here on (story 7.10e build 1): the reset and the run row are one
     # calibration_open, the loop's four reads are calibration_state over pure functions, and
-    # every write — result, facts, the terminal stretch — is an act. The opening above still
-    # works on conn as build 2 leaves it; the lock, the report lines and the refusal wordings
+    # every write — result, facts, the terminal stretch — is an act; the opening above is
+    # calibration_plan since build 2. The lock, the report lines and the refusal wordings
     # are the runner's (spec point 9 and the 7.10e bullet).
-    hub = boot.local()
     # past the estimate and the busy check, and now one act: the archive and the fresh row
     # when a reset was asked (the request's reset flag; its row_id is then ignored), and the
     # run row. The reply's row_id is the row the run opened on — the fresh one after a reset.
     opened = await hub.calibration_open({
-        "endpoint_name": ep.name, "served_id": served_id,
+        "endpoint_name": endpoint, "served_id": served_id,
         "endpoint_id": endpoint_id, "model_id": model_id,
         "reset": reset, "tier": tier, "set_version": probe_set.version,
         "plan_doc": {"probes": [p.id for p in plan_obj.probes],
                      "skipped": [[p.id, why] for p, why in plan_obj.skipped]},
-        "estimate_s": low, "row_id": None if reset else row.id})
+        "estimate_s": low, "row_id": None if reset else row["id"]})
     run_id = opened["run_id"]
     run_dir = state_dir() / "calibration" / run_id
     if not _acquire_run_lock(run_dir):
-        # another process is driving this run: joining it would double-dispatch its probes
+        # another process is driving this run: joining it would double-dispatch its probes.
+        # The refusal carries the id the runner held at this moment (it just wrote the row,
+        # review E8), so the tool's reply needs no re-query of the run row it can no longer read
         _refuse(f"run_in_progress: another calibrate process holds run {run_id}")
-        return "run_in_progress"
+        return {"outcome": "run_in_progress", "run_id": run_id}
     try:
         if on_open is not None:
             # the row exists and the lock is ours: a caller running us in the background can
@@ -886,11 +806,11 @@ async def run(reg, store, conn, endpoint: str, tier: str = "core", reset: bool =
                 continue
             timeout_s = TIMEOUT_MULTIPLIER * probe.nominal_s * factor
             if probe.kind == "facts":
-                outcome = await _run_facts(reg, store, conn, ep, served_id, probe, run_dir,
-                                           timeout_s, run_id)
+                outcome = await _run_facts(endpoint, served_id, probe, run_dir,
+                                           timeout_s, run_id, defaults)
             else:
-                outcome = await run_probe_job(reg, store, conn, ep, served_id, probe, run_dir,
-                                              timeout_s)
+                outcome = await run_probe_job(endpoint, served_id, probe, run_dir,
+                                              timeout_s, defaults=defaults)
             await hub.calibration_result(run_id, {
                 "probe_id": probe.id, "job_id": outcome.job_id, "status": outcome.status,
                 "seconds": outcome.seconds, "reason": outcome.reason})
@@ -931,11 +851,11 @@ async def run(reg, store, conn, endpoint: str, tier: str = "core", reset: bool =
                 report(f"rerun {probe.id}: unreliable load, one fresh attempt")
                 timeout_s = TIMEOUT_MULTIPLIER * probe.nominal_s * factor
                 if probe.kind == "facts":
-                    outcome = await _run_facts(reg, store, conn, ep, served_id, probe, run_dir,
-                                               timeout_s, run_id)
+                    outcome = await _run_facts(endpoint, served_id, probe, run_dir,
+                                               timeout_s, run_id, defaults)
                 else:
-                    outcome = await run_probe_job(reg, store, conn, ep, served_id, probe, run_dir,
-                                                  timeout_s)
+                    outcome = await run_probe_job(endpoint, served_id, probe, run_dir,
+                                                  timeout_s, defaults=defaults)
                 await hub.calibration_result(run_id, {
                     "probe_id": probe.id, "job_id": outcome.job_id, "status": outcome.status,
                     "seconds": outcome.seconds, "reason": outcome.reason})
@@ -959,36 +879,62 @@ async def run(reg, store, conn, endpoint: str, tier: str = "core", reset: bool =
         report(f"run {run_id}: {status}")
     finally:
         _release_run_lock(run_dir)
-    return run_id
+    # the settled answer: the run id as today's string, with the final status beside it --
+    # calibration_close's reply, which is what main's exit code and the tool's reply read
+    # today from the run row after the run returned (review E6)
+    return {"outcome": run_id, "status": closed["status"]}
 
 
 # --- the CLI (spec §10: started from the CLI the way `localagents monitor` is) --------------------
 
 
-def _recompute(conn, endpoint: str, set_path=None) -> None:
+async def _recompute(endpoint: str, set_path=None) -> None:
     """``--recompute``: a pass for every live row of the endpoint with the labels of the set
     named by ``--set`` (the default set when none is named), then each cell as
-    ``dimension[/language]: estimate (count, thin?)``."""
+    ``dimension[/language]: estimate (count, thin?)``. The pass and the cells read through the
+    hub's ``scorecard_view`` act with ``recompute`` (story 7.10e build 2, review E3: the
+    command's carrier for the store); the printed lines are what they were."""
+    hub = boot.local()
+    # the name is checked against the hub's config first, as main did when it read the config
+    # itself: a typed name must not answer with silence
+    known = await hub.endpoint_load(endpoint)
+    if known.get("error") == "config_error":
+        print(f"localagents calibrate: cannot read the config: {known['message']}",
+              file=sys.stderr)
+        raise SystemExit(2)
+    if "error" in known:
+        print(f"localagents calibrate: unknown endpoint {endpoint!r}", file=sys.stderr)
+        raise SystemExit(2)
+    if known["router"]:
+        print(f"localagents calibrate: endpoint {endpoint!r} is a router; not calibratable",
+              file=sys.stderr)
+        raise SystemExit(2)
     probe_set = load_set(set_path)
-    labels = probe_set.labels()
-    for row in scorecard.rows(conn):
-        if row.endpoint_name != endpoint:
-            continue
-        scorecard.run_pass(conn, row.id, probes=labels)
-        for cell in scorecard.cells(conn, row.id):
-            dimension = cell.dimension + (f"/{cell.language}" if cell.language else "")
-            estimate = "none" if cell.estimate is None else f"{cell.estimate:.2f}"
-            thin = ", thin" if cell.thin else ""
-            print(f"{dimension}: {estimate} ({cell.count:g}{thin})")
+    out = await hub.scorecard_view({
+        "endpoint": endpoint, "recompute": True, "history": False,
+        "installed": probe_set.version, "labels": probe_set.labels()})
+    if "error" in out:
+        print(f"localagents calibrate: {out['error']}: {out.get('message', '')}", file=sys.stderr)
+        raise SystemExit(1)
+    for row in out["rows"]:
+        for cell in row["cells"]:
+            dimension = cell["dimension"] + (f"/{cell['language']}" if cell["language"] else "")
+            estimate = "none" if cell["estimate"] is None else f"{cell['estimate']:.2f}"
+            thin = ", thin" if cell["thin"] else ""
+            print(f"{dimension}: {estimate} ({cell['count']:g}{thin})")
 
 
-async def _go(reg, conn, args):
-    """Start the in-process store and shim the way ``server.main`` does, then run."""
-    await boot.shim.start()
-    boot.store.describe_server(config=str(reg.path) if reg.path else None,
-                               transport="calibrate")
+async def _go(args):
+    """Start the process the way every front starts (story 7.10e build 2): the session row
+    opens through the hub's ``open_session`` -- which fills the config path itself (the same
+    path ``--config`` exported) and, on the first open, sweeps the jobs a crashed server left
+    (intended difference 1: a refused run has opened a session first) -- then the sampler beat.
+    No ``shim.start``: ``submit`` starts the relay at the first job, so an estimate-only run
+    never starts it -- it never used it (intended difference 2)."""
+    hub = boot.local()
+    hub.open_session({"transport": "calibrate"})
     launch.keep_alive()
-    return await run(reg, boot.store, conn, args.endpoint, tier=args.tier, reset=args.reset,
+    return await run(args.endpoint, tier=args.tier, reset=args.reset,
                      estimate_only=args.estimate, keep_going=args.keep_going,
                      set_path=args.set_path)
 
@@ -1015,33 +961,24 @@ def main(argv=None) -> None:
     a = ap.parse_args(argv)
     if a.config:
         os.environ["LOCALAGENTS_CONFIG"] = str(Path(a.config).expanduser().resolve())
-    try:
-        reg = Registry.load(Path(a.config).expanduser() if a.config else None)
-    except Exception as e:  # a config file is operator input
-        print(f"localagents calibrate: cannot read the config: {e}", file=sys.stderr)
-        raise SystemExit(2)
-    ep = reg.endpoints.get(a.endpoint)
-    if ep is None:
-        print(f"localagents calibrate: unknown endpoint {a.endpoint!r}", file=sys.stderr)
-        raise SystemExit(2)
-    if ep.is_router:
-        print(f"localagents calibrate: endpoint {a.endpoint!r} is a router; not calibratable",
+    # The command reads no config and opens no database of its own since story 7.10e build 2:
+    # the config failure is calibration_plan's config_error reply, and the endpoint refusals
+    # ride the same act inside run. Both map to today's exit codes below.
+    if a.recompute:
+        asyncio.run(_recompute(a.endpoint, a.set_path))
+        return
+    result = asyncio.run(_go(a))
+    outcome = result["outcome"]
+    if outcome == "estimate":
+        return
+    if outcome == "config_error":
+        # today's line, with the act's message (which carries the exception's type name, as
+        # the tool's reply has always had it)
+        print(f"localagents calibrate: cannot read the config: {result['message']}",
               file=sys.stderr)
         raise SystemExit(2)
-    conn = db.open_db()
-    try:
-        if a.recompute:
-            _recompute(conn, a.endpoint, a.set_path)
-            return
-        result = asyncio.run(_go(reg, conn, a))
-        if result == "estimate":
-            return
-        if result in ("unknown_endpoint", "not_calibratable", "no_probes"):
-            raise SystemExit(2)
-        if result in ("model_unavailable", "endpoint_busy", "run_in_progress"):
-            raise SystemExit(1)
-        row = conn.execute("SELECT status FROM calibration_runs WHERE id = ?",
-                           (result,)).fetchone()
-        raise SystemExit(0 if row is not None and row["status"] == "complete" else 1)
-    finally:
-        conn.close()
+    if outcome in ("unknown_endpoint", "not_calibratable", "no_probes"):
+        raise SystemExit(2)
+    if outcome in ("model_unavailable", "endpoint_busy", "run_in_progress"):
+        raise SystemExit(1)
+    raise SystemExit(0 if result["status"] == "complete" else 1)
