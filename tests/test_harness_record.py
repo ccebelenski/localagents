@@ -16,6 +16,8 @@ from claude_agent_sdk._internal.message_parser import parse_message
 from localagents import clients, runner, server, status
 from localagents.harnesses import claude_code
 from localagents.registry import Defaults, Endpoint, Registry
+from localagents.hub import boot
+from localagents import launch
 
 
 def _reg(**defaults):
@@ -49,9 +51,9 @@ def live(monkeypatch):
     from localagents.hub import run as hub_run
 
     monkeypatch.setattr(Registry, "probe", probe)
-    monkeypatch.setattr(server, "_reg", lambda: Live.reg)
-    monkeypatch.setattr(server, "run_job", runner.run_job)
-    monkeypatch.setattr(server.shim, "start", no_start)
+    monkeypatch.setattr(boot, "_reg", lambda: Live.reg)
+    monkeypatch.setattr(launch, "run_job", runner.run_job)
+    monkeypatch.setattr(boot.shim, "start", no_start)
     monkeypatch.setattr(hub_run, "fetch_metrics", nothing)  # the probes are the hub's since 7.9b
     monkeypatch.setattr(claude_code, "query", fake_query)
     return Live
@@ -62,7 +64,7 @@ def _ctx(meta):
 
 
 def _row(job_id):
-    return server.store.conn.execute(
+    return boot.store.conn.execute(
         "SELECT harness, owner_session FROM jobs WHERE id = ?", (job_id,)).fetchone()
 
 
@@ -76,7 +78,7 @@ def test_a_job_records_the_default_harness_and_no_owner_session(live):
 def test_opencodes_session_id_on_the_call_is_the_jobs_owner_session(live):
     ctx = _ctx({clients.OPENCODE_SESSION_META: "ses_abc123", "progressToken": None})
     out = asyncio.run(server.run_agent(task="t", model="served-model", wait_s=0, ctx=ctx))
-    asyncio.run(server.store.wait(out["id"], 10))
+    asyncio.run(boot.store.wait(out["id"], 10))
     assert tuple(_row(out["id"])) == ("claude-code", "ses_abc123")
 
 
@@ -104,7 +106,7 @@ def test_an_unknown_harness_is_a_bad_argument(live):
 
 def test_a_resume_keeps_its_jobs_harness_and_refuses_another(live):
     first = asyncio.run(server.run_agent(task="t", model="served-model", wait_s=10))
-    prev = server.store.get(first["id"])
+    prev = boot.store.get(first["id"])
     prev.harness = "x-other"  # a harness the registry does not name yet: only the record's word
     out = asyncio.run(server.run_agent(task="again", resume_job=first["id"], harness="claude-code"))
     assert out["error"] == "bad_argument" and "x-other" in out["message"], out
@@ -121,9 +123,9 @@ def test_the_configs_harness_is_checked(capsys):
 
 
 def test_the_server_row_records_its_client(live):
-    server.store.set_client("opencode")
-    row = server.store.conn.execute("SELECT client FROM mcp_servers WHERE id = ?",
-                                    (server.store.server_id,)).fetchone()
+    boot.store.set_client("opencode")
+    row = boot.store.conn.execute("SELECT client FROM mcp_servers WHERE id = ?",
+                                    (boot.store.server_id,)).fetchone()
     assert row[0] == "opencode"
 
 

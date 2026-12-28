@@ -16,6 +16,7 @@ import pytest
 from localagents import jobs
 from localagents.hub import core
 from localagents.hub import tick as hub_tick
+from localagents.hub import boot
 
 
 @pytest.fixture
@@ -66,6 +67,35 @@ def test_open_session_second_call_changes_only_client_and_does_not_sweep_again(h
     assert row["client"] == "claude-code"
     assert row["config"] == "/cfg/models.yaml" and row["transport"] == "stdio"  # facts kept
     assert swept[0] == 1  # the lost sweep is startup's: one per session, not one per call
+
+
+def test_open_session_fills_the_config_the_registry_answers(hub_store, monkeypatch):
+    """Story 7.10a (design review 19, "Small moves"): the front hands the transport alone;
+    on the session's first open the hub reads the config path from the registry itself."""
+    monkeypatch.setenv("LOCALAGENTS_CONFIG", "/cfg/registry-answer.yaml")
+    hub = core.Hub(lambda: hub_store)
+    hub.open_session({"transport": "stdio"})
+    row = _row(hub_store)
+    assert row["config"] == "/cfg/registry-answer.yaml" and row["transport"] == "stdio"
+
+
+def test_open_session_an_explicit_config_outranks_the_fill(hub_store, monkeypatch):
+    monkeypatch.setenv("LOCALAGENTS_CONFIG", "/cfg/registry-answer.yaml")
+    hub = core.Hub(lambda: hub_store)
+    hub.open_session({"config": "/cfg/caller.yaml", "transport": "stdio"})
+    assert _row(hub_store)["config"] == "/cfg/caller.yaml"
+
+
+def test_open_session_a_later_fact_call_never_rewrites_the_config(hub_store, monkeypatch):
+    """The handshake's later call adds its one fact and leaves config as the first open left
+    it — even where the registry would now answer a different path."""
+    monkeypatch.setenv("LOCALAGENTS_CONFIG", "/cfg/first.yaml")
+    hub = core.Hub(lambda: hub_store)
+    hub.open_session({"transport": "stdio"})
+    monkeypatch.setenv("LOCALAGENTS_CONFIG", "/cfg/later.yaml")
+    hub.open_session({"client": "x"})
+    row = _row(hub_store)
+    assert row["config"] == "/cfg/first.yaml" and row["client"] == "x"
 
 
 def test_open_session_failed_describe_still_sweeps(hub_store, monkeypatch, capsys):
@@ -187,7 +217,7 @@ def test_a_wrong_session_id_changes_nothing(hub_store, capsys):
 
 
 def test_the_hub_session_turns_over_with_the_store(hub_store):
-    """tests/conftest.py rotates server.store per test; the hub's session state belongs to the
+    """tests/conftest.py rotates boot.store per test; the hub's session state belongs to the
     store it was read from, so a rotated store is a fresh session (its own first sweep, its own
     id) exactly as it would be a different process — the property this story's _startup_writes
     tests lean on."""
@@ -231,7 +261,7 @@ def test_the_exit_hook_closes_a_row_that_opened_after_a_failed_startup(hub_store
 
     from localagents import server
 
-    monkeypatch.setattr(server, "store", hub_store)
+    monkeypatch.setattr(boot, "store", hub_store)
     real_open = jobs.JobStore._open
     fail = [True]
 

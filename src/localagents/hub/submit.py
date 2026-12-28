@@ -7,7 +7,7 @@ admission and the ``admit='now'`` lost-race drop, and the levers and resolution 
 live record the hub hands its task. Like every hub module this may import the store side
 freely; the job side reaches it only through the hub (the boundary test, 1).
 
-A refusal is the exact dict ``JobRefused`` carried before this moved; ``server.start_job``
+A refusal is the exact dict ``JobRefused`` carried before this moved; ``launch.start_job``
 re-raises the act's reply as one, so its callers (``run_agent``, calibration) see the same
 exception and the same reply dicts. A start answers ``{"id", "admitted"}`` since 7.7c — the
 session's settings are no longer the front's to carry: they are resolved here once (hub/grant.py)
@@ -54,7 +54,7 @@ _shim_port_recorded = False
 class _Refused(Exception):
     """A refusal inside the act, carrying the reply dict; ``submit`` catches it and answers
     the dict, and the front turns a dict without an ``id`` back into the ``JobRefused`` that
-    ``start_job`` raised before this moved. (The hub cannot raise ``server.JobRefused``: the
+    ``start_job`` raised before this moved. (The hub cannot raise ``launch.JobRefused``: the
     dependency runs the other way.)"""
 
     def __init__(self, reply: dict[str, Any]) -> None:

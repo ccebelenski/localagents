@@ -23,6 +23,7 @@ from localagents.monitor import collect, read
 from localagents.registry import Defaults, Endpoint, Registry
 from localagents.router import calibrate, definitions, dispatch, scorecard
 from localagents.router.capacity import Curve, save_capacity
+from localagents.hub import boot
 
 ROUTER = Endpoint(name="auto", base_url="", backend="router", decision_url="http://d3.test:8766")
 
@@ -40,12 +41,12 @@ def _patch(monkeypatch, reg, facts):
         return copy.deepcopy(facts[ep.name])
 
     monkeypatch.setattr(Registry, "probe", probe)
-    monkeypatch.setattr(server, "_reg", lambda: reg)
+    monkeypatch.setattr(boot, "_reg", lambda: reg)
 
 
 def _job(ep, served, *, priority="normal", forced=False, status=None):
     """A job on the server's store with its queue entry (admitted at once when forced)."""
-    job = dispatch.new_job(server.store, priority=priority, forced=forced, task="t", model=served,
+    job = dispatch.new_job(boot.store, priority=priority, forced=forced, task="t", model=served,
                            endpoint=ep.name, base_url=ep.url, cwd="/w", run_cwd="/w",
                            isolation="none", backend=ep.backend, host=ep.host, context=131_072)
     if status is not None:
@@ -98,7 +99,7 @@ def test_list_models_exposes_sessions_and_queue(monkeypatch):
     _job(box, "model-a", priority="background")                   # waiting
     _job(box, "model-a", priority="normal")                       # waiting, ahead of it by rank
     _job(gone, "model-c", forced=True, status="running")          # ours on a box now down
-    conn = server.store.conn
+    conn = boot.store.conn
     pooled_id = db.lookup_id(conn, "endpoints", name="pooled", base_url=pooled.url,
                              backend=pooled.backend, host=pooled.host)
     # curve-refine: points 1-3 measured on model-b, 3 x 0.2 = 0.6 < 0.75 holds from 3
@@ -146,7 +147,7 @@ def test_router_entry_lists_notices(monkeypatch):
                  "context": {f"model-{n}": 131_072}, "slots": {"total": 1, "busy": 0}}
              for n in ("first", "second")}
     _patch(monkeypatch, reg, facts)
-    conn = server.store.conn
+    conn = boot.store.conn
     # a pass whose traffic disagreed with its probes beyond the margin asks for recalibration
     _calibrated(conn, first, "model-first", constants='{"disagreement": 0.5}')
     _calibrated(conn, second, "model-second")
@@ -207,7 +208,7 @@ def test_router_entry_lists_calibrated_rows_and_pools(monkeypatch):
                  "context": {f"model-{n}": 131_072}, "slots": {"total": 1, "busy": 0}}
              for n in ("first", "second", "third")}
     _patch(monkeypatch, reg, facts)
-    conn = server.store.conn
+    conn = boot.store.conn
     _calibrated(conn, first, "model-first")
     _calibrated(conn, second, "model-second", complete=False)
     archived = _calibrated(conn, third, "model-old")

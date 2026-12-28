@@ -1,5 +1,6 @@
 """The hub's wait machinery (Epic 7, story 7.4b): the functions the ``Hub.wait`` act runs,
-moved out of server.py with their comments.
+moved out of server.py with their comments, and story 7.10a's body of the ``wait_admitted``
+act.
 
 Where a function took the MCP ``Context`` it now takes the hub's progress sink: an async
 ``progress(value, total, text)`` callable or None. The guard that used to sit around every
@@ -165,6 +166,24 @@ async def _report_many(store: "jobs.JobStore", job_ids: list[str],
                 plain = f"{row['status']} {elapsed}s, {row['num_turns']} turns"
                 parts.append(f"{jid}: {line or plain}")
         await _emit(progress, done, len(job_ids), "; ".join([f"{done}/{len(job_ids)} done", *parts]))
+
+
+# ---------------------------------------------------------------- the queue-phase act
+
+async def wait_admitted(store: "jobs.JobStore", job_id: str) -> dict[str, Any]:
+    """The body of the ``Hub.wait_admitted`` act (spec design review 19, "Waiting for
+    admission", story 7.10a): the queue phase alone (``jobs.wait_through_queue``, its one
+    owner), then the one fact — the job left the queue by its admission, or without one
+    (dropped, cancelled while queued, settled there).
+
+    No reporter: today's only caller passed ``ctx=None``, ``server._progress_sink`` answers
+    that with None and ``_progress_reporter`` answers a None sink with None, so today's call
+    ran ``wait_through_queue`` with no progress argument and no progress line; this is the
+    same path, named. The waits that do report go through ``Hub.wait``, which keeps its
+    sink. An unknown job raises the store's ``KeyError``, like ``report``."""
+    job = store.get(job_id)
+    await jobs.wait_through_queue(job)
+    return {"admitted": job._admitted.is_set()}
 
 
 # ---------------------------------------------------------------- foreign waits

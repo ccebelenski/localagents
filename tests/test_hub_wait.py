@@ -300,3 +300,56 @@ def test_act_form_job_answers_the_full_record_on_every_path(hub_store):
     assert first["settled"] is True and "model" in first["record"]
     assert second["settled"] is False and second["record"]["status"] == "running"
     assert "model" in second["record"]  # the full record, though its wait was cancelled
+
+
+# ---------------------------------------------------------------- the wait_admitted act (7.10a)
+
+def test_act_wait_admitted_waits_through_the_queue_and_answers_true(hub_store):
+    """The calibration path (spec design review 19, "Waiting for admission"): the act holds
+    the queue phase — it is not done while a session still stands ahead — and answers the
+    admission when it comes."""
+    mine = _new(hub_store)  # queued, turn pending: in jobs.in_queue's sense
+
+    async def run():
+        task = asyncio.create_task(_hub(hub_store).wait_admitted(mine.id))
+        await asyncio.sleep(0.05)
+        assert not task.done(), "the act returned before the job admitted"
+        mine._admitted.set()
+        return await task
+
+    assert asyncio.run(run()) == {"admitted": True}
+
+
+def test_act_wait_admitted_false_when_a_queued_job_leaves_the_queue(hub_store):
+    """A job that leaves the queue without a session ends the wait at once: dropped and
+    settled (``hub.turn_over``'s net), it was never admitted."""
+    mine = _new(hub_store)
+
+    async def run():
+        task = asyncio.create_task(_hub(hub_store).wait_admitted(mine.id))
+        await asyncio.sleep(0.05)
+        mine.status, mine.finished_at = "dropped", time.time()
+        mine._done.set()
+        mine.changed()
+        return await task
+
+    assert asyncio.run(run()) == {"admitted": False}
+
+
+def test_act_wait_admitted_unknown_id_raises_the_store_key_error(hub_store):
+    """The store's own ``KeyError``, like ``report``'s (spec design review 19): a caller's
+    bug stays a raise, never a reply dict."""
+    with pytest.raises(KeyError, match="unknown job"):
+        asyncio.run(_hub(hub_store).wait_admitted("nosuchid"))
+
+
+def test_act_wait_admitted_under_check_data_round_trips(hub_store, monkeypatch):
+    """The data check at the act level (the conftest switch is on suite-wide; pinned here
+    too, the way the boundary test's are): the reply is one plain bool, and the round trip
+    changes nothing a caller could notice."""
+    monkeypatch.setattr(core, "CHECK_DATA", True)
+    mine = _new(hub_store)
+    mine._admitted.set()
+    out = asyncio.run(_hub(hub_store).wait_admitted(mine.id))
+    assert out == {"admitted": True}
+    assert isinstance(out["admitted"], bool)

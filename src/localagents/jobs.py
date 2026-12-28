@@ -91,8 +91,9 @@ PROGRESS_INTERVAL_S = 60.0
 # and still lets a hung teardown go: past it the wait returns what there is.
 SETTLE_BACKSTOP_S = 120.0
 
-# The statuses that mean the job is over: Job.done reads it, and so do the server's row reads
-# (server._TERMINAL_STATUSES is this tuple) — one list, so the two can never disagree.
+# The statuses that mean the job is over: Job.done reads it, and so do the hub's waits and
+# views (hub/waits.py, hub/core.py name this tuple) — one list, so the two can never
+# disagree. The front's copy (server._TERMINAL_STATUSES) went in story 7.10a.
 # ``dropped`` (router 11, design §7 "Accepted"): the job left the queue without a session; its
 # ``error`` names the cause and ``started_at`` stays null.
 TERMINAL_STATUSES = ("succeeded", "failed", "cancelled", "timeout", "lost", "dropped")
@@ -225,7 +226,7 @@ class Job:
     # request; not a column (the requests row notes what was applied) and not in summary()
     levers: dict[str, Any] | None = None
     # the job's asyncio task left the record with story 7.7b (spec point 15): the front
-    # keeps its tasks in server._tasks, keyed by job id, and the queue handover the waits
+    # keeps its tasks in launch._tasks, keyed by job id, and the queue handover the waits
     # used to read the task for is the _turn field below
     # Epic 6.6: a view of each request the shim relays for this job, ``(path, body)`` after the
     # API version prepared it (6.7: OpenCode's compactions); the hub's observer, installed at

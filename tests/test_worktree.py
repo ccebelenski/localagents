@@ -10,6 +10,8 @@ from localagents.jobs import Job, state_dir
 from sessions import acts_for, grant_for, hub_facts
 from localagents.runner import finish_worktree, make_worktree
 from localagents.harnesses import claude_code
+from localagents.hub import boot
+from localagents import launch
 
 RESUME_KEYS = ("repo", "path", "root", "branch", "base")
 
@@ -309,7 +311,7 @@ def test_the_row_turns_terminal_only_after_the_finally_work(repo, monkeypatch):
 
     monkeypatch.setattr(runner, "finish_worktree", blocked)
     store, j = _store_job(repo, res)
-    assert j.id not in server.store.jobs  # server's wait on this id takes the foreign path
+    assert j.id not in boot.store.jobs  # server's wait on this id takes the foreign path
 
     def row_status():
         return store.conn.execute("SELECT status FROM jobs WHERE id = ?", (j.id,)).fetchone()[0]
@@ -381,9 +383,9 @@ def test_a_cancelled_job_gets_its_transcript_row_too(repo, monkeypatch):
     store, j = _store_job(repo, res, isolation="none")
 
     async def go():
-        server._tasks[j.id] = asyncio.create_task(runner.run_job(_grant_for(reg, res, j), acts_for(j)))
+        launch._tasks[j.id] = asyncio.create_task(runner.run_job(_grant_for(reg, res, j), acts_for(j)))
         await asyncio.sleep(0.2)  # the blocking session is running
-        server._tasks[j.id].cancel()
+        launch._tasks[j.id].cancel()
         return await store.wait(j.id, 10)
 
     got = asyncio.run(go())
@@ -469,9 +471,9 @@ def test_cancel_during_make_worktree_leaves_no_tree(repo, monkeypatch):
     store, j = _store_job(repo, res)
 
     async def go():
-        server._tasks[j.id] = asyncio.create_task(runner.run_job(_grant_for(reg, res, j), acts_for(j)))
+        launch._tasks[j.id] = asyncio.create_task(runner.run_job(_grant_for(reg, res, j), acts_for(j)))
         await asyncio.sleep(0.15)
-        server._tasks[j.id].cancel()
+        launch._tasks[j.id].cancel()
         await store.wait(j.id, 10)
 
     asyncio.run(go())
@@ -500,9 +502,9 @@ def test_cancel_during_begins_metrics_read_finishes_cancelled(repo, monkeypatch)
     store, j = _store_job(repo, res, isolation="none")
 
     async def go():
-        server._tasks[j.id] = asyncio.create_task(runner.run_job(_grant_for(reg, res, j), acts_for(j)))
+        launch._tasks[j.id] = asyncio.create_task(runner.run_job(_grant_for(reg, res, j), acts_for(j)))
         await asyncio.sleep(0.2)
-        server._tasks[j.id].cancel()
+        launch._tasks[j.id].cancel()
         await store.wait(j.id, 5)
 
     asyncio.run(go())
@@ -574,9 +576,9 @@ def test_cancel_during_make_worktree_sets_run_cwd_as_the_row_does(repo, monkeypa
     store, j = _store_job(repo, res)
 
     async def go():
-        server._tasks[j.id] = asyncio.create_task(runner.run_job(_grant_for(reg, res, j), acts_for(j)))
+        launch._tasks[j.id] = asyncio.create_task(runner.run_job(_grant_for(reg, res, j), acts_for(j)))
         await asyncio.sleep(0.15)
-        server._tasks[j.id].cancel()
+        launch._tasks[j.id].cancel()
         await store.wait(j.id, 10)
 
     asyncio.run(go())
@@ -657,9 +659,9 @@ def test_a_make_worktree_error_during_a_cancel_is_not_dropped(repo, monkeypatch)
     store, j = _store_job(repo, res)
 
     async def go():
-        server._tasks[j.id] = asyncio.create_task(runner.run_job(_grant_for(reg, res, j), acts_for(j)))
+        launch._tasks[j.id] = asyncio.create_task(runner.run_job(_grant_for(reg, res, j), acts_for(j)))
         await asyncio.sleep(0.15)
-        server._tasks[j.id].cancel()
+        launch._tasks[j.id].cancel()
         await store.wait(j.id, 10)
 
     asyncio.run(go())
@@ -721,17 +723,17 @@ def test_a_cancel_during_make_worktree_prints_a_cancel_line(repo, monkeypatch):
     reached, release = _block_worktree_add(monkeypatch)
 
     async def go():
-        server._tasks[j.id] = asyncio.create_task(runner.run_job(_grant_for(reg, res, j), acts_for(j)))
+        launch._tasks[j.id] = asyncio.create_task(runner.run_job(_grant_for(reg, res, j), acts_for(j)))
         assert await asyncio.get_running_loop().run_in_executor(None, reached.wait, 10)
         await asyncio.sleep(0.1)  # the shield is awaiting the thread
-        server._tasks[j.id].cancel()
+        launch._tasks[j.id].cancel()
         await asyncio.sleep(0.05)
-        server._tasks[j.id].cancel()  # a second cancel, while the shield absorbs the first
+        launch._tasks[j.id].cancel()  # a second cancel, while the shield absorbs the first
         await asyncio.sleep(0.1)
         release.set()
         await store.wait(j.id, 10)
-        await asyncio.wait([server._tasks[j.id]], timeout=10)
-        return server._tasks[j.id].cancelling()
+        await asyncio.wait([launch._tasks[j.id]], timeout=10)
+        return launch._tasks[j.id].cancelling()
 
     cancelling = asyncio.run(go())
     lines = [ln for ln in j.transcript_tail().splitlines() if ln.startswith("[cancel]")]
@@ -754,21 +756,21 @@ def test_two_cancel_job_calls_during_make_worktree_print_a_cancel_line(repo, mon
     reg, res = _drive_setup(monkeypatch)
     _blocking_query(monkeypatch)
     store, j = _store_job(repo, res)
-    monkeypatch.setattr(server, "store", store)
+    monkeypatch.setattr(boot, "store", store)
     reached, release = _block_worktree_add(monkeypatch)
 
     async def go():
-        server._tasks[j.id] = asyncio.create_task(runner.run_job(_grant_for(reg, res, j), acts_for(j)))
+        launch._tasks[j.id] = asyncio.create_task(runner.run_job(_grant_for(reg, res, j), acts_for(j)))
         assert await asyncio.get_running_loop().run_in_executor(None, reached.wait, 10)
         await asyncio.sleep(0.1)
         c1 = asyncio.create_task(server.cancel_job(j.id))
         await asyncio.sleep(0.1)
         c2 = asyncio.create_task(server.cancel_job(j.id))  # job.done is still False: cancels too
         await asyncio.sleep(0.1)
-        assert server._tasks[j.id].cancelling() == 2
+        assert launch._tasks[j.id].cancelling() == 2
         release.set()
         out = await asyncio.gather(c1, c2)
-        await asyncio.wait([server._tasks[j.id]], timeout=10)
+        await asyncio.wait([launch._tasks[j.id]], timeout=10)
         return out
 
     out1, out2 = asyncio.run(go())
@@ -791,12 +793,12 @@ def test_cancel_job_on_an_unsettled_job_returns_the_settled_record(repo, monkeyp
     _blocking_query(monkeypatch)
     _slow(monkeypatch, "finish_worktree", 1.0)
     store, j = _store_job(repo, res)
-    monkeypatch.setattr(server, "store", store)
+    monkeypatch.setattr(boot, "store", store)
 
     async def go():
-        server._tasks[j.id] = asyncio.create_task(runner.run_job(_grant_for(reg, res, j), acts_for(j)))
+        launch._tasks[j.id] = asyncio.create_task(runner.run_job(_grant_for(reg, res, j), acts_for(j)))
         await asyncio.sleep(0.3)
-        server._tasks[j.id].cancel()
+        launch._tasks[j.id].cancel()
         await asyncio.sleep(0.2)
         assert j.done and not j.settled
         # a copy at return time: summary() hands out the live worktree dict, which the finally
@@ -862,17 +864,17 @@ def test_a_second_cancel_inside_the_finally_cannot_strand_the_job(repo, monkeypa
     seen = {}
 
     async def go():
-        server._tasks[j.id] = asyncio.create_task(runner.run_job(_grant_for(reg, res, j), acts_for(j)))
+        launch._tasks[j.id] = asyncio.create_task(runner.run_job(_grant_for(reg, res, j), acts_for(j)))
         await asyncio.sleep(0.3)  # the tree exists and the session is blocked
-        server._tasks[j.id].cancel()
+        launch._tasks[j.id].cancel()
         await asyncio.sleep(0.2)  # now inside the finally's slow await
         assert j.done and not j.settled
         t0 = time.monotonic()
-        server._tasks[j.id].cancel()  # the second cancel_job
+        launch._tasks[j.id].cancel()  # the second cancel_job
         await store.wait(j.id, 5)
         seen["settle_s"] = time.monotonic() - t0
-        await asyncio.wait([server._tasks[j.id]], timeout=5)
-        seen["task_done"] = server._tasks[j.id].done()
+        await asyncio.wait([launch._tasks[j.id]], timeout=5)
+        seen["task_done"] = launch._tasks[j.id].done()
 
     asyncio.run(go())
     assert j.settled and seen["settle_s"] < 1.5 and seen["task_done"], seen
@@ -907,15 +909,15 @@ def test_the_cancel_line_counts_every_absorbed_cancel(repo, monkeypatch):
     store, j = _store_job(repo, res, isolation="none")
 
     async def go():
-        server._tasks[j.id] = asyncio.create_task(runner.run_job(_grant_for(reg, res, j), acts_for(j)))
+        launch._tasks[j.id] = asyncio.create_task(runner.run_job(_grant_for(reg, res, j), acts_for(j)))
         await asyncio.sleep(0.3)
-        server._tasks[j.id].cancel()
+        launch._tasks[j.id].cancel()
         await asyncio.sleep(0.2)  # now inside the finally's slow after-metrics await
         assert j.done and not j.settled
-        server._tasks[j.id].cancel()
-        server._tasks[j.id].cancel()  # two concurrent cancels: the back-to-back pattern
+        launch._tasks[j.id].cancel()
+        launch._tasks[j.id].cancel()  # two concurrent cancels: the back-to-back pattern
         await store.wait(j.id, 5)
-        await asyncio.wait([server._tasks[j.id]], timeout=5)
+        await asyncio.wait([launch._tasks[j.id]], timeout=5)
 
     asyncio.run(go())
     assert j.settled and j.status == "cancelled"
@@ -946,16 +948,16 @@ def test_two_cancels_during_the_finish_step_reach_the_transcript_row(repo, monke
     store, j = _store_job(repo, res, isolation="none")
 
     async def go():
-        server._tasks[j.id] = asyncio.create_task(
+        launch._tasks[j.id] = asyncio.create_task(
             runner.run_job(_grant_for(reg, res, j), acts_for(j)))
         await asyncio.sleep(0.3)  # the session is blocked; the tree step is long past
-        server._tasks[j.id].cancel()
+        launch._tasks[j.id].cancel()
         await asyncio.sleep(0.2)  # now inside the finish step's slow await
         assert j.done and not j.settled
-        server._tasks[j.id].cancel()
-        server._tasks[j.id].cancel()  # the back-to-back pair, both inside the step
+        launch._tasks[j.id].cancel()
+        launch._tasks[j.id].cancel()  # the back-to-back pair, both inside the step
         got = await store.wait(j.id, 5)
-        await asyncio.wait([server._tasks[j.id]], timeout=5)
+        await asyncio.wait([launch._tasks[j.id]], timeout=5)
         return got
 
     got = asyncio.run(go())

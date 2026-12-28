@@ -228,14 +228,15 @@ def _server_row(store):
 
 def test_real_job_heartbeats_the_server_row_while_the_job_runs(monkeypatch, tmp_path):
     """3.5 review F2: the smoke's mcp_servers row went stale for the whole real job — the
-    heartbeat sampler lives in server.py and the smoke command never starts it, so the row's
+    heartbeat sampler lives in launch.py and the smoke command never starts it, so the row's
     ``updated`` sat at insert time while a minutes-long job ran. real_job heartbeats its store
-    for the duration of run_job at the sampler's own interval (server.LOAD_SAMPLE_S, read where
-    it is defined, monkeypatched here) and cancels the task when the job returns."""
+    for the duration of run_job at the sampler's own interval (the constant hub/tick.py defines,
+    imported into smoke.py since 7.10a and monkeypatched there) and cancels the task when the
+    job returns."""
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
     reg = _registry(monkeypatch)
     store = jobs.JobStore()
-    monkeypatch.setattr(smoke.server, "LOAD_SAMPLE_S", 0.05)
+    monkeypatch.setattr(smoke, "LOAD_SAMPLE_S", 0.05)
     fake, _ = _fake_run_job(store)
     stamps: dict[str, float] = {}
 

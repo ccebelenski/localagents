@@ -106,7 +106,7 @@ def _occupant(store, reg, name, served, status="running"):
 
 
 def _routed_job(store, routed, priority="normal"):
-    """The job record server.start_job writes for a routed decision: the real row's ids, the
+    """The job record launch.start_job writes for a routed decision: the real row's ids, the
     ticket and the queue entry in one transaction, the routed_by record."""
     res = routed.resolution
     job = dispatch.new_job(store, priority=priority, routed=routed, task="build it",

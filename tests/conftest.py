@@ -5,10 +5,10 @@ import pytest
 
 @pytest.fixture(autouse=True)
 def fresh_server_store(request, monkeypatch, tmp_path):
-    """`localagents.server.store` is module-level and caches its sqlite connection, which belongs
-    to the state directory open on first use. For any test module that imported the server, point
-    XDG_STATE_HOME at this test's directory and install a fresh store, so no test writes into
-    another test's database (DeepSeek review of 1.2, finding 4)."""
+    """`boot.store` is module-level and caches its sqlite connection, which belongs to the state
+    directory open on first use. For any test module that imported the server (or, since 7.10a,
+    the hub's boot directly), point XDG_STATE_HOME at this test's directory and install a fresh
+    store, so no test writes into another test's database (DeepSeek review of 1.2, finding 4)."""
     import sys
 
     # Both database variables, unconditionally: db_path() prefers LOCALAGENTS_DB, so a developer
@@ -33,11 +33,14 @@ def fresh_server_store(request, monkeypatch, tmp_path):
     import localagents.hub.submit as hub_submit
 
     hub_submit._shim_port_recorded = False
-    server = sys.modules.get("localagents.server")
-    if server is None:
+    # story 7.10a: the store is hub/boot.py's now, so this rotates boot's where it rotated the
+    # front's — and boot loads with the server, so a module that imported either one still gets
+    # its fresh store, and one that imported neither still costs nothing
+    if "localagents.hub.boot" not in sys.modules:
         yield
         return
     from localagents import jobs
+    from localagents.hub import boot
 
-    server.store = jobs.JobStore()
+    boot.store = jobs.JobStore()
     yield

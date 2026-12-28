@@ -16,6 +16,7 @@ from localagents import db, derive, jobs, server
 from localagents.hub import waits  # story 7.4b: the wait machinery moved behind the hub
 from localagents.harnesses import claude_code
 from sessions import acts_for, grant_for, hub_facts, session_for
+from localagents.hub import boot
 
 
 def _store(monkeypatch, tmp_path):
@@ -269,7 +270,7 @@ def test_job_status_reads_a_foreign_jobs_row(monkeypatch, tmp_path):
     """A second JobStore means a second server (its own mcp_servers row); job_status answers
     from the database even though the job is nowhere in this process."""
     other = jobs.JobStore()  # conftest points XDG_STATE_HOME at this test's dir: same file
-    assert server.store is not other
+    assert boot.store is not other
     foreign = _new(other, task="the other server's brief")
     foreign.status, foreign.started_at, foreign.finished_at = "succeeded", 1000.0, 1060.0
     foreign.result = "their result"
@@ -407,7 +408,7 @@ def test_wait_jobs_mixes_in_process_and_foreign_ids(monkeypatch, tmp_path):
     with the same entry keys as an in-process one."""
     monkeypatch.setattr(waits, "FOREIGN_POLL_S", 0.05)
     monkeypatch.setattr(waits, "FOREIGN_SWEEP_S", 0.1)
-    mine = _new(server.store, task="mine")
+    mine = _new(boot.store, task="mine")
     mine.status, mine.started_at = "succeeded", time.time() - 5
     mine._done.set()
     mine.changed()
@@ -434,7 +435,7 @@ def test_wait_jobs_any_returns_when_the_foreign_job_finishes_first(monkeypatch, 
     in-process job is reported running (and its wait_many waiter is cancelled cleanly)."""
     monkeypatch.setattr(waits, "FOREIGN_POLL_S", 0.05)
     monkeypatch.setattr(waits, "FOREIGN_SWEEP_S", 0.1)
-    mine = _new(server.store, task="mine")
+    mine = _new(boot.store, task="mine")
     mine.status, mine.started_at = "running", time.time() - 5
     mine.changed()
     other = jobs.JobStore()
@@ -470,7 +471,7 @@ def test_wait_jobs_reports_one_line_per_interval_over_every_id(monkeypatch, tmp_
     monkeypatch.setattr(waits, "FOREIGN_POLL_S", 0.02)
     monkeypatch.setattr(waits, "FOREIGN_SWEEP_S", 0.1)
     monkeypatch.setattr(jobs, "PROGRESS_INTERVAL_S", 0.05)
-    mine = _new(server.store, task="mine")
+    mine = _new(boot.store, task="mine")
     mine.status, mine.started_at, mine.num_turns = "running", time.time() - 42, 4
     mine.changed()
     other = jobs.JobStore()
@@ -574,7 +575,7 @@ def test_wait_jobs_all_done_when_both_foreign_jobs_finish(monkeypatch, tmp_path)
 
 
 def test_list_jobs_all_reads_every_servers_jobs(monkeypatch, tmp_path):
-    mine = _new(server.store)
+    mine = _new(boot.store)
     other = jobs.JobStore()
     theirs = _new(other)
     theirs.status, theirs.finished_at = "succeeded", time.time()
@@ -621,7 +622,7 @@ def test_job_log_tail_lines_zero_is_all_lines_negative_is_bad_argument(monkeypat
     bad_argument (it used to drop that many lines from the FRONT)."""
     from pathlib import Path
 
-    job = _new(server.store)
+    job = _new(boot.store)
     (Path(job.log_dir) / "transcript.txt").write_text("\n".join(f"line {i}" for i in range(50)) + "\n")
     all_lines = [f"line {i}" for i in range(50)]
 
@@ -743,14 +744,14 @@ def test_an_in_process_job_with_no_created_at_is_the_oldest(monkeypatch, tmp_pat
     """The row listing puts a NULL created_at at the oldest end; the in-process listing and the
     unknown-job hint sort the same way instead of raising TypeError on None < float (review of
     1.8, finding 7). Its summary's elapsed_s is 0, as summary_from_row's is."""
-    made = [_new(server.store, created_at=1000.0 + i) for i in range(3)]
+    made = [_new(boot.store, created_at=1000.0 + i) for i in range(3)]
     made[1].created_at = None
     out = asyncio.run(server.list_jobs())
     assert [j["id"] for j in out] == [made[1].id, made[0].id, made[2].id]
     assert out[0]["elapsed_s"] == 0
     assert [j["id"] for j in asyncio.run(server.list_jobs(limit=1))] == [made[2].id]
     with pytest.raises(KeyError) as e:
-        server.store.get("nosuch")
+        boot.store.get("nosuch")
     msg = e.value.args[0]
     assert msg.index(made[2].id) < msg.index(made[0].id) < msg.index(made[1].id)  # newest first, None last
 
@@ -772,7 +773,7 @@ def test_unknown_job_hint_survives_a_database_it_cannot_open(monkeypatch, tmp_pa
         store.get("nosuch")
     assert e.value.args[0] == "unknown job 'nosuch'. Known (newest first): none"
 
-    monkeypatch.setattr(server, "store", store)
+    monkeypatch.setattr(boot, "store", store)
     s = asyncio.run(server.job_status("nosuch"))
     assert s["error"] == "database_error" and "schema version 99" in s["message"], s
 
@@ -882,7 +883,7 @@ def test_list_jobs_limit_keeps_the_newest(monkeypatch, tmp_path):
     assert [j["id"] for j in asyncio.run(server.list_jobs(all=True, limit=3))] == [j.id for j in made[-3:]]
     assert all("result" not in j for j in out)
     # this server's own list honours the same parameter
-    mine = [_new(server.store, created_at=2000.0 + i) for i in range(4)]
+    mine = [_new(boot.store, created_at=2000.0 + i) for i in range(4)]
     assert [j["id"] for j in asyncio.run(server.list_jobs(limit=2))] == [j.id for j in mine[-2:]]
     assert len(asyncio.run(server.list_jobs(limit=0))) == 4
 
@@ -895,7 +896,7 @@ def test_list_jobs_newest_n_is_served_by_the_created_at_index(monkeypatch, tmp_p
     _new(other)
     plan = " ".join(
         r["detail"]
-        for r in server.store.conn.execute(
+        for r in boot.store.conn.execute(
             "EXPLAIN QUERY PLAN SELECT * FROM (SELECT *, rowid AS _rowid FROM jobs"
             " ORDER BY created_at DESC, rowid DESC LIMIT ?) ORDER BY created_at, _rowid",
             (50,),
@@ -909,9 +910,9 @@ def _insert_row(**cols):
     (or an older one) can leave any column NULL."""
     from localagents import db
 
-    conn = server.store.conn
+    conn = boot.store.conn
     jid = db.new_uuid()
-    base = dict(id=jid, mcp_server_id=server.store.server_id,
+    base = dict(id=jid, mcp_server_id=boot.store.server_id,
                 task="x", cwd="/c", isolation="none", status="succeeded", created_at=time.time())
     base.update(cols)
     with db.immediate(conn):
@@ -1017,7 +1018,7 @@ def test_job_log_says_when_the_directory_is_gone(monkeypatch, tmp_path):
     assert out["note"] == f"transcript pruned or never written ({foreign.log_dir})"
     assert [c["tool"] for c in out["tool_calls"]] == ["Bash"]  # the rows outlive the directory
 
-    mine = _new(server.store)
+    mine = _new(boot.store)
     shutil.rmtree(mine.log_dir)
     out = asyncio.run(server.job_log(mine.id))
     assert out["transcript"] == "" and out["note"] == f"transcript pruned or never written ({mine.log_dir})"
@@ -1053,7 +1054,7 @@ def test_job_log_reads_the_transcript_row_first(monkeypatch, tmp_path):
     assert out["transcript"] == ""
     assert out["note"] == f"transcript pruned or never written ({foreign.log_dir})"
 
-    mine = _new(server.store)
+    mine = _new(boot.store)
     mine.log_text("mine row line")
     mine.record_transcript()
     shutil.rmtree(mine.log_dir)
@@ -1081,7 +1082,7 @@ def test_unknown_job_answers_are_uniform_and_unquoted(monkeypatch, tmp_path):
 def test_wait_jobs_running_elapsed_does_not_build_a_summary(monkeypatch, tmp_path):
     """The running list's elapsed_s comes from the timestamps: building a whole summary (eight
     database reads) for one number is not needed (review of 1.5b, nit)."""
-    job = _new(server.store)
+    job = _new(boot.store)
     job.status, job.started_at = "running", time.time() - 30
 
     def no_summary(self, include_result=True):
@@ -1097,7 +1098,7 @@ def test_wait_jobs_running_elapsed_survives_a_job_with_no_timestamps(monkeypatch
     """A Job whose started_at and created_at are both None (one built outside new(), or a row
     whose created_at is NULL): `time.time() - None` raised TypeError in the running branch
     (story 1.9 item 2). elapsed_s is 0.0 when neither is set, as summary() rules."""
-    job = _new(server.store)
+    job = _new(boot.store)
     job.status, job.started_at, job.created_at = "running", None, None
     out = asyncio.run(server.wait_jobs([job.id], timeout_s=0.01))
     assert out["outcome"] == "timeout"
@@ -1112,7 +1113,7 @@ def test_a_finished_unsettled_job_stops_counting_at_its_finish(monkeypatch, tmp_
     finished_at and grew with the clock. (No wait is run here: a wait on a terminal,
     unsettled job holds for the settle backstop, two minutes.)
     """
-    job = _new(server.store)
+    job = _new(boot.store)
     job.status, job.started_at, job.finished_at = "succeeded", 1000.0, 1060.0
     assert not job.settled  # exactly the state the deliberate change names
     assert waits._elapsed(job) == 60.0
@@ -1123,7 +1124,7 @@ def test_a_running_entrys_elapsed_is_a_float_on_both_paths(monkeypatch, tmp_path
     the in-process path (_elapsed, story 1.9 item 2) and the int 0 on the foreign path; both
     are floats now, as every other elapsed_s in the entry is."""
     monkeypatch.setattr(waits, "FOREIGN_POLL_S", 0.02)
-    mine = _new(server.store, task="mine")
+    mine = _new(boot.store, task="mine")
     mine.status, mine.started_at, mine.created_at = "running", None, None
     mine.changed()
     other = jobs.JobStore()
@@ -1171,8 +1172,8 @@ def test_read_paths_answer_database_error_not_a_traceback(monkeypatch, tmp_path)
     never a traceback. Dropping a table the read paths touch is the plainest way to fail every
     one of them at once (the brief's derive-patch sketch cannot reach job_log's direct tools
     query, so this fails the database itself instead)."""
-    job = _new(server.store)
-    server.store.conn.execute("DROP TABLE tool_calls")
+    job = _new(boot.store)
+    boot.store.conn.execute("DROP TABLE tool_calls")
 
     for name, call in (
         ("job_status", lambda: server.job_status(job.id)),  # the in-process summary() derive reads
@@ -1198,7 +1199,7 @@ def test_a_failing_row_lookup_is_never_an_unknown_job(monkeypatch, tmp_path):
     _foreign_job_error (or behind job_status's fallback) cannot run, every tool answers
     database_error (story 1.9 item 6)."""
     _store(monkeypatch, tmp_path)  # the env; the replacement store never opens a connection
-    server.store = _BrokenConn()
+    boot.store = _BrokenConn()
     for name, call in (
         ("job_status", lambda: server.job_status("no-such-id")),
         ("job_log", lambda: server.job_log("no-such-id")),
@@ -1218,7 +1219,7 @@ def test_a_failing_derive_read_degrades_the_progress_line_not_the_wait(monkeypat
     import re
     import sqlite3
 
-    job = _new(server.store)
+    job = _new(boot.store)
     real = derive.tool_call_count
 
     def locked(conn, jid):

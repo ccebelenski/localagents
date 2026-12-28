@@ -311,7 +311,8 @@ async def calibrate(
     dict. The report lines go to the server's stderr: a background run's caller is long gone,
     and stdout carries this server's protocol.
     """
-    from localagents import server
+    from localagents import launch
+    from localagents.hub import boot
     from localagents.router import calibrate as calibrate_mod
 
     lines: list[str] = []
@@ -336,14 +337,14 @@ async def calibrate(
             open_run = _open_run_of(conn, endpoint)
             if open_run is not None:  # a live process already drives this endpoint
                 return {"error": "run_in_progress", "run_id": open_run}
-        await server.shim.start()
-        server.store.describe_server(config=str(getattr(reg, "path", None) or "") or None,
-                                     transport="calibrate")
-        server._ensure_sampler()
+        await boot.shim.start()
+        boot.store.describe_server(config=str(getattr(reg, "path", None) or "") or None,
+                                   transport="calibrate")
+        launch.keep_alive()
 
         if estimate_only:
             # it stops after the estimate and opens no run: nothing to wait for in the background
-            result = await calibrate_mod.run(reg, server.store, conn, endpoint, tier=tier,
+            result = await calibrate_mod.run(reg, boot.store, conn, endpoint, tier=tier,
                                              reset=reset, estimate_only=True,
                                              keep_going=keep_going, report=report)
         else:
@@ -355,7 +356,7 @@ async def calibrate(
 
             async def drive() -> None:
                 try:
-                    result = await calibrate_mod.run(reg, server.store, conn, endpoint,
+                    result = await calibrate_mod.run(reg, boot.store, conn, endpoint,
                                                      tier=tier, reset=reset,
                                                      estimate_only=estimate_only,
                                                      keep_going=keep_going, report=report,

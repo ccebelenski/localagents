@@ -16,6 +16,8 @@ import pytest
 from localagents import jobs
 from localagents import shim as shim_mod
 from localagents.harnesses import claude_code
+from localagents.hub import boot
+from localagents import launch
 
 ROOT = Path(__file__).resolve().parent.parent
 SRC = ROOT / "src" / "localagents"
@@ -284,7 +286,7 @@ def test_every_never_raise_line_goes_through_the_one_log_safe(monkeypatch):
         # gone while queued now, and hub.turn_over nets it — one extra [queue] line this
         # test's exact heard== would not expect. run_job's begin marks running before the
         # long haul (7.9b), so the stub does that and the heard stays the one line.
-        job = server.store.get(grant["job"]["id"])
+        job = boot.store.get(grant["job"]["id"])
         job.status = "running"
         job.changed()
 
@@ -295,11 +297,11 @@ def test_every_never_raise_line_goes_through_the_one_log_safe(monkeypatch):
         raise sqlite3.OperationalError("database is locked")
 
     monkeypatch.setattr(Registry, "probe", probe)
-    monkeypatch.setattr(server, "_reg", lambda: reg)
-    monkeypatch.setattr(server, "run_job", no_run)
-    monkeypatch.setattr(server.shim, "start", no_start)
-    monkeypatch.setattr(server.shim, "port", 4242)
-    monkeypatch.setattr(server.store, "describe_server", locked)
+    monkeypatch.setattr(boot, "_reg", lambda: reg)
+    monkeypatch.setattr(launch, "run_job", no_run)
+    monkeypatch.setattr(boot.shim, "start", no_start)
+    monkeypatch.setattr(boot.shim, "port", 4242)
+    monkeypatch.setattr(boot.store, "describe_server", locked)
     heard.clear()
     asyncio.run(server.run_agent(task="t"))
     # the server's line still reaches the one Job._log_safe (the recorder hears it there)
@@ -690,10 +692,12 @@ def test_the_metrics_columns_and_the_task_cut_are_one_rule(monkeypatch):
 
 def test_the_terminal_statuses_are_one_constant():
     """Row 12: Job.done's list and server._TERMINAL_STATUSES ("Job.done's list") were two
-    tuples. One constant, and Job.done reads it for every status the schema's CHECK admits."""
+    tuples. One constant, and Job.done reads it for every status the schema's CHECK admits.
+    Story 7.10a deleted the front's copy (design review 19, "Small moves"): the first line
+    is now the one constant having stayed one, and the loop is Job.done's read of it."""
     from localagents import server
 
-    assert server._TERMINAL_STATUSES is jobs.TERMINAL_STATUSES
+    assert not hasattr(server, "_TERMINAL_STATUSES")  # jobs.TERMINAL_STATUSES is the one list
     for status in ("queued", "running", "succeeded", "failed", "cancelled", "timeout", "lost"):
         j = jobs.Job(id="x", task="t", model="m", endpoint="e", base_url="u", cwd="c", run_cwd="c",
                      isolation="none", status=status)

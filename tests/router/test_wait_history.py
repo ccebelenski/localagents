@@ -394,8 +394,8 @@ def test_named_estimate_is_on_the_entry_refreshed_at_each_wake_and_read_by_anoth
     try:
         assert other is not conn
         assert dispatch.waiting_estimate(other, job.id) == pytest.approx(20 * MIN, abs=1.0)
-        assert server.store is not store
-        extras = hub_core._routing_extras(server.store.conn, job.id, "queued")
+        assert boot.store is not store
+        extras = hub_core._routing_extras(boot.store.conn, job.id, "queued")
         assert extras["queue"]["position"] == 1
         assert extras["queue"]["expected_wait_s"] == pytest.approx(20 * MIN, abs=1.0)
         assert extras["ticket"] is None   # a named job: no ticket, the entry carries the wait
@@ -411,7 +411,7 @@ def test_named_estimate_is_on_the_entry_refreshed_at_each_wake_and_read_by_anoth
         occupant.changed()
         assert asyncio.run(dispatch._wake(store, conn, job, reg, None)) is False
         assert dispatch.waiting_estimate(other, job.id) == pytest.approx(5 * MIN, abs=1.0)
-        assert hub_core._routing_extras(server.store.conn, job.id, "queued")["queue"]["expected_wait_s"] == pytest.approx(
+        assert hub_core._routing_extras(boot.store.conn, job.id, "queued")["queue"]["expected_wait_s"] == pytest.approx(
             5 * MIN, abs=1.0)
 
         # the session ends: the next wake admits, the entry's estimate is gone
@@ -423,7 +423,7 @@ def test_named_estimate_is_on_the_entry_refreshed_at_each_wake_and_read_by_anoth
         assert row["admitted"] is not None and row["est_wait_s"] is None
         assert dispatch.waiting_estimate(other, job.id) is None
         assert job._queue_estimate is None
-        assert hub_core._routing_extras(server.store.conn, job.id, "running")["queue"] is None
+        assert hub_core._routing_extras(boot.store.conn, job.id, "running")["queue"] is None
     finally:
         other.close()
 
@@ -468,6 +468,7 @@ def test_an_unestimated_entry_reads_the_tickets_enqueue_wait(store):
 from localagents.router import definitions  # noqa: E402
 from localagents.router import select as select_mod  # noqa: E402
 from localagents.router.select import FALLBACK_BAND, brief_band  # noqa: E402
+from localagents.hub import boot
 
 CELLS = {"software_dev": 4, "tool_use": 4, "computer_use": 4, "complexity": 4, "judgement": 4,
          "completeness": 4, "adherence": 4}
@@ -591,7 +592,7 @@ def test_routed_estimate_is_on_the_entry_at_enqueue_and_matches_the_ticket(store
     other = db.open_db(db.db_path())
     try:
         assert router_queue.estimate_of(other, job.id) == routed.ticket["est_wait_s"]
-        assert hub_core._routing_extras(server.store.conn, job.id, "queued")["queue"]["expected_wait_s"] == (
+        assert hub_core._routing_extras(boot.store.conn, job.id, "queued")["queue"]["expected_wait_s"] == (
             routed.ticket["est_wait_s"])
     finally:
         other.close()

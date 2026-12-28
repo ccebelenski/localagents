@@ -33,7 +33,8 @@ from pathlib import Path
 import httpx
 import yaml
 
-from localagents import db, server
+from localagents import db, launch
+from localagents.hub import boot
 from localagents.jobs import state_dir
 from localagents.registry import Registry, backend_kind
 from localagents.router import capacity, scorecard
@@ -455,7 +456,7 @@ async def run_probe_job(reg, store, conn, ep, served_id, probe: Probe, run_dir, 
         # measures a refusal instead of a dispatch
         allowed_tools = list(reg.defaults.allowed_tools) + [STUB_SERVER_NAME]
     try:
-        job = await server.start_job(
+        job_id = await launch.start_job(
             task=probe.brief_text(),
             model=served_id,
             endpoint=ep.name,
@@ -480,17 +481,18 @@ async def run_probe_job(reg, store, conn, ep, served_id, probe: Probe, run_dir, 
             # defaults.harness says
             harness="claude-code",
         )
-    except server.JobRefused as e:
+    except launch.JobRefused as e:
         return ProbeOutcome("skipped", 0.0, str(e.reply.get("error") or e), None)
 
     # §7 "Accepted" (the clock), fold 2: both clocks start at admission — the run_agent
-    # blocking wait's own mechanism (`_wait_admitted` then `store.wait`). A probe job queued
+    # blocking wait's own mechanism (7.10a: the hub's `wait_admitted` act, then
+    # `store.wait`). A probe job queued
     # behind a session must not spend its timeout in the queue: the result wait begins when
     # the job is admitted (and a job that settled without ever admitting falls straight
     # through to the skip check below with its settle's words).
-    await server._wait_admitted(job, None)
+    await boot.local().wait_admitted(job_id)
     max_running = 0
-    wait_task = asyncio.create_task(store.wait(job.id, timeout_s + 60))
+    wait_task = asyncio.create_task(store.wait(job_id, timeout_s + 60))
     while True:
         try:
             live = await reg.probe(ep)
@@ -985,11 +987,11 @@ def _recompute(conn, endpoint: str, set_path=None) -> None:
 
 async def _go(reg, conn, args):
     """Start the in-process store and shim the way ``server.main`` does, then run."""
-    await server.shim.start()
-    server.store.describe_server(config=str(reg.path) if reg.path else None,
-                                 transport="calibrate")
-    server._ensure_sampler()
-    return await run(reg, server.store, conn, args.endpoint, tier=args.tier, reset=args.reset,
+    await boot.shim.start()
+    boot.store.describe_server(config=str(reg.path) if reg.path else None,
+                               transport="calibrate")
+    launch.keep_alive()
+    return await run(reg, boot.store, conn, args.endpoint, tier=args.tier, reset=args.reset,
                      estimate_only=args.estimate, keep_going=args.keep_going,
                      set_path=args.set_path)
 

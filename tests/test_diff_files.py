@@ -18,6 +18,7 @@ from localagents import derive
 from localagents.jobs import JobStore
 from localagents.runner import finish_worktree, make_worktree
 from localagents.harnesses import claude_code
+from localagents.hub import boot
 
 # long enough that `git diff --stat` cuts it to ".../...": the diffstat alone does not name it
 LONG = "deeply/nested/directory/structure/for/the/review/REVIEW-of-the-long-story-name.md"
@@ -289,7 +290,7 @@ def test_run_job_hands_back_the_list_through_every_reader(repo, monkeypatch):
     ep = Endpoint(name="e", base_url="http://e:8080", backend="llama.cpp")
     res = Resolution(ep, "served-model")
     store = JobStore()
-    monkeypatch.setattr(server, "store", store)
+    monkeypatch.setattr(boot, "store", store)
     j = store.new(task="t", model="served-model", endpoint="e", base_url="http://e:8080", cwd=str(repo),
                   run_cwd=str(repo), isolation="worktree", backend="llama.cpp", host="e")
 

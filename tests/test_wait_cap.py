@@ -22,6 +22,8 @@ from localagents.hub import run as hub_run  # the probes are the hub's since 7.9
 from localagents.hub import waits  # story 7.4b: the foreign wait moved behind the hub
 from localagents.registry import Defaults, Endpoint, Registry
 from localagents.harnesses import claude_code
+from localagents.hub import boot
+from localagents import launch
 
 SERVING = {"e": ["served-model"]}
 TEARDOWN_S = 0.5  # the fake SDK's close after a cancel: the CLI's graceful exit
@@ -44,9 +46,9 @@ def live(monkeypatch, tmp_path):
         return None
 
     monkeypatch.setattr(Registry, "probe", probe)
-    monkeypatch.setattr(server, "_reg", lambda: r)
-    monkeypatch.setattr(server, "run_job", runner.run_job)
-    monkeypatch.setattr(server.shim, "start", no_start)
+    monkeypatch.setattr(boot, "_reg", lambda: r)
+    monkeypatch.setattr(launch, "run_job", runner.run_job)
+    monkeypatch.setattr(boot.shim, "start", no_start)
     monkeypatch.setattr(hub_run, "fetch_metrics", no_metrics)
     return r
 
@@ -131,7 +133,7 @@ def test_a_cancelled_job_at_the_cap_comes_back_cancelled(live, monkeypatch):
         waiter = asyncio.create_task(
             server.run_agent(task="t", model="served-model", wait_s=1, timeout_s=60))
         await asyncio.sleep(0.8)
-        jid = next(iter(server.store.jobs))
+        jid = next(iter(boot.store.jobs))
         cancelled = asyncio.create_task(server.cancel_job(jid))
         return await waiter, await cancelled
 
@@ -164,7 +166,7 @@ def test_a_session_whose_result_arrived_is_held_while_the_cli_exits(live, monkey
 
 
 def _job(**session):
-    job = server.store.new(task="t", model="m", endpoint="e", base_url="http://e:8080", backend="llama.cpp",
+    job = boot.store.new(task="t", model="m", endpoint="e", base_url="http://e:8080", backend="llama.cpp",
                            host="local", cwd="/tmp", run_cwd="/tmp", isolation="none")
     job.status = "running"
     for k, v in session.items():
@@ -207,7 +209,7 @@ def test_the_backstop_returns_a_teardown_that_never_settles(monkeypatch):
 
     async def go():
         t0 = time.monotonic()
-        got = await server.store.wait(job.id, 0.1, settle=True)
+        got = await boot.store.wait(job.id, 0.1, settle=True)
         return got, time.monotonic() - t0
 
     got, took = asyncio.run(go())
@@ -222,7 +224,7 @@ def test_without_settle_the_cap_stands(monkeypatch):
 
     async def go():
         t0 = time.monotonic()
-        await server.store.wait(job.id, 0.1)
+        await boot.store.wait(job.id, 0.1)
         return time.monotonic() - t0
 
     assert asyncio.run(go()) < 0.3
@@ -242,7 +244,7 @@ def test_wait_many_all_holds_only_the_jobs_held_at_the_cap(monkeypatch):
     async def go():
         t0 = time.monotonic()
         asyncio.create_task(settle_later())
-        got = await server.store.wait_many([torn.id, live_job.id], 0.1, mode="all", settle=True)
+        got = await boot.store.wait_many([torn.id, live_job.id], 0.1, mode="all", settle=True)
         return got, time.monotonic() - t0
 
     (a, b), took = asyncio.run(go())
@@ -263,7 +265,7 @@ def test_wait_many_any_holds_for_a_torn_down_job(monkeypatch):
 
     async def go():
         asyncio.create_task(settle_later())
-        return await server.store.wait_many([torn.id, live_job.id], 0.1, mode="any", settle=True)
+        return await boot.store.wait_many([torn.id, live_job.id], 0.1, mode="any", settle=True)
 
     a, b = asyncio.run(go())
     assert a.settled and not b.settled
@@ -275,7 +277,7 @@ def test_wait_many_with_nothing_held_returns_at_the_cap(monkeypatch):
 
     async def go():
         t0 = time.monotonic()
-        await server.store.wait_many([j.id for j in jobs_], 0.1, mode="all", settle=True)
+        await boot.store.wait_many([j.id for j in jobs_], 0.1, mode="all", settle=True)
         return time.monotonic() - t0
 
     assert asyncio.run(go()) < 0.3
@@ -406,12 +408,12 @@ def _scaled_waits(monkeypatch, scale=100):
     """Every store.wait cap divided by `scale`, and the backstop with it: cancel_job's literal
     15 s becomes 0.15 s and SETTLE_BACKSTOP_S 1.2 s, so a teardown of 0.2 s stands for one of
     20 s (the SDK's worst case) without the test taking it."""
-    real = server.store.wait
+    real = boot.store.wait
 
     async def scaled(jid, timeout_s, *a, **kw):
         return await real(jid, timeout_s / scale, *a, **kw)
 
-    monkeypatch.setattr(server.store, "wait", scaled)
+    monkeypatch.setattr(boot.store, "wait", scaled)
     monkeypatch.setattr(jobs, "SETTLE_BACKSTOP_S", jobs.SETTLE_BACKSTOP_S / scale)
 
 
@@ -428,7 +430,7 @@ def test_cancel_job_waits_for_a_slow_teardown_to_settle(live, monkeypatch):
 
     out = asyncio.run(go())
     assert out["status"] == "cancelled" and "note" not in out, out.get("note")
-    assert server.store.get(out["id"]).settled
+    assert boot.store.get(out["id"]).settled
 
 
 def test_wait_jobs_reports_the_queued_line_for_a_queued_job(live, monkeypatch):
@@ -557,7 +559,7 @@ def test_a_queue_task_that_ends_without_admitting_ends_the_queue_phase():
     task that can no longer admit — the front's done callback (hub.turn_over, the line
     start_job attaches) nets the job: dropped, `server exited while queued`, settled, and the
     queue phase ends there. The row stays queued for the stale-owner rule."""
-    job = server.store.new(task="t", model="m", endpoint="e", base_url="http://e:8080", backend="llama.cpp",
+    job = boot.store.new(task="t", model="m", endpoint="e", base_url="http://e:8080", backend="llama.cpp",
                            host="local", cwd="/tmp", run_cwd="/tmp", isolation="none")
 
     async def go():
@@ -568,7 +570,7 @@ def test_a_queue_task_that_ends_without_admitting_ends_the_queue_phase():
         task = asyncio.create_task(broken_queue())
         task.add_done_callback(lambda _t, jid=job.id: server.hub.turn_over(jid))  # as start_job's does
         t0 = time.monotonic()
-        got = await server.store.wait(job.id, 5, settle=True, from_admission=True)
+        got = await boot.store.wait(job.id, 5, settle=True, from_admission=True)
         with pytest.raises(RuntimeError):
             await task
         return got, time.monotonic() - t0
@@ -577,7 +579,7 @@ def test_a_queue_task_that_ends_without_admitting_ends_the_queue_phase():
     assert (got.status, got.error) == ("dropped", "server exited while queued")
     assert got.settled
     assert 0.09 <= took < 1, took  # the net at the task's end (0.1 s), not the 5 s cap
-    row = server.store.conn.execute("SELECT status FROM jobs WHERE id = ?", (job.id,)).fetchone()
+    row = boot.store.conn.execute("SELECT status FROM jobs WHERE id = ?", (job.id,)).fetchone()
     assert row["status"] == "queued"  # the row is not this exit's to write
 
 

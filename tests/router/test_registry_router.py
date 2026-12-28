@@ -15,6 +15,7 @@ from localagents import server
 from localagents.hub import submit as hub_submit
 from localagents.registry import (Defaults, Endpoint, ModelUnavailable, Registry, backend_kind,
                                   parse_metrics)
+from localagents.hub import boot
 
 FIXTURE = Path(__file__).resolve().parents[1] / "fixtures" / "router" / "vllm_metrics_pooled.txt"
 
@@ -259,7 +260,7 @@ def test_list_models_router_entry_has_context_range_and_local_complete_skips_it(
     reg = Registry(path=None, endpoints={"auto": _router(), "real1": real1, "real2": real2},
                    defaults=Defaults(), raw={}, local={})
     monkeypatch.setattr(Registry, "probe", _fake_probe())
-    monkeypatch.setattr(server, "_reg", lambda: reg)
+    monkeypatch.setattr(boot, "_reg", lambda: reg)
 
     out = asyncio.run(server.list_models())
     auto_d = out["endpoints"]["auto"]
@@ -302,12 +303,12 @@ def test_run_agent_on_a_router_entry_is_refused_before_a_job_exists(monkeypatch)
     reg = Registry(path=None, endpoints={"auto": _router(), "real": real},
                    defaults=Defaults(), raw={}, local={})
     monkeypatch.setattr(Registry, "probe", _fake_probe())
-    monkeypatch.setattr(server, "_reg", lambda: reg)
+    monkeypatch.setattr(boot, "_reg", lambda: reg)
     _d3_unreachable(monkeypatch)
     out = asyncio.run(server.run_agent(task="x", model="auto"))
     assert out["error"] == "model_unavailable" and out["reason"] == "down"
     assert out["guidance"] == "name a model, or check the d3 server"
-    assert server.store.jobs == {}
+    assert boot.store.jobs == {}
 
 
 def test_run_agent_on_a_router_entry_is_refused_even_when_d3_is_down(monkeypatch):
@@ -322,7 +323,7 @@ def test_run_agent_on_a_router_entry_is_refused_even_when_d3_is_down(monkeypatch
         return {"up": False, "models": [], "error": "test: down"}
 
     monkeypatch.setattr(Registry, "probe", down)
-    monkeypatch.setattr(server, "_reg", lambda: reg)
+    monkeypatch.setattr(boot, "_reg", lambda: reg)
     _d3_unreachable(monkeypatch)
     for kwargs in ({"model": "auto"}, {"endpoint": "auto"}):  # named either way
         out = asyncio.run(server.run_agent(task="x", **kwargs))
@@ -330,7 +331,7 @@ def test_run_agent_on_a_router_entry_is_refused_even_when_d3_is_down(monkeypatch
         # serving 'auto'"; the guard still reads the config, not the router entry's probe
         assert out["error"] == "model_unavailable" and out["reason"] == "down"
         assert "d3 server" in out["message"]
-    assert server.store.jobs == {}
+    assert boot.store.jobs == {}
 
 
 def test_run_agent_with_defaults_model_naming_a_router_is_refused_even_when_d3_is_down(monkeypatch):
@@ -344,13 +345,13 @@ def test_run_agent_with_defaults_model_naming_a_router_is_refused_even_when_d3_i
         return {"up": False, "models": [], "error": "test: down"}
 
     monkeypatch.setattr(Registry, "probe", down)
-    monkeypatch.setattr(server, "_reg", lambda: reg)
+    monkeypatch.setattr(boot, "_reg", lambda: reg)
     _d3_unreachable(monkeypatch)
     out = asyncio.run(server.run_agent(task="x"))
     # router 12 (pin moved): `defaults: {model: auto}` routes like a named router entry
     assert out["error"] == "model_unavailable" and out["reason"] == "down"
     assert "d3 server" in out["message"]
-    assert server.store.jobs == {}
+    assert boot.store.jobs == {}
 
 
 def test_real_only_with_only_router_entries_names_the_cause():

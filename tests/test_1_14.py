@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 
 from localagents import db
+from localagents.hub import boot
 
 
 # --- step 1: db.build_stamp ---------------------------------------------------------------------
@@ -201,8 +202,8 @@ def test_job_status_and_list_jobs_carry_each_servers_own_stamp(monkeypatch, tmp_
     from localagents import jobs, server
 
     _stamp(monkeypatch, "0.2.0+0000new")
-    server.store = jobs.JobStore()
-    mine = _new(server.store)
+    boot.store = jobs.JobStore()
+    mine = _new(boot.store)
     _stamp(monkeypatch, "0.1.0+00stale")
     other = jobs.JobStore()
     foreign = _new(other, task="the stale server's brief")

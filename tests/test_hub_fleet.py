@@ -22,6 +22,7 @@ import yaml
 from localagents import jobs, registry, server
 from localagents.hub import core
 from localagents.registry import Registry, local_path
+from localagents.hub import boot
 
 KEY = "sk-fleet-secret-1"
 
@@ -63,7 +64,7 @@ def test_fleet_view_leaves_out_the_fronts_keys_and_list_models_adds_them_in_toda
     assert view["endpoints"]["ai1"]["up"] is True
     assert view["endpoints"]["ai1"]["base_url"] == "http://ai1:8080"
 
-    monkeypatch.setattr(server, "store", fleet_store)
+    monkeypatch.setattr(boot, "store", fleet_store)
     out = asyncio.run(server.list_models())
     assert list(out) == ["config", "server_cwd", "default_model", "endpoints", "guidance"]
     assert out["server_cwd"] == os.getcwd() and out["guidance"] == server.GUIDANCE
@@ -86,7 +87,7 @@ def test_a_failing_store_read_is_named_and_the_listing_stands(monkeypatch):
     assert "OperationalError: no such table: queue_entries" in view["facts_error"]
     assert view["endpoints"]["ai1"]["up"] is True and "sessions" not in view["endpoints"]["ai1"]
 
-    monkeypatch.setattr(server, "store", BrokenStore())
+    monkeypatch.setattr(boot, "store", BrokenStore())
     out = asyncio.run(server.list_models())
     assert list(out)[-1] == "facts_error" and out["guidance"] == server.GUIDANCE
 

@@ -24,11 +24,14 @@ from typing import Any
 
 import httpx
 
-from .. import db, derive, server
+from .. import db, derive
 from ..harnesses import tools as harness_tools
 from ..hub import grant as hub_grant
 from ..hub import report as hub_report
 from ..hub import run as hub_run
+# the beat loop's period, read where it is defined (7.10a: the loop moved to launch.py, this
+# loop is the smoke's own and only shares the interval)
+from ..hub.tick import LOAD_SAMPLE_S
 from ..jobs import JobStore
 from ..registry import Endpoint, ModelUnavailable, Registry, backend_kind, classify_connect_failure
 from ..runner import run_job
@@ -190,15 +193,16 @@ async def real_job(
         log_events=reg.defaults.log_events or os.environ.get("LOCALAGENTS_LOG_EVENTS") == "1",
         context=res.context,
     )
-    # 3.5 review F2: the heartbeat sampler lives in server.py and the smoke command never
-    # starts it, so this process's mcp_servers row sat stale for the whole (minutes-long)
-    # job — the status line called the live job's server lost-adjacent. Beat the row for the
-    # duration of run_job, at the sampler's own interval (server.LOAD_SAMPLE_S, read where it
-    # is defined, re-read each beat), and cancel the task when the job returns.
+    # 3.5 review F2: the heartbeat sampler lives in launch.py (server.py until 7.10a) and the
+    # smoke command never starts it, so this process's mcp_servers row sat stale for the whole
+    # (minutes-long) job — the status line called the live job's server lost-adjacent. Beat the
+    # row for the duration of run_job, at the sampler's own interval (hub/tick.py's
+    # LOAD_SAMPLE_S, read where it is defined, re-read each beat), and cancel the task when the
+    # job returns.
     async def _beat() -> None:
         while True:
             store.heartbeat()
-            await asyncio.sleep(server.LOAD_SAMPLE_S)
+            await asyncio.sleep(LOAD_SAMPLE_S)
 
     # the grant the session runs on (7.7c): run_job takes it as data now, and the smoke
     # bypasses the submit act — so it is built through the hub's own builders, the same two

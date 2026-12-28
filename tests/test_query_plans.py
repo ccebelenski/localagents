@@ -13,14 +13,15 @@ The findings and their dispositions:
   stays — no index serves it, and it now sorts only the window's rows, not the history.
 - E3: ``list_jobs(all=True, include_finished=False)`` walked the whole ``jobs_created_at``
   index for a predicate that only two statuses can satisfy. The fix is the predicate rewrite
-  (``status IN ('queued','running')``, the same set: server.py's ``_TERMINAL_STATUSES`` is the
-  complement within ``_V1``'s status CHECK), which lets the existing ``jobs_status_finished_at``
+  (``status IN ('queued','running')``, the same set: jobs.py's ``TERMINAL_STATUSES`` is the
+  complement within ``_V1``'s status CHECK — the front's copy of the name went in 7.10a),
+  which lets the existing ``jobs_status_finished_at``
   serve it; the audit's candidate partial index is NOT added — the plan proves SQLite prefers
   the composite index even with a provably-implying predicate."""
 
 import pytest
 
-from localagents import db, server
+from localagents import db, jobs
 from localagents.hub import core as hub_core  # (_LIST_JOBS_SQL moved to the hub, 7.4a)
 from localagents.monitor import read
 
@@ -121,10 +122,10 @@ def test_e3_live_only_branch_seeks_the_status_index(conn):
 
 def test_e3_rewritten_predicate_selects_the_same_rows(conn):
     """The rewrite is sound: the status CHECK admits exactly eight statuses (``_V1``'s seven,
-    and ``dropped`` since schema v12) and ``_TERMINAL_STATUSES`` names six of them, so
+    and ``dropped`` since schema v12) and ``jobs.TERMINAL_STATUSES`` names six of them, so
     ``status IN ('queued','running')`` and ``status NOT IN (<the six terminal>)`` select the
     same rows (a NULL status passes neither, in both forms)."""
-    assert server._TERMINAL_STATUSES == ("succeeded", "failed", "cancelled", "timeout", "lost", "dropped")
+    assert jobs.TERMINAL_STATUSES == ("succeeded", "failed", "cancelled", "timeout", "lost", "dropped")
     new = {r["id"] for r in conn.execute("SELECT id FROM jobs WHERE status IN ('queued', 'running')")}
     old = {r["id"] for r in conn.execute(
         "SELECT id FROM jobs WHERE status NOT IN ('succeeded', 'failed', 'cancelled', 'timeout', 'lost',"

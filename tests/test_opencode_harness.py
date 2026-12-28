@@ -25,6 +25,8 @@ from localagents.harnesses import opencode as oc
 from localagents.hub import observe
 from localagents.registry import Defaults, Endpoint, Registry, Resolution
 from sessions import session_for
+from localagents.hub import boot
+from localagents import launch
 
 FIX = Path(__file__).resolve().parent / "fixtures" / "opencode"
 
@@ -240,9 +242,9 @@ def live(monkeypatch, tmp_path):
         return 0
 
     monkeypatch.setattr(Registry, "probe", probe)
-    monkeypatch.setattr(server, "_reg", lambda: reg)
-    monkeypatch.setattr(server, "run_job", runner.run_job)
-    monkeypatch.setattr(server.shim, "start", no_start)
+    monkeypatch.setattr(boot, "_reg", lambda: reg)
+    monkeypatch.setattr(launch, "run_job", runner.run_job)
+    monkeypatch.setattr(boot.shim, "start", no_start)
     monkeypatch.setattr(hub_run, "fetch_metrics", nothing)
     return log
 
@@ -307,7 +309,7 @@ def test_a_cancel_ends_the_process_group(live, monkeypatch):
     async def go():
         out = await server.run_agent(task="t", model="served-model", harness="opencode", wait_s=0)
         for _ in range(100):
-            if live.exists() and server.store.get(out["id"]).session_id:
+            if live.exists() and boot.store.get(out["id"]).session_id:
                 break
             await asyncio.sleep(0.05)
         return await server.cancel_job(out["id"])
@@ -329,7 +331,7 @@ def test_a_refusal_from_the_configs_defaults_says_so(live, tmp_path, monkeypatch
     """The 6.8 review (Qwen3.8-27B, job 996fc805), NOTICED made a rule: an untranslatable value in
     models.yaml refused every OpenCode job with the same words as a caller's, no hint it was the
     config. Now the config's refusals say so; a caller's do not."""
-    reg = server._reg()
+    reg = boot._reg()
     monkeypatch.setattr(reg, "defaults", Defaults(job_retention_days=0, allowed_tools=["Read", "TodoWrite"]))
     out = asyncio.run(server.run_agent(task="t", model="served-model", harness="opencode", cwd=str(tmp_path)))
     assert out["error"] == "bad_argument" and "TodoWrite" in out["message"]

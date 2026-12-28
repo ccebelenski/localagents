@@ -14,10 +14,11 @@ import pytest
 
 from localagents import server
 from test_foreground_jobs import _reg, init, live, result, scripted  # noqa: F401 -- live is a fixture
+from localagents.hub import boot
 
 
 def _job_count():
-    return server.store.conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
+    return boot.store.conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
 
 
 def test_effort_reaches_the_session_the_shim_and_the_start_line(live, monkeypatch):
@@ -25,7 +26,7 @@ def test_effort_reaches_the_session_the_shim_and_the_start_line(live, monkeypatc
     scripted(monkeypatch, [init(), result("done")], then_hang=False, seen=seen)
     out = asyncio.run(server.run_agent(task="t", model="served-model", wait_s=5, timeout_s=5, effort="low"))
     assert out["status"] == "succeeded", out
-    job = server.store.get(out["id"])
+    job = boot.store.get(out["id"])
     assert seen[0].effort == "low"  # Claude Code's --effort
     assert job.levers == {"effort": "low"}  # what the shim writes into each relayed body
     assert "effort=low" in job.transcript_tail(0)
@@ -35,7 +36,7 @@ def test_no_effort_leaves_the_models_default(live, monkeypatch):
     seen = []
     scripted(monkeypatch, [init(), result("done")], then_hang=False, seen=seen)
     out = asyncio.run(server.run_agent(task="t", model="served-model", wait_s=5, timeout_s=5))
-    job = server.store.get(out["id"])
+    job = boot.store.get(out["id"])
     assert seen[0].effort is None and job.levers is None
     assert "effort=" not in job.transcript_tail(0)
 
@@ -54,7 +55,7 @@ def test_a_resume_keeps_the_effort_unless_the_call_passes_one(live, monkeypatch)
     outs = asyncio.run(go())
     assert [o["status"] for o in outs] == ["succeeded"] * 3, outs
     assert [o.effort for o in seen] == ["high", "high", "medium"]
-    assert [server.store.get(o["id"]).levers for o in outs] == [{"effort": e} for e in ("high", "high", "medium")]
+    assert [boot.store.get(o["id"]).levers for o in outs] == [{"effort": e} for e in ("high", "high", "medium")]
 
 
 @pytest.mark.parametrize("bad", ["max", "xhigh", "LOW", "", 3, True])

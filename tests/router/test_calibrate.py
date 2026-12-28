@@ -3,7 +3,7 @@ the manifest loader, ``localagents calibrate`` and the router's ``calibrate``/``
 tools.
 
 Nothing here runs a model or dispatches a job: ``run_probe_job`` is the module seam the run
-tests replace, the one real-seam test patches ``server.start_job`` with a fake job, and the
+tests replace, the one real-seam test patches ``launch.start_job`` to answer a fake job's id, and the
 checker proofs run the fixtures' shell commands on the stub and the reference solution."""
 
 import asyncio
@@ -25,6 +25,8 @@ from localagents import db, jobs
 from localagents.registry import Defaults, Endpoint, Registry
 from localagents.router import calibrate, capacity, scorecard
 from localagents.router import mcp as router
+from localagents.hub import boot
+from localagents import launch
 
 SET_PATH = Path(__file__).resolve().parents[1] / "fixtures" / "router" / "probeset" / "set.yaml"
 
@@ -94,6 +96,10 @@ def _fake_job(store, jid, transcript, tmp_path, *, status="succeeded",
         # this a terminal fake waits for an admission that can never come.
         job._done.set()
     store.jobs[jid] = job
+    # story 7.10a: run_probe_job waits for admission through the hub's ``wait_admitted`` act,
+    # which reads the process's store (``boot.store``, which conftest rotates per test). A
+    # fake job the faked ``start_job`` "started" is live there as a real submit left it.
+    boot.store.jobs[jid] = job
     if getattr(store, "_conn", None) is not None:
         # a calibration_results row references its job (the real job row exists in the database)
         store._conn.execute("INSERT OR REPLACE INTO jobs (id, status, created_at)"
@@ -975,13 +981,13 @@ def test_unreliable_when_foreign_load_was_seen(conn, probes, monkeypatch, tmp_pa
     job = _fake_job(_store(conn), "job-1", "", tmp_path)
 
     async def start_job(**kw):
-        return job
+        return job.id
 
     class Store:
         async def wait(self, jid, timeout_s):
             return job
 
-    monkeypatch.setattr(calibrate.server, "start_job", start_job)
+    monkeypatch.setattr(calibrate.launch, "start_job", start_job)
     outcome = asyncio.run(calibrate.run_probe_job(
         reg, Store(), conn, ep, "served", probes["alpha"], tmp_path / "run", 30.0))
     assert outcome.status == "unreliable"
@@ -997,13 +1003,13 @@ def test_unreliable_from_slots_busy_on_llamacpp(conn, probes, monkeypatch, tmp_p
     job = _fake_job(_store(conn), "job-1b", "", tmp_path)
 
     async def start_job(**kw):
-        return job
+        return job.id
 
     class Store:
         async def wait(self, jid, timeout_s):
             return job
 
-    monkeypatch.setattr(calibrate.server, "start_job", start_job)
+    monkeypatch.setattr(calibrate.launch, "start_job", start_job)
     outcome = asyncio.run(calibrate.run_probe_job(
         reg, Store(), conn, ep, "served", probes["alpha"], tmp_path / "run", 30.0))
     assert outcome.status == "unreliable" and outcome.reason == "foreign load"
@@ -1018,13 +1024,13 @@ def test_environment_failure_is_skipped_not_failed(conn, probes, monkeypatch, tm
     held = {}
 
     async def start_job(**kw):
-        return held["job"]
+        return held["job"].id
 
     class Store:
         async def wait(self, jid, timeout_s):
             return held["job"]
 
-    monkeypatch.setattr(calibrate.server, "start_job", start_job)
+    monkeypatch.setattr(calibrate.launch, "start_job", start_job)
 
     async def one(status, error=None, result=None):
         job = _fake_job(_store(conn), f"env-{status}", "", tmp_path, status=status)
@@ -1046,8 +1052,8 @@ def test_environment_failure_is_skipped_not_failed(conn, probes, monkeypatch, tm
 def test_calibrate_wait_counts_from_admission(conn, probes, monkeypatch, tmp_path):
     """§7 "Accepted" (the clock): both clocks start at admission. A probe job queued behind
     another session must not spend its timeout waiting in the queue: the wait begins when the
-    job is admitted (run_agent's mechanism, server._wait_admitted then store.wait), not at
-    enqueue. And a probe job dropped before it was admitted (the reference row went down)
+    job is admitted (run_agent's mechanism, the hub's wait_admitted act then store.wait), not
+    at enqueue. And a probe job dropped before it was admitted (the reference row went down)
     measured nothing: skipped with the drop's own reason, like cancelled and lost."""
     ep = _endpoint()
     reg = FakeRegistry({"ep": ep}, probe={"up": True, "models": ["served"]})
@@ -1057,7 +1063,7 @@ def test_calibrate_wait_counts_from_admission(conn, probes, monkeypatch, tmp_pat
     async def one(job, settle):
         keep: list = []  # story 7.7b: Job._task is gone; the queue phase now waits on the
         # admission and settle events alone, so this task only needs a strong reference of its
-        # own to stay alive (the front's table is server._tasks, not this fake's concern)
+        # own to stay alive (the front's table is launch._tasks, not this fake's concern)
 
         async def background():
             await asyncio.sleep(0.05)   # a session ahead of it in the queue
@@ -1068,7 +1074,7 @@ def test_calibrate_wait_counts_from_admission(conn, probes, monkeypatch, tmp_pat
         async def start_job(**kw):
             # the job's queue task, as start_job's _queue_then_run: it is what admits the job
             keep.append(asyncio.create_task(background()))
-            return job
+            return job.id
 
         class Store:
             async def wait(self, jid, timeout_s):
@@ -1076,7 +1082,7 @@ def test_calibrate_wait_counts_from_admission(conn, probes, monkeypatch, tmp_pat
                 await job._done.wait()
                 return job
 
-        monkeypatch.setattr(calibrate.server, "start_job", start_job)
+        monkeypatch.setattr(calibrate.launch, "start_job", start_job)
         return await calibrate.run_probe_job(
             reg, Store(), conn, ep, "served", probes["facts"], tmp_path / "run", 30.0)
 
@@ -1121,14 +1127,14 @@ def test_materialize_failure_is_skipped(conn, probes, installed, monkeypatch, tm
 
     async def start_job(**kw):
         dispatched.append(kw["task"])
-        return job
+        return job.id
 
     class Store:
         async def wait(self, jid, timeout_s):
             return job
 
     monkeypatch.setattr(calibrate, "materialize", materialize)
-    monkeypatch.setattr(calibrate.server, "start_job", start_job)
+    monkeypatch.setattr(calibrate.launch, "start_job", start_job)
     run_id = asyncio.run(calibrate.run(_reg(), Store(), conn, "ep", tier="core",
                                        report=lambda line: None))
     rows = {r["probe_id"]: r for r in conn.execute(
@@ -1148,13 +1154,13 @@ def test_seconds_come_from_the_job_row(conn, probes, monkeypatch, tmp_path):
     async def start_job(**kw):
         assert kw["calibration"] is True and kw["priority"] == "background"
         assert kw["isolation"] == "none" and kw["cwd"] == str(root)
-        return job
+        return job.id
 
     class Store:
         async def wait(self, jid, timeout_s):
             return job
 
-    monkeypatch.setattr(calibrate.server, "start_job", start_job)
+    monkeypatch.setattr(calibrate.launch, "start_job", start_job)
     outcome = asyncio.run(calibrate.run_probe_job(
         reg, Store(), conn, ep, "served", probes["alpha"], tmp_path / "run", 30.0))
     assert outcome.status == "fail" and outcome.reason  # the stub tree has no answer.txt
@@ -1172,13 +1178,13 @@ def test_retried_probe_gets_a_fresh_attempt_directory(conn, probes, monkeypatch,
 
     async def start_job(**kw):
         roots.append(Path(kw["cwd"]))
-        return _fake_job(store, f"job-{len(roots)}", "", tmp_path)
+        return _fake_job(store, f"job-{len(roots)}", "", tmp_path).id
 
     class Store:
         async def wait(self, jid, timeout_s):
             return store.jobs[jid]
 
-    monkeypatch.setattr(calibrate.server, "start_job", start_job)
+    monkeypatch.setattr(calibrate.launch, "start_job", start_job)
     for _attempt in range(2):
         asyncio.run(calibrate.run_probe_job(
             reg, Store(), conn, ep, "served", probes["alpha"], tmp_path / "run", 30.0))
@@ -1208,7 +1214,7 @@ def test_stub_log_path_reaches_the_checker(conn, probes, monkeypatch, tmp_path):
 
     async def start_job(**kw):
         seen["mcp"] = kw["mcp_servers"]
-        return job
+        return job.id
 
     class Store:
         async def wait(self, jid, timeout_s):
@@ -1219,7 +1225,7 @@ def test_stub_log_path_reaches_the_checker(conn, probes, monkeypatch, tmp_path):
         probes["alpha"], needs=["stubmcp"],
         checker=f'test -n "$LOCALAGENTS_STUB_LOG" && printf "%s" "$LOCALAGENTS_STUB_LOG"'
                 f' > {printed}')
-    monkeypatch.setattr(calibrate.server, "start_job", start_job)
+    monkeypatch.setattr(calibrate.launch, "start_job", start_job)
     outcome = asyncio.run(calibrate.run_probe_job(
         reg, Store(), conn, ep, "served", probe, tmp_path / "run", 30.0))
     assert outcome.status == "pass"  # the checker sees a path set
@@ -1240,14 +1246,14 @@ def test_attempt_layout_keeps_the_stub_log_outside_the_repo(conn, probes, monkey
     async def start_job(**kw):
         seen["cwd"] = Path(kw["cwd"])
         seen["stub"] = Path(kw["mcp_servers"]["localagents"]["env"]["LOCALAGENTS_STUB_LOG"])
-        return job
+        return job.id
 
     class Store:
         async def wait(self, jid, timeout_s):
             return job
 
     probe = dataclasses.replace(probes["alpha"], needs=["stubmcp"])
-    monkeypatch.setattr(calibrate.server, "start_job", start_job)
+    monkeypatch.setattr(calibrate.launch, "start_job", start_job)
     asyncio.run(calibrate.run_probe_job(
         reg, Store(), conn, ep, "served", probe, tmp_path / "run", 30.0))
     attempt = tmp_path / "run" / "alpha" / "1"
@@ -1270,13 +1276,13 @@ def test_stubmcp_probe_allows_the_stub_server_and_pins_mcp_config(conn, probes, 
 
     async def start_job(**kw):
         seen.update(kw)
-        return job
+        return job.id
 
     class Store:
         async def wait(self, jid, timeout_s):
             return job
 
-    monkeypatch.setattr(calibrate.server, "start_job", start_job)
+    monkeypatch.setattr(calibrate.launch, "start_job", start_job)
     stub_probe = dataclasses.replace(probes["alpha"], needs=["stubmcp"])
     asyncio.run(calibrate.run_probe_job(
         reg, Store(), conn, ep, "served", stub_probe, tmp_path / "run", 30.0))
@@ -1464,12 +1470,12 @@ def test_a_calibration_job_runs_in_claude_code_whatever_the_default(conn, probes
 
     async def start_job(**kw):
         seen.update(kw)
-        return job
+        return job.id
 
     class Store:
         async def wait(self, jid, timeout_s):
             return job
 
-    monkeypatch.setattr(calibrate.server, "start_job", start_job)
+    monkeypatch.setattr(calibrate.launch, "start_job", start_job)
     asyncio.run(calibrate.run_probe_job(reg, Store(), conn, ep, "served", probes["alpha"], tmp_path / "run", 30.0))
     assert seen["harness"] == "claude-code"

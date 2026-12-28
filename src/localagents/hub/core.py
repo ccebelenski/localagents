@@ -27,7 +27,7 @@ from typing import Any, Awaitable, Callable
 
 from .. import db, derive
 from ..jobs import Job, JobStore, TERMINAL_STATUSES, oldest_first, state_dir
-from ..registry import Registry
+from ..registry import Registry, config_path
 from ..router import dispatch
 from ..router import queue as router_queue
 from . import fleet, tick, waits
@@ -208,26 +208,27 @@ class Hub:
     """The one interface between the job side and the store (Epic 7).
 
     ``store_of`` is a callable returning the current ``JobStore``: transitional, because
-    ``server.store`` is a module global that tests replace per test and the hub must not
+    ``boot.store`` is a module global that tests replace per test and the hub must not
     capture the store object at import. A later story gives the hub the store outright and the
     lambda goes.
 
     ``reg_of`` is a callable returning the current ``Registry``, transitional the same way: the
-    hub's own tick reads the config every ``LOAD_SAMPLE_S`` (story 7.5), and ``server.py``
+    hub's own tick reads the config every ``LOAD_SAMPLE_S`` (story 7.5), and ``boot``
     passes its ``_reg`` so the tests that patch that patch the tick's config too. Default
-    ``Registry.load`` — the very call ``server._reg`` is. A later story gives the hub the
+    ``Registry.load`` — the very call ``boot._reg`` is. A later story gives the hub the
     config outright.
 
-    ``shim_of`` is a callable returning the current relay (``server.shim``), transitional the
-    same way (story 7.7a): the relay object is the process's and lives in ``server.py``, and
-    ``submit`` starts it where ``start_job`` did. ``server.py`` passes ``lambda: shim`` so the
-    tests that patch that patch the relay the hub starts. There is no default — a hub without
-    it can read but not start (``submit`` names it in its error) — and a later story gives the
-    hub the relay outright.
+    ``shim_of`` is a callable returning the current relay (``boot.shim``), transitional the
+    same way (story 7.7a): the relay object is the process's and lives in ``hub/boot.py`` since
+    7.10a, and ``submit`` starts it where ``start_job`` did. ``boot`` passes ``lambda: shim`` so
+    the tests that patch that patch the relay the hub starts. There is no default — a hub
+    without it can read but not start (``submit`` names it in its error) — and a later story
+    gives the hub the relay outright.
 
     Every public method is an act (async, or plain like the session acts) and carries
-    ``data_only`` — with the one named exception ``live``, the transitional accessor (spec
-    design review, 10): not an act, no check, deliberately handing back the live object."""
+    ``data_only``: no method hands the job side a live object. The one exception there was,
+    the transitional accessor ``live``, is deleted with its last use (story 7.10a, spec design
+    review 10: the stories that drained it are done)."""
 
     def __init__(self, store_of: Callable[[], JobStore],
                  reg_of: Callable[[], Registry] | None = None,
@@ -237,11 +238,13 @@ class Hub:
         self._shim_of = shim_of
         # the session facts the hub holds (story 7.5). The store owns the row: these are the
         # hub's view of it, and they belong to the store object they were read from — tests
-        # rotate ``server.store`` per test (tests/conftest.py), and a hub must treat a
+        # rotate ``boot.store`` per test (tests/conftest.py), and a hub must treat a
         # different store as a different session, exactly as it would be a different process.
         self._session_store: JobStore | None = None
         self._session: str | None = None  # the row's id, None until open_session opened it
         self._session_swept = False  # mark_lost_jobs ran for this session (first call only)
+        # the config path was filled for this session (first open only, story 7.10a)
+        self._config_filled = False
         self._tick: asyncio.Future[None] | None = None  # the hub's own tick task, started by beat
 
     # ----- session acts (story 7.5) -----
@@ -253,14 +256,17 @@ class Hub:
         store = self._store_of()
         if store is not self._session_store:
             self._session_store, self._session, self._session_swept = store, None, False
+            self._config_filled = False  # the new store's row is a new session's first open
         return self._session
 
     @data_only
     def open_session(self, facts: dict[str, Any]) -> dict[str, Any]:
         """The session's row: open it and add the facts given (any subset of ``config``,
         ``transport``, ``client``; a later call adds or replaces facts, which is how the
-        handshake supplies ``client`` after startup). The writes go through the store's own
-        methods — ``describe_server``, ``set_client`` — never restated SQL.
+        handshake supplies ``client`` after startup). On the FIRST open a ``config`` the
+        caller did not give is filled with the registry's own path (``config_path()``, story
+        7.10a) — and no later call fills or rewrites it. The writes go through the store's
+        own methods — ``describe_server``, ``set_client`` — never restated SQL.
 
         On the FIRST call only, whatever the row's opening cost, the crashed servers' jobs get
         the lost sweep. The two startup writes fail independently exactly as ``_startup_writes``
@@ -282,6 +288,14 @@ class Hub:
             raise ValueError(f"open_session facts are config, transport, client; got {', '.join(sorted(bad))}")
         store = self._store_of()
         self.session_id  # if the store turned over, resets the state above
+        if not self._config_filled:
+            # story 7.10a (design review 19): the config path is the hub's fact — the front
+            # used to read registry.config_path() and hand it in, and now hands the transport
+            # alone. Filled on the session's FIRST open only, and marked attempted whatever
+            # the write costs (the sweep's rule below): a later call that only adds a fact
+            # never rewrites config, and a config the caller does give outranks the fill.
+            self._config_filled = True
+            cols.setdefault("config", str(config_path()))
         if cols:
             try:
                 store.describe_server(**cols)
@@ -628,6 +642,17 @@ class Hub:
             return _database_error(e)
         return {"jobs": entries}
 
+    @data_only
+    async def wait_admitted(self, job_id: str) -> dict[str, Any]:
+        """The queue phase alone (spec design review 19, "Waiting for admission", story 7.10a):
+        answers ``{"admitted": <bool>}`` when the job leaves its queue — ``True`` when it left
+        by its admission, ``False`` when it left without one (dropped, cancelled while
+        queued). No progress sink and none passed through: the tool waits report through
+        ``wait``; this act's caller (calibration, whose ``server._wait_admitted(job, None)``
+        this replaces) never had one. An unknown job raises the store's ``KeyError``, like
+        ``report``. The body is ``waits.wait_admitted``."""
+        return await waits.wait_admitted(self._store_of(), job_id)
+
     # ----- fleet and config acts (story 7.6) -----
 
     @data_only
@@ -797,13 +822,3 @@ class Hub:
         from . import run as _run
         _run.close_act(self._store_of(), job_id, ending)
 
-    def live(self, job_id: str) -> Job:
-        """THE transitional accessor (spec "Settled by the design review", 10): the hub's live
-        record — the ``Job`` object — for a job id this store holds. Not an act: no
-        ``data_only``, it hands the job side the live object, because ``run_job`` takes a
-        ``Job`` and the ``report``/``wait_turn`` acts that would replace the need are stories
-        7.8 and 7.9. Those stories remove every use and delete this method; until then it is
-        the interface's one non-data return, counted by the boundary test (``KNOWN_LIVE``,
-        which may only shrink). Raises the store's ``KeyError`` (naming the known ids) for a
-        job the store does not hold."""
-        return self._store_of().get(job_id)

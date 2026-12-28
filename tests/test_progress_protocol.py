@@ -12,10 +12,11 @@ from mcp.client.session import ClientSession
 from mcp.shared.memory import create_client_server_memory_streams
 
 from localagents import jobs, server
+from localagents.hub import boot
 
 
 def _job():
-    return server.store.new(
+    return boot.store.new(
         task="t", model="m", endpoint="e", base_url="http://e:8080", backend="llama.cpp", host="local",
         cwd="/tmp", run_cwd="/tmp", isolation="none",
     )

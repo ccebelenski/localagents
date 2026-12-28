@@ -18,6 +18,8 @@ from localagents.registry import Defaults, Endpoint, Registry
 from localagents.harnesses import claude_code
 from localagents.hub import run as hub_run
 from sessions import acts_for, grant_for, hub_facts, session_for
+from localagents.hub import boot
+from localagents import launch
 
 SERVING = {"first": ["default-model"], "second": ["big-model"]}
 
@@ -34,8 +36,8 @@ def reg(monkeypatch, tmp_path):
         return 0
 
     monkeypatch.setattr(Registry, "probe", probe)
-    monkeypatch.setattr(server, "_reg", lambda: r)
-    monkeypatch.setattr(server.shim, "start", no_start)
+    monkeypatch.setattr(boot, "_reg", lambda: r)
+    monkeypatch.setattr(boot.shim, "start", no_start)
     return r
 
 
@@ -47,29 +49,32 @@ def test_start_job_marks_calibration(reg, monkeypatch):
     async def record_run(grant, acts):  # 7.9b: the grant first, then the acts; no record
         started.append(grant["job"]["id"])
 
-    monkeypatch.setattr(server, "run_job", record_run)
+    monkeypatch.setattr(launch, "run_job", record_run)
 
     async def go():
-        job = await server.start_job("probe", calibration=True, priority="background")
+        job_id = await launch.start_job("probe", calibration=True, priority="background")
         await asyncio.sleep(0)  # let the task start
-        return job
+        return job_id
 
-    job = asyncio.run(go())
-    row = server.store.conn.execute(
-        "SELECT calibration, priority FROM jobs WHERE id = ?", (job.id,)).fetchone()
+    # 7.10a: start_job answers the id; the record with the caller's flags is read back from the
+    # store the hub built it on, which is what a caller of the front can do now
+    job_id = asyncio.run(go())
+    job = boot.store.get(job_id)
+    row = boot.store.conn.execute(
+        "SELECT calibration, priority FROM jobs WHERE id = ?", (job_id,)).fetchone()
     assert row["calibration"] == 1 and row["priority"] == "background"
     assert job.calibration is True and job.priority == "background"
-    assert started == [job.id]
+    assert started == [job_id]
 
 
 def test_start_job_rejects_bad_priority_and_admit(reg):
     """The two admission inputs are validated before anything is resolved or recorded: a
     typo is bad_argument, the same refusal shape every other tool argument gets."""
     for kwargs in ({"priority": "later"}, {"admit": "later"}):
-        with pytest.raises(server.JobRefused) as exc:
-            asyncio.run(server.start_job("t", **kwargs))
+        with pytest.raises(launch.JobRefused) as exc:
+            asyncio.run(launch.start_job("t", **kwargs))
         assert exc.value.reply["error"] == "bad_argument"
-    assert server.store.jobs == {}
+    assert boot.store.jobs == {}
 
 
 def test_run_agent_still_returns_refusals_as_dicts(monkeypatch):
@@ -78,7 +83,7 @@ def test_run_agent_still_returns_refusals_as_dicts(monkeypatch):
     real = Endpoint(name="real", base_url="http://127.0.0.1:8080", backend="vllm")
     auto = Endpoint(name="auto", base_url="", backend="router", decision_url="http://127.0.0.1:8766")
     r = Registry(path=None, endpoints={"auto": auto, "real": real}, defaults=Defaults(), raw={}, local={})
-    monkeypatch.setattr(server, "_reg", lambda: r)
+    monkeypatch.setattr(boot, "_reg", lambda: r)
 
     def refuse(request):  # never a real d3 server (the operator's box may run one on 8766)
         raise httpx.ConnectError("connection refused", request=request)
@@ -88,7 +93,7 @@ def test_run_agent_still_returns_refusals_as_dicts(monkeypatch):
     out = asyncio.run(server.run_agent(task="x", model="auto"))
     # router 12 (pin moved): routing is built; d3 unreachable is model_unavailable, a dict
     assert out["error"] == "model_unavailable" and "d3 server" in out["message"]
-    assert server.store.jobs == {}
+    assert boot.store.jobs == {}
 
 
 def test_pass_throughs_reach_the_options(reg, monkeypatch):
@@ -100,11 +105,11 @@ def test_pass_throughs_reach_the_options(reg, monkeypatch):
     async def record_run(grant, acts):  # 7.9b: (grant, acts), nothing else
         seen.update(grant["policy"])
 
-    monkeypatch.setattr(server, "run_job", record_run)
+    monkeypatch.setattr(launch, "run_job", record_run)
     mcp = {"tools": {"type": "stdio", "command": "tools"}}
 
     async def go():
-        await server.start_job("t", mcp_servers=mcp, thinking=True, effort="high")
+        await launch.start_job("t", mcp_servers=mcp, thinking=True, effort="high")
         await asyncio.sleep(0)
 
     asyncio.run(go())
@@ -142,9 +147,9 @@ def test_strict_mcp_and_setting_sources_reach_the_options(reg, monkeypatch):
     monkeypatch.setattr(claude_code, "ClaudeAgentOptions", fake_options)
 
     async def go(**kw):
-        job = await server.start_job("t", **kw)
-        await job._done.wait()
-        return job
+        job_id = await launch.start_job("t", **kw)  # 7.10a: the id, and the record from the store
+        await boot.store.get(job_id)._done.wait()
+        return job_id
 
     asyncio.run(go(strict_mcp_config=True, setting_sources=[]))
     assert captured["strict_mcp_config"] is True

@@ -1,7 +1,7 @@
 """Story 7.7b, the front: run_agent, cancel_job, the task table and the turn, end to end.
 
 The ``reg`` fixture is ``tests/test_server.py``'s: one endpoint whose probe reports no slots
-(one session), a stub relay, and ``server.run_job`` replaced per test — a recorder where a
+(one session), a stub relay, and ``launch.run_job`` replaced per test — a recorder where a
 session is not needed, a session-like stub (running, then working) where it is. Since 7.7b
 a stub must move its job to ``running`` before it suspends, as run_job does
 (runner.py:345-348): a task that ends while its job is still queued is now a settle
@@ -16,6 +16,8 @@ import pytest
 from localagents import server
 from localagents.registry import Defaults, Endpoint, Registry
 from localagents.router import dispatch
+from localagents.hub import boot
+from localagents import launch
 
 SERVING = {"first": ["default-model"]}
 
@@ -36,9 +38,9 @@ def reg(monkeypatch, tmp_path):
         return 0
 
     monkeypatch.setattr(Registry, "probe", probe)
-    monkeypatch.setattr(server, "_reg", lambda: r)
-    monkeypatch.setattr(server, "run_job", no_run)
-    monkeypatch.setattr(server.shim, "start", no_start)
+    monkeypatch.setattr(boot, "_reg", lambda: r)
+    monkeypatch.setattr(launch, "run_job", no_run)
+    monkeypatch.setattr(boot.shim, "start", no_start)
     return r
 
 
@@ -47,7 +49,7 @@ def session_like(seen=None):
     ``running`` before the first suspension (7.9b), then working until the loop closes it.
     ``seen`` records entries."""
     async def run(grant, acts):
-        job = server.store.get(grant["job"]["id"])
+        job = boot.store.get(grant["job"]["id"])
         job.status, job.started_at = "running", time.time()
         job.changed()
         if seen is not None:
@@ -75,16 +77,16 @@ def test_cancel_right_after_run_agent_drops_the_admitted_job_before_its_first_st
     async def record_run(grant, acts):  # 7.9b: the grant first, then the acts
         started.append(grant["job"]["id"])
 
-    monkeypatch.setattr(server, "run_job", record_run)
+    monkeypatch.setattr(launch, "run_job", record_run)
 
     async def go():
         out = await server.run_agent(task="t", model="default-model", cwd=str(tmp_path))
-        job = server.store.get(out["id"])
+        job = boot.store.get(out["id"])
         reply = await server.cancel_job(job.id)  # same coroutine: the task never had a step
         second = await server.run_agent(task="second", model="default-model", cwd=str(tmp_path))
-        second_entry = server.store.conn.execute(
+        second_entry = boot.store.conn.execute(
             "SELECT admitted FROM queue_entries WHERE job_id = ?", (second["id"],)).fetchone()
-        gone = server.store.conn.execute(
+        gone = boot.store.conn.execute(
             "SELECT 1 FROM queue_entries WHERE job_id = ?", (out["id"],)).fetchone()
         return out, reply, job, started[:], gone, second_entry
 
@@ -102,17 +104,17 @@ def test_cancel_of_a_queued_job_drops_it_ends_its_task_and_leaves_the_holder(reg
     """The second job on the one-session endpoint: dropped, `cancelled while queued`, its
     task ends at the wake cancel gives it, and the holder — running its session — is
     untouched: not cancelled, not settled, still holding the row's session."""
-    monkeypatch.setattr(server, "run_job", session_like())
+    monkeypatch.setattr(launch, "run_job", session_like())
 
     async def go():
         first = await server.run_agent(task="a", model="default-model", cwd=str(tmp_path))
         queued = await server.run_agent(task="b", model="default-model", cwd=str(tmp_path))
-        qjob = server.store.get(queued["id"])
-        qtask = server._tasks[queued["id"]]
+        qjob = boot.store.get(queued["id"])
+        qtask = launch._tasks[queued["id"]]
         assert await until(lambda: qjob._turn == "waiting")  # inside the wait_turn loop
         reply = await server.cancel_job(queued["id"])
         await asyncio.wait_for(qtask, 2)  # its task ends (the loop leaves on the settle)
-        h = server.store.get(first["id"])
+        h = boot.store.get(first["id"])
         return reply, qjob, h
 
     reply, qjob, holder = asyncio.run(go())
@@ -129,7 +131,7 @@ def test_cancel_of_a_running_job_reaches_its_task_and_returns_the_settled_record
     saw_cancel = []
 
     async def session_that_feels_the_cancel(grant, acts):
-        job = server.store.get(grant["job"]["id"])
+        job = boot.store.get(grant["job"]["id"])
         job.status, job.started_at = "running", time.time()
         job.changed()
         try:
@@ -140,11 +142,11 @@ def test_cancel_of_a_running_job_reaches_its_task_and_returns_the_settled_record
             job._done.set()
             job.changed()
 
-    monkeypatch.setattr(server, "run_job", session_that_feels_the_cancel)
+    monkeypatch.setattr(launch, "run_job", session_that_feels_the_cancel)
 
     async def go():
         out = await server.run_agent(task="a", model="default-model", cwd=str(tmp_path))
-        job = server.store.get(out["id"])
+        job = boot.store.get(out["id"])
         assert await until(lambda: job.status == "running")
         reply = await server.cancel_job(job.id)
         return reply, job
@@ -162,7 +164,7 @@ def test_cancel_while_the_finally_is_running_leaves_the_task_alone(reg, tmp_path
     and returns the finished record."""
 
     async def session_with_slow_finally(grant, acts, hold=None):
-        job = server.store.get(grant["job"]["id"])
+        job = boot.store.get(grant["job"]["id"])
         job.status, job.started_at = "running", time.time()
         job.changed()
         await asyncio.sleep(0.05)  # the session itself
@@ -179,12 +181,12 @@ def test_cancel_while_the_finally_is_running_leaves_the_task_alone(reg, tmp_path
     def stub(grant, acts):
         return session_with_slow_finally(grant, acts, hold=hold.setdefault("rel", asyncio.Event()))
 
-    monkeypatch.setattr(server, "run_job", stub)
+    monkeypatch.setattr(launch, "run_job", stub)
 
     async def go():
         out = await server.run_agent(task="a", model="default-model", cwd=str(tmp_path))
-        job = server.store.get(out["id"])
-        task = server._tasks[job.id]
+        job = boot.store.get(out["id"])
+        task = launch._tasks[job.id]
         assert await until(lambda: job.done and not job.settled)  # the finally is working
         c = asyncio.create_task(server.cancel_job(job.id))
         await asyncio.sleep(0.15)  # cancel_job has answered and is in the settle hold
@@ -205,25 +207,25 @@ def test_a_task_cancelled_before_its_first_step_nets_its_job_and_wakes_the_queue
     cancel_job before its first step settles its job in memory as `server exited while
     queued` (where the job used to stay `queued` with a dead task, its row left for the
     stale-owner rule) — and the queue wakes for it, where nothing used to wake."""
-    monkeypatch.setattr(server, "run_job", session_like())
+    monkeypatch.setattr(launch, "run_job", session_like())
 
     async def go():
         await server.run_agent(task="h", model="default-model", cwd=str(tmp_path))  # holds the session
         jobb = await server.run_agent(task="b", model="default-model", cwd=str(tmp_path))
-        b = server.store.get(jobb["id"])
+        b = boot.store.get(jobb["id"])
         assert await until(lambda: b._turn == "waiting")  # job b is inside its wait_turn loop
         wakers = list(dispatch._WAKERS)  # that loop's wake events (its own among them)
         assert wakers and not any(e.is_set() for e in wakers)
         jobc = await server.run_agent(task="c", model="default-model", cwd=str(tmp_path))
-        server._tasks[jobc["id"]].cancel()  # before its first step, by anything but cancel_job
+        launch._tasks[jobc["id"]].cancel()  # before its first step, by anything but cancel_job
         # Two bare yields, not one and not a timer: the first pass runs the unstarted task's
         # step (the cancel lands there, which schedules the done callback), the second runs
         # turn_over before we look, and the woken loop's own step is queued after ours — a
         # timed sleep would let it clear the event before the snapshot.
         await asyncio.sleep(0)
         await asyncio.sleep(0)
-        c = server.store.get(jobc["id"])
-        row = server.store.conn.execute("SELECT status FROM jobs WHERE id = ?",
+        c = boot.store.get(jobc["id"])
+        row = boot.store.conn.execute("SELECT status FROM jobs WHERE id = ?",
                                         (jobc["id"],)).fetchone()
         woke = any(e.is_set() for e in wakers)
         return c, row, woke
@@ -238,10 +240,10 @@ def test_a_task_cancelled_before_its_first_step_nets_its_job_and_wakes_the_queue
 def test_cancel_job_of_unknown_and_another_servers_job_answer_as_before(reg, tmp_path):
     async def go():
         unknown = await server.cancel_job("no-such-id")
-        prev = server.store.new(task="t", model="default-model", endpoint="first",
+        prev = boot.store.new(task="t", model="default-model", endpoint="first",
                                 base_url="http://first:8080", backend="llama.cpp", host="local",
                                 cwd=str(tmp_path), run_cwd=str(tmp_path), isolation="none")
-        del server.store.jobs[prev.id]  # the row is all another server's job leaves here
+        del boot.store.jobs[prev.id]  # the row is all another server's job leaves here
         foreign = await server.cancel_job(prev.id)
         return unknown, foreign
 
@@ -255,7 +257,7 @@ def test_a_cancel_interrupts_the_wake_its_job_is_in_the_middle_of(reg, tmp_path,
     cancel that lands there used to cancel the task, so the wake went no further. It must
     still stop there: a wake that ran on after the drop could admit or divert a dropped job
     and hand the front a session for it."""
-    monkeypatch.setattr(server, "run_job", session_like())
+    monkeypatch.setattr(launch, "run_job", session_like())
     in_wake, release, admits = asyncio.Event(), asyncio.Event(), []
     real_admit = dispatch.try_admit_now
 
@@ -270,7 +272,7 @@ def test_a_cancel_interrupts_the_wake_its_job_is_in_the_middle_of(reg, tmp_path,
     async def go():
         await server.run_agent(task="a", model="default-model", cwd=str(tmp_path))
         queued = await server.run_agent(task="b", model="default-model", cwd=str(tmp_path))
-        qjob, qtask = server.store.get(queued["id"]), server._tasks[queued["id"]]
+        qjob, qtask = boot.store.get(queued["id"]), launch._tasks[queued["id"]]
         assert await until(lambda: qjob._turn == "waiting")
         monkeypatch.setattr(dispatch, "stall_scan", held_scan)
         monkeypatch.setattr(dispatch, "try_admit_now", counted)

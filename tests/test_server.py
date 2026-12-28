@@ -12,6 +12,8 @@ from localagents.harnesses import claude_code
 from localagents.hub import submit as hub_submit  # 7.7c: the relay port's record lives here now
 from localagents.hub import tick as hub_tick, waits  # story 7.4b: the wait machinery moved
 from sessions import session_for
+from localagents.hub import boot
+from localagents import launch
 # behind the hub; story 7.5: one tick of the sampler's work did too (t/PINS-7.5.md)
 
 SERVING = {"first": ["default-model"], "second": ["big-model"]}
@@ -33,14 +35,14 @@ def reg(monkeypatch, tmp_path):
         return 0
 
     monkeypatch.setattr(Registry, "probe", probe)
-    monkeypatch.setattr(server, "_reg", lambda: r)
-    monkeypatch.setattr(server, "run_job", no_run)
-    monkeypatch.setattr(server.shim, "start", no_start)
+    monkeypatch.setattr(boot, "_reg", lambda: r)
+    monkeypatch.setattr(launch, "run_job", no_run)
+    monkeypatch.setattr(boot.shim, "start", no_start)
     return r
 
 
 def _prev_job(**kw):
-    job = server.store.new(
+    job = boot.store.new(
         task="t", model="big-model", endpoint="second", base_url="http://second:8080",
         backend="llama.cpp", host="local", cwd="/tmp", run_cwd="/tmp", isolation="none", **kw,
     )
@@ -95,7 +97,7 @@ def test_fresh_job_without_model_uses_first_live(reg):
 
 def _prev_worktree_job(tmp_path):
     root = tmp_path / "worktrees" / "proj" / "old-job"  # does not exist: removed for having no changes
-    job = server.store.new(
+    job = boot.store.new(
         task="t", model="big-model", endpoint="second", base_url="http://second:8080",
         backend="llama.cpp", host="local", cwd="/tmp", run_cwd=str(root), isolation="worktree",
         worktree={"repo": "/tmp", "path": str(root), "root": str(root), "branch": "local-agent/old-job",
@@ -223,10 +225,10 @@ def test_progress_tail_shows_the_bash_command_the_runner_recorded(reg):
     ], model="m"))
     claude_code._apply_message(session, UserMessage(content=[ToolResultBlock(tool_use_id="tu-1", content="1 failed", is_error=True)]))
     session.changed()  # 7.8b: the send after the messages — the state they assigned reaches the record the reporter reads
-    row = server.store.conn.execute("SELECT input FROM tool_calls WHERE job_id = ?", (job.id,)).fetchone()
+    row = boot.store.conn.execute("SELECT input FROM tool_calls WHERE job_id = ?", (job.id,)).fetchone()
     assert row["input"] == "uv run pytest -q"
     ctx = _Ctx()
-    asyncio.run(waits._progress_reporter(server.store, ctx.report_progress)(job))
+    asyncio.run(waits._progress_reporter(boot.store, ctx.report_progress)(job))
     # "1 turns": 3.7h — the runner counts a turn per AssistantMessage, so the line is live
     assert re.fullmatch(r"running: \d+s, 1 turns, 1 tool calls, 1 errors; Bash: uv run pytest -q", ctx.reports[-1][2])
 
@@ -341,8 +343,11 @@ def test_startup_writes_survive_a_locked_database(monkeypatch, tmp_path, capsys)
     import sqlite3
 
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    # 7.10a: open_session fills config from the registry itself, so the config this test's
+    # registry answers is the config the row must end with
+    monkeypatch.setenv("LOCALAGENTS_CONFIG", "/cfg/models.yaml")
     store = jobs.JobStore()
-    monkeypatch.setattr(server, "store", store)  # story 7.5: _startup_writes goes through the
+    monkeypatch.setattr(boot, "store", store)  # story 7.5: _startup_writes goes through the
     # hub, which reaches the store through this module's global (t/PINS-7.5.md)
     store.describe_server(config="/cfg/models.yaml", transport="stdio")  # first write lands...
 
@@ -350,7 +355,7 @@ def test_startup_writes_survive_a_locked_database(monkeypatch, tmp_path, capsys)
         raise sqlite3.OperationalError("database is locked")
 
     monkeypatch.setattr(store, "mark_lost_jobs", boom)
-    server._startup_writes(store, "/cfg/models.yaml", "stdio")  # must return normally
+    server._startup_writes(store, "stdio")  # must return normally
     assert "database is locked" in capsys.readouterr().err
     row = store.conn.execute(
         "SELECT config, transport FROM mcp_servers WHERE id = ?", (store.server_id,)
@@ -373,8 +378,8 @@ def test_startup_writes_survive_a_newer_schema_database(monkeypatch, tmp_path, c
     other.close()
 
     store = jobs.JobStore()
-    monkeypatch.setattr(server, "store", store)  # story 7.5: the hub reaches this store (t/PINS-7.5.md)
-    server._startup_writes(store, "/cfg/models.yaml", "stdio")  # must return normally
+    monkeypatch.setattr(boot, "store", store)  # story 7.5: the hub reaches this store (t/PINS-7.5.md)
+    server._startup_writes(store, "stdio")  # must return normally
     err = capsys.readouterr().err
     assert err.count("newer than this localagents knows") == 2  # describe line AND sweep line
 
@@ -385,7 +390,7 @@ def test_startup_sweep_runs_when_the_describe_write_fails(monkeypatch, tmp_path,
     import sqlite3
 
     store = jobs.JobStore()
-    monkeypatch.setattr(server, "store", store)  # story 7.5: the hub reaches this store (t/PINS-7.5.md)
+    monkeypatch.setattr(boot, "store", store)  # story 7.5: the hub reaches this store (t/PINS-7.5.md)
     swept = []
 
     def locked(**cols):
@@ -393,7 +398,7 @@ def test_startup_sweep_runs_when_the_describe_write_fails(monkeypatch, tmp_path,
 
     monkeypatch.setattr(store, "describe_server", locked)
     monkeypatch.setattr(store, "mark_lost_jobs", lambda now=None: swept.append(1) or 0)
-    server._startup_writes(store, "/cfg/models.yaml", "stdio")
+    server._startup_writes(store, "stdio")
     assert swept == [1]
     assert capsys.readouterr().err.count("database is locked") == 1
 
@@ -405,10 +410,10 @@ def test_startup_removes_the_old_status_directory(monkeypatch, tmp_path):
     old.mkdir(parents=True)
     (old / "12345.json").write_text("{}")
     store = jobs.JobStore()
-    monkeypatch.setattr(server, "store", store)  # story 7.5: the hub reaches this store (t/PINS-7.5.md)
-    server._startup_writes(store, "/cfg/models.yaml", "stdio")
+    monkeypatch.setattr(boot, "store", store)  # story 7.5: the hub reaches this store (t/PINS-7.5.md)
+    server._startup_writes(store, "stdio")
     assert not old.exists()
-    server._startup_writes(store, "/cfg/models.yaml", "stdio")  # absent: no-op, no error
+    server._startup_writes(store, "stdio")  # absent: no-op, no error
 
 
 def test_shim_port_write_failure_cannot_orphan_a_queued_job(reg, monkeypatch):
@@ -422,14 +427,14 @@ def test_shim_port_write_failure_cannot_orphan_a_queued_job(reg, monkeypatch):
     async def record_run(grant, acts):  # 7.9b: the grant first, then the acts
         started.append(grant["job"]["id"])
 
-    monkeypatch.setattr(server, "run_job", record_run)
-    monkeypatch.setattr(server.shim, "port", 4242)
-    real = server.store.describe_server
+    monkeypatch.setattr(launch, "run_job", record_run)
+    monkeypatch.setattr(boot.shim, "port", 4242)
+    real = boot.store.describe_server
 
     def locked(**cols):
         raise sqlite3.OperationalError("database is locked")
 
-    monkeypatch.setattr(server.store, "describe_server", locked)
+    monkeypatch.setattr(boot.store, "describe_server", locked)
 
     async def go():
         out = await server.run_agent(task="t")
@@ -438,13 +443,13 @@ def test_shim_port_write_failure_cannot_orphan_a_queued_job(reg, monkeypatch):
 
     out = asyncio.run(go())
     assert out["error"] is None and out["status"] == "queued"  # a job record, not a refusal
-    job = server.store.get(out["id"])
-    assert server._tasks[job.id] is not None and started == [job.id]
+    job = boot.store.get(out["id"])
+    assert launch._tasks[job.id] is not None and started == [job.id]
     assert hub_submit._shim_port_recorded is False  # not recorded: the next call tries again
-    monkeypatch.setattr(server.store, "describe_server", real)
+    monkeypatch.setattr(boot.store, "describe_server", real)
     asyncio.run(go())
     assert hub_submit._shim_port_recorded is True
-    row = server.store.conn.execute("SELECT shim_port FROM mcp_servers WHERE id = ?", (server.store.server_id,)).fetchone()
+    row = boot.store.conn.execute("SELECT shim_port FROM mcp_servers WHERE id = ?", (boot.store.server_id,)).fetchone()
     assert row["shim_port"] == 4242
 
 
@@ -469,9 +474,9 @@ def test_nothing_between_new_and_the_task_can_orphan_a_job(reg, monkeypatch, cap
     def no_disk(self, text):
         raise OSError(28, "No space left on device")
 
-    monkeypatch.setattr(server, "run_job", record_run)
-    monkeypatch.setattr(server.shim, "port", 4242)
-    monkeypatch.setattr(server.store, "describe_server", describe)
+    monkeypatch.setattr(launch, "run_job", record_run)
+    monkeypatch.setattr(boot.shim, "port", 4242)
+    monkeypatch.setattr(boot.store, "describe_server", describe)
     monkeypatch.setattr(jobs.Job, "log_text", no_disk)
 
     async def go():
@@ -481,8 +486,8 @@ def test_nothing_between_new_and_the_task_can_orphan_a_job(reg, monkeypatch, cap
 
     out = asyncio.run(go())
     assert out["status"] == "queued"
-    job = server.store.get(out["id"])
-    assert server._tasks[job.id] is not None and started == [job.id]
+    job = boot.store.get(out["id"])
+    assert launch._tasks[job.id] is not None and started == [job.id]
     assert hub_submit._shim_port_recorded is False
     assert "shim_port" in capsys.readouterr().err
 
@@ -518,7 +523,7 @@ def test_run_agent_answers_a_database_error_like_its_other_refusals(reg, monkeyp
     monkeypatch.setattr(jobs.db, "lookup_id", locked)
     out = asyncio.run(server.run_agent(task="t"))
     assert out["error"] == "database_error" and "database is locked" in out["message"]
-    assert server.store.jobs == {}
+    assert boot.store.jobs == {}
 
 
 # --- story 1.10a row 4 (review of 1.10, D1): a cancelled wait_jobs leaves nothing behind ---
@@ -559,7 +564,7 @@ def test_a_cancelled_wait_jobs_leaves_no_task_waiter_or_poll(reg, monkeypatch, t
     mine.status = "running"
     other = jobs.JobStore()
     f1, f2 = _foreign_running(other, "f1"), _foreign_running(other, "f2")
-    conn = server.store.conn
+    conn = boot.store.conn
     stmts = []
 
     async def run():
@@ -843,19 +848,19 @@ def routed(monkeypatch, tmp_path):
         return 0
 
     monkeypatch.setattr(Registry, "probe", probe)
-    monkeypatch.setattr(server, "_reg", lambda: r)
-    monkeypatch.setattr(server, "run_job", no_run)
-    monkeypatch.setattr(server.shim, "start", no_start)
+    monkeypatch.setattr(boot, "_reg", lambda: r)
+    monkeypatch.setattr(launch, "run_job", no_run)
+    monkeypatch.setattr(boot.shim, "start", no_start)
     monkeypatch.setattr(dispatch, "score", fake_score)
     monkeypatch.setattr(dispatch, "POLL_S", 0.01)
-    conn = server.store.conn
+    conn = boot.store.conn
     rows = {"first": _row_with_cells(conn, "first", "default-model", WEAK),
             "second": _row_with_cells(conn, "second", "big-model", STRONG)}
     return SimpleNamespace(reg=r, facts=facts, scored=scored, conn=conn, rows=rows)
 
 
 def _ticket_row(job_id):
-    return server.store.conn.execute("SELECT * FROM router_tickets WHERE job_id = ?", (job_id,)).fetchone()
+    return boot.store.conn.execute("SELECT * FROM router_tickets WHERE job_id = ?", (job_id,)).fetchone()
 
 
 def test_run_agent_auto_records_a_ticket_and_the_real_endpoint(routed, tmp_path):
@@ -899,8 +904,8 @@ def test_run_agent_auto_brief_unresolved_creates_no_job(routed, tmp_path):
     out = asyncio.run(server.run_agent(task="cat missing.md and follow it", model="auto",
                                        cwd=str(tmp_path)))
     assert out["error"] == "brief_unresolved"
-    assert server.store.jobs == {}
-    assert server.store.conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == 0
+    assert boot.store.jobs == {}
+    assert boot.store.conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == 0
     assert routed.scored == []
 
 
@@ -913,8 +918,8 @@ def test_run_agent_named_model_queues_when_sessions_are_full_and_force_skips(reg
         second = await server.run_agent(task="b", model="default-model", cwd=str(tmp_path))
         forced = await server.run_agent(task="c", model="default-model", cwd=str(tmp_path),
                                         admit="force")
-        entries = {r["job_id"]: r for r in server.store.conn.execute("SELECT * FROM queue_entries")}
-        return first, second, forced, entries, server._tasks[second["id"]].done()
+        entries = {r["job_id"]: r for r in boot.store.conn.execute("SELECT * FROM queue_entries")}
+        return first, second, forced, entries, launch._tasks[second["id"]].done()
 
     first, second, forced, entries, second_done = asyncio.run(go())
     assert entries[first["id"]]["admitted"] is not None and entries[first["id"]]["forced"] == 0
@@ -933,7 +938,7 @@ def test_forced_job_record_says_forced(reg, tmp_path):
         forced = await server.run_agent(task="pin", model="default-model", cwd=str(tmp_path),
                                         admit="force")
         plain = await server.run_agent(task="wait", model="default-model", cwd=str(tmp_path))
-        job = server.store.get(forced["id"])
+        job = boot.store.get(forced["id"])
         job.status, job.finished_at = "succeeded", time.time()   # over: no queue block either
         job.changed()
         return (forced, plain, await server.job_status(forced["id"]),
@@ -955,10 +960,10 @@ def test_run_agent_admit_now_returns_would_queue_and_creates_no_job(routed, tmp_
     now and (routed) the ticket, and creates no job."""
     async def go():
         held = await server.run_agent(task="a", model="big-model", cwd=str(tmp_path))
-        before = server.store.conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
+        before = boot.store.conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
         named = await server.run_agent(task="b", model="big-model", cwd=str(tmp_path), admit="now")
         auto = await server.run_agent(task="c", model="auto", cwd=str(tmp_path), admit="now")
-        after = server.store.conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
+        after = boot.store.conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
         return held, named, auto, before, after
 
     held, named, auto, before, after = asyncio.run(go())
@@ -984,7 +989,7 @@ def test_stalled_session_raises_a_notice_and_is_not_cancelled(reg, tmp_path, mon
 
     async def go():
         first = await server.run_agent(task="a", model="default-model", cwd=str(tmp_path))
-        job = server.store.get(first["id"])
+        job = boot.store.get(first["id"])
         job.status, job.started_at = "running", time.time() - dispatch.STALL_S - 60
         job.changed()
         await server.run_agent(task="b", model="default-model", cwd=str(tmp_path))  # queues: a wake runs
@@ -996,7 +1001,7 @@ def test_stalled_session_raises_a_notice_and_is_not_cancelled(reg, tmp_path, mon
     assert "[stalled] stalled: no progress for 16 min, endpoint up" in transcript
     assert transcript.count("[stalled]") == 1   # one notice per stall, not one per wake
     assert job.last_activity == "stalled: no progress for 16 min, endpoint up"
-    assert job.status == "running" and not server._tasks[job.id].cancelled()
+    assert job.status == "running" and not launch._tasks[job.id].cancelled()
 
 
 def test_stall_notice_fires_with_an_empty_queue(reg, tmp_path):
@@ -1008,20 +1013,20 @@ def test_stall_notice_fires_with_an_empty_queue(reg, tmp_path):
 
     async def go():
         first = await server.run_agent(task="a", model="default-model", cwd=str(tmp_path))
-        job = server.store.get(first["id"])
+        job = boot.store.get(first["id"])
         job.status, job.started_at = "running", time.time() - dispatch.STALL_S - 60
         job.changed()
-        assert not server.store.conn.execute(
+        assert not boot.store.conn.execute(
             "SELECT 1 FROM queue_entries WHERE admitted IS NULL").fetchone()  # nothing queued
         server.hub.beat(server.hub.session_id)            # the heartbeat moved to beat (7.5)
-        await hub_tick.tick_once(server.store, server._reg())  # and one tick of the hub's work
+        await hub_tick.tick_once(boot.store, boot._reg())  # and one tick of the hub's work
         return job
 
     job = asyncio.run(go())
     transcript = Path(job.log_dir, "transcript.txt").read_text()
     assert "[stalled] stalled: no progress for 16 min, endpoint up" in transcript
     assert transcript.count("[stalled]") == 1
-    assert job.status == "running" and not server._tasks[job.id].cancelled()
+    assert job.status == "running" and not launch._tasks[job.id].cancelled()
 
 
 def test_sampler_skips_queued_jobs(reg, tmp_path, monkeypatch):
@@ -1040,12 +1045,12 @@ def test_sampler_skips_queued_jobs(reg, tmp_path, monkeypatch):
     async def go():
         a = await server.run_agent(task="a", model="default-model", cwd=str(tmp_path))
         b = await server.run_agent(task="b", model="big-model", cwd=str(tmp_path))
-        job_a = server.store.get(a["id"])
+        job_a = boot.store.get(a["id"])
         job_a.status = "running"   # a session on `first`; `second` is free, so b admitted
         job_a.changed()
         probed.clear()             # what is left: the tick's own probes
         server.hub.beat(server.hub.session_id)            # heartbeat moved to beat (7.5)
-        await hub_tick.tick_once(server.store, server._reg())  # one tick; probe accounting same
+        await hub_tick.tick_once(boot.store, boot._reg())  # one tick; probe accounting same
         return b
 
     b = asyncio.run(go())
@@ -1063,13 +1068,13 @@ def test_sampler_writes_the_session_capacity_admission_gates_on(reg, tmp_path):
     from localagents import status
     from localagents.router import queue
 
-    job = server.store.new(task="t", model="m", endpoint="first", base_url="http://first:8080",
+    job = boot.store.new(task="t", model="m", endpoint="first", base_url="http://first:8080",
                            backend="llama.cpp", host="local", cwd="/tmp", run_cwd="/tmp", isolation="none")
-    queue.enqueue(server.store.conn, job.id, job.endpoint_id, server.store.server_id, "normal", forced=True)
+    queue.enqueue(boot.store.conn, job.id, job.endpoint_id, boot.store.server_id, "normal", forced=True)
     eid = job.endpoint_id
 
     def sample(ep, probe, served=("m",)):
-        return status.read_sample(hub_tick._load_sample(server.store, ep, probe, list(served), eid))
+        return status.read_sample(hub_tick._load_sample(boot.store, ep, probe, list(served), eid))
         # the helper moved into the hub's tick with its tick, and names the store it reads (7.5)
 
     slots = Endpoint(name="first", base_url="http://first:8080", backend="llama.cpp")
@@ -1102,16 +1107,16 @@ def test_sampler_tick_feeds_the_sessions_header(reg, tmp_path, monkeypatch):
 
     async def go():
         a = await server.run_agent(task="a", model="default-model", cwd=str(tmp_path))
-        job = server.store.get(a["id"])
+        job = boot.store.get(a["id"])
         job.status, job.started_at = "running", time.time() - 30
         job.changed()
         server.hub.beat(server.hub.session_id)            # heartbeat moved to beat (7.5)
-        await hub_tick.tick_once(server.store, server._reg())  # one tick wrote the load row
+        await hub_tick.tick_once(boot.store, boot._reg())  # one tick wrote the load row
         return job
 
     asyncio.run(go())
-    lines = status.render_lines(owner=server.store.conn.execute(
-        "SELECT owner FROM mcp_servers WHERE id = ?", (server.store.server_id,)).fetchone()[0])
+    lines = status.render_lines(owner=boot.store.conn.execute(
+        "SELECT owner FROM mcp_servers WHERE id = ?", (boot.store.server_id,)).fetchone()[0])
     assert lines[0] == "local first · 1/1 sessions", lines
 
 
@@ -1139,17 +1144,17 @@ def test_sampler_tick_survives_a_probe_it_cannot_read(reg, tmp_path, monkeypatch
 
     async def go():
         a = await server.run_agent(task="a", model="default-model", cwd=str(tmp_path))
-        job = server.store.get(a["id"])
+        job = boot.store.get(a["id"])
         job.status, job.started_at = "running", time.time() - 30
         job.changed()
         total[0] = "many"
         scans.clear()   # the admission wake's own scan
         server.hub.beat(server.hub.session_id)  # heartbeat moved to beat (7.5)
-        await hub_tick.tick_once(server.store, server._reg())  # it returns: an exception here would fail the test
+        await hub_tick.tick_once(boot.store, boot._reg())  # it returns: an exception here would fail the test
         return list(scans)
 
     assert asyncio.run(go())   # the tick reached its stall scan
-    assert server.store.conn.execute("SELECT COUNT(*) FROM endpoint_load").fetchone()[0] == 0
+    assert boot.store.conn.execute("SELECT COUNT(*) FROM endpoint_load").fetchone()[0] == 0
 
 
 def test_sampler_repairs_a_settled_job_whose_drop_write_failed(reg, tmp_path, monkeypatch):
@@ -1187,25 +1192,25 @@ def test_sampler_repairs_a_settled_job_whose_drop_write_failed(reg, tmp_path, mo
         broken["on"] = True                       # the drop's writes both fail (locked database)
         rec = await server.cancel_job(b["id"])    # the caller is told it dropped
         broken["on"] = False
-        row = server.store.conn.execute("SELECT status FROM jobs WHERE id = ?",
+        row = boot.store.conn.execute("SELECT status FROM jobs WHERE id = ?",
                                         (b["id"],)).fetchone()
-        entry = server.store.conn.execute("SELECT 1 FROM queue_entries WHERE job_id = ?",
+        entry = boot.store.conn.execute("SELECT 1 FROM queue_entries WHERE job_id = ?",
                                           (b["id"],)).fetchone()
-        job_b = server.store.get(b["id"])
+        job_b = boot.store.get(b["id"])
         # the phantom HEAD blocks everything behind it even after the slot frees (proven below)
         c = await server.run_agent(task="c", model="default-model", cwd=str(tmp_path))
         server.hub.beat(server.hub.session_id)    # heartbeat moved to beat (7.5)
-        await hub_tick.tick_once(server.store, server._reg())  # this process repairs its own settled jobs
-        row_after = server.store.conn.execute("SELECT status FROM jobs WHERE id = ?",
+        await hub_tick.tick_once(boot.store, boot._reg())  # this process repairs its own settled jobs
+        row_after = boot.store.conn.execute("SELECT status FROM jobs WHERE id = ?",
                                               (b["id"],)).fetchone()
-        entry_after = server.store.conn.execute("SELECT 1 FROM queue_entries WHERE job_id = ?",
+        entry_after = boot.store.conn.execute("SELECT 1 FROM queue_entries WHERE job_id = ?",
                                                 (b["id"],)).fetchone()
-        holder = server.store.get(first["id"])
+        holder = boot.store.get(first["id"])
         holder.status, holder.finished_at = "succeeded", time.time()
         holder.changed()                          # the slot is free
         dispatch.notify()
         await asyncio.sleep(0.3)                  # c's wake admits it now the phantom is gone
-        admitted = server.store.conn.execute("SELECT admitted FROM queue_entries WHERE job_id = ?",
+        admitted = boot.store.conn.execute("SELECT admitted FROM queue_entries WHERE job_id = ?",
                                              (c["id"],)).fetchone()["admitted"]
         return rec, row, entry, job_b, row_after, entry_after, admitted
 
@@ -1380,7 +1385,7 @@ def test_endpoint_auto_with_a_named_model_is_bad_argument(routed, tmp_path):
                                        cwd=str(tmp_path)))
     assert out["error"] == "bad_argument"
     assert "auto" in out["message"] and "default-model" in out["message"]
-    assert server.store.jobs == {}
+    assert boot.store.jobs == {}
     out = asyncio.run(server.run_agent(task="build the parser", endpoint="auto",
                                        cwd=str(tmp_path)))
     assert out.get("error") is None, out
@@ -1396,7 +1401,7 @@ def test_model_auto_with_a_forced_real_endpoint_is_bad_argument(routed, tmp_path
                                        cwd=str(tmp_path)))
     assert out["error"] == "bad_argument"
     assert "auto" in out["message"] and "second" in out["message"]
-    assert server.store.jobs == {}
+    assert boot.store.jobs == {}
     out = asyncio.run(server.run_agent(task="build the parser", model="auto", cwd=str(tmp_path)))
     assert out.get("error") is None, out
     assert out["routed_by"]["router"] == "auto"
@@ -1408,7 +1413,7 @@ def test_run_agent_bad_priority_is_a_dict_error(reg):
     assert out["error"] == "bad_argument" and "priority" in out["message"]
     out = asyncio.run(server.run_agent(task="t", admit="later"))
     assert out["error"] == "bad_argument" and "admit" in out["message"]
-    assert server.store.jobs == {}
+    assert boot.store.jobs == {}
 
 
 def test_job_status_shows_queue_position_while_queued(reg, tmp_path):
@@ -1437,12 +1442,12 @@ def test_ticket_records_position_at_enqueue(routed, tmp_path):
     async def go():
         await server.run_agent(task="hold", model="big-model", cwd=str(tmp_path))
         queued = await server.run_agent(task="build the parser", model="auto", cwd=str(tmp_path))
-        ticket = dispatch.read_ticket(server.store.conn, queued["id"])
+        ticket = dispatch.read_ticket(boot.store.conn, queued["id"])
         status = await server.job_status(queued["id"])
         # admitted at once (admit='force'): it never waited, so it has no queue position
         forced = await server.run_agent(task="forced build", model="auto", cwd=str(tmp_path),
                                         admit="force")
-        forced_ticket = dispatch.read_ticket(server.store.conn, forced["id"])
+        forced_ticket = dispatch.read_ticket(boot.store.conn, forced["id"])
         forced_status = await server.job_status(forced["id"])
         return queued, ticket, status, forced_ticket, forced_status
 
@@ -1462,7 +1467,7 @@ def test_resume_with_router_id_stays_on_its_row(routed, tmp_path):
     (no new scoring), and the ticket is copied with flags.resumed."""
     async def go():
         prev = await server.run_agent(task="build the parser", model="auto", cwd=str(tmp_path))
-        job = server.store.get(prev["id"])
+        job = boot.store.get(prev["id"])
         job.session_id, job.status = "sess-r", "succeeded"
         job._done.set()
         job.changed()
@@ -1484,12 +1489,12 @@ def test_cancel_removes_the_queue_entry(reg, tmp_path):
     async def go():
         await server.run_agent(task="a", model="default-model", cwd=str(tmp_path))
         second = await server.run_agent(task="b", model="default-model", cwd=str(tmp_path))
-        assert server.store.conn.execute("SELECT 1 FROM queue_entries WHERE job_id = ?",
+        assert boot.store.conn.execute("SELECT 1 FROM queue_entries WHERE job_id = ?",
                                          (second["id"],)).fetchone() is not None
         return second, await server.cancel_job(second["id"])
 
     second, out = asyncio.run(go())
-    assert server.store.conn.execute("SELECT 1 FROM queue_entries WHERE job_id = ?",
+    assert boot.store.conn.execute("SELECT 1 FROM queue_entries WHERE job_id = ?",
                                      (second["id"],)).fetchone() is None
     assert out["status"] == "dropped" and "note" not in out
 
@@ -1541,10 +1546,10 @@ def test_cancel_while_queued_is_dropped_with_started_at_null(reg, tmp_path):
     out = asyncio.run(go())
     assert (out["status"], out["error"], out["started_at"]) == ("dropped", "cancelled while queued", None)
     assert out["finished_at"] is not None
-    row = server.store.conn.execute("SELECT status, error, started_at FROM jobs WHERE id = ?",
+    row = boot.store.conn.execute("SELECT status, error, started_at FROM jobs WHERE id = ?",
                                     (out["id"],)).fetchone()
     assert tuple(row) == ("dropped", "cancelled while queued", None)
-    assert server.store.get(out["id"]).settled
+    assert boot.store.get(out["id"]).settled
 
 
 def test_row_down_at_admission_is_dropped_with_ticket_and_guidance(routed, tmp_path):
@@ -1556,7 +1561,7 @@ def test_row_down_at_admission_is_dropped_with_ticket_and_guidance(routed, tmp_p
         queued = await server.run_agent(task="build the parser", model="auto", cwd=str(tmp_path))
         assert queued["status"] == "queued" and queued["queue"]["position"] == 1
         routed.facts["second"] = {"up": False, "models": [], "error": "connection refused"}
-        job = server.store.get(queued["id"])
+        job = boot.store.get(queued["id"])
         await asyncio.wait_for(job._done.wait(), 5)
         return await server.job_status(queued["id"])
 
@@ -1581,12 +1586,12 @@ def test_wait_s_is_armed_at_admission_not_enqueue(reg, tmp_path, monkeypatch):
     # deliberate change), so the old do-nothing stub would end its job at the handover
     # instead of leaving it working.
     async def session_like(grant, acts):
-        job = server.store.get(grant["job"]["id"])
+        job = boot.store.get(grant["job"]["id"])
         job.status, job.started_at = "running", time.time()
         job.changed()
         await asyncio.sleep(30)
 
-    monkeypatch.setattr(server, "run_job", session_like)
+    monkeypatch.setattr(launch, "run_job", session_like)
 
     async def go():
         first = await server.run_agent(task="a", model="default-model", cwd=str(tmp_path))
@@ -1594,7 +1599,7 @@ def test_wait_s_is_armed_at_admission_not_enqueue(reg, tmp_path, monkeypatch):
                                                     cwd=str(tmp_path), wait_s=0.3, ctx=ctx))
         await asyncio.sleep(0.6)   # twice wait_s since the enqueue: still blocking
         still = not call.done()
-        holder = server.store.get(first["id"])
+        holder = boot.store.get(first["id"])
         holder.status = "succeeded"
         holder.changed()
         dispatch.notify()
@@ -1621,7 +1626,7 @@ def test_routed_by_pool_when_pool_cap_blocked(routed, tmp_path):
         await server.run_agent(task="a", model="default-model", cwd=str(tmp_path))   # holds the pool
         out = await server.run_agent(task="build the parser", model="auto", cwd=str(tmp_path))
         # read inside the loop: its close cancels the waiting task, which drops the job
-        entry = server.store.conn.execute("SELECT blocked_by FROM queue_entries WHERE job_id = ?",
+        entry = boot.store.conn.execute("SELECT blocked_by FROM queue_entries WHERE job_id = ?",
                                           (out["id"],)).fetchone()
         return out, entry
 
@@ -1639,9 +1644,9 @@ def test_summary_shows_priority_calibration_routed_by(reg, tmp_path):
     out = asyncio.run(server.run_agent(task="t", model="big-model", cwd=str(tmp_path),
                                        priority="background"))
     assert (out["priority"], out["calibration"], out["routed_by"]) == ("background", False, None)
-    job = server.store.get(out["id"])
-    row = server.store.conn.execute("SELECT * FROM jobs WHERE id = ?", (job.id,)).fetchone()
-    from_row = derive.summary_from_row(server.store.conn, row)
+    job = boot.store.get(out["id"])
+    row = boot.store.conn.execute("SELECT * FROM jobs WHERE id = ?", (job.id,)).fetchone()
+    from_row = derive.summary_from_row(boot.store.conn, row)
     for key in ("priority", "calibration", "routed_by"):
         assert job.summary()[key] == from_row[key]
     for hidden in ("mcp_server_id", "endpoint_id", "model_id", "levers", "gates"):

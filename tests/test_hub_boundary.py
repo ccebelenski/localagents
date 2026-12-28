@@ -27,7 +27,13 @@ PKG = Path(__file__).resolve().parent.parent / "src" / "localagents"
 # The job side by the spec's "The two sides": files, and every file of a directory.
 # story 7.9a: tree.py (the git reads a job's tree makes) is job-side by design review 18; it
 # imports nothing, so both sides may read it and neither owes the other a re-export.
-JOB_SIDE = ("server.py", "runner.py", "status.py", "tree.py", "harnesses", "clients")
+# story 7.10a: brief.py (the brief's pointer read) joins it the same way, by design review 19
+# ("Small moves"): standard library only and shared, both sides may read it. And launch.py (the
+# job's task, its table and the beat loop) joins it as the module the three fronts launch
+# through (design review 19, "Launching a job is one job-side module"); it reaches the hub side
+# through localagents.hub alone, like the server does.
+JOB_SIDE = ("server.py", "launch.py", "runner.py", "status.py", "tree.py", "brief.py",
+            "harnesses", "clients")
 
 # What a job-side module may not import: the store, the readers over it, the config and probes,
 # the queue and router, the monitor, the relay. ``localagents.hub`` is the way in.
@@ -53,8 +59,10 @@ KNOWN: dict[str, set[str]] = {
     # the runner left the list
     # story 7.7b: the queue handover moved behind the hub (wait_turn, cancel, turn_over), so
     # the front's import of router.dispatch went with it
-    "server.py": {"localagents.jobs", "localagents.registry",
-                  "localagents.router.decision", "localagents.shim"},
+    # story 7.10a: the brief's pointer read moved to the shared brief.py (design review 19),
+    # so the front's import of localagents.router.decision went with it; and the store, the
+    # relay and the config loader moved to hub/boot.py ("Who builds the hub"), so the front's
+    # last three forbidden imports went with them and server.py left the list whole
     "status.py": {"localagents.db", "localagents.derive", "sqlite3"},
 }
 
@@ -62,10 +70,11 @@ KNOWN: dict[str, set[str]] = {
 # design review", 10) — the job side's only door to the hub's live ``Job`` objects, which the
 # data rule otherwise keeps closed. Counted over the same files as the imports above, by the
 # same rule: delete a use and its count goes in the same commit; a new use, or a file the
-# accessor spreads to, fails. Stories 7.8 and 7.9 drain it and delete the accessor.
-KNOWN_LIVE: dict[str, int] = {
-    "server.py": 1,  # the thin start_job: the live record for the id submit just recorded
-}
+# accessor spreads to, fails. Stories 7.8 and 7.9 drained it and story 7.10a DELETED the
+# accessor (design review 19: launch.start_job answers the id, so nothing on the job side holds
+# a live record): the empty dict is the line held at zero, and a ``.live(`` anywhere on the job
+# side fails this test with no accessor left for it to reach.
+KNOWN_LIVE: dict[str, int] = {}
 
 
 def _files() -> list[Path]:
@@ -171,15 +180,10 @@ def test_every_public_act_of_the_hub_carries_the_data_only_check():
     acts = {n: v for n, v in vars(core.Hub).items()
             if not n.startswith("_") and inspect.isfunction(v)}
     assert acts, "Hub has no public coroutine acts at all: this test would pass in silence"
-    # story 7.7a (spec design review, 10): the transitional accessor is the one public method
-    # of the Hub that is not an act — it hands the job side the live Job on purpose (the data
-    # check cannot wrap that without defeating its point). Its uses are counted by
-    # test_the_live_accessor_uses_only_shrink; the exception is exactly this name.
-    transitional = {"live"}
-    naked = sorted(n for n, v in acts.items()
-                   if not getattr(v, "_hub_data_only", False) and n not in transitional)
+    # story 7.10a: the transitional accessor ``live`` is deleted (spec design review 10 closed,
+    # 19 cut it), so every public method of the Hub is an act and this check has no exception.
+    naked = sorted(n for n, v in acts.items() if not getattr(v, "_hub_data_only", False))
     assert not naked, f"these acts are not wrapped in @data_only: {naked}"
-    assert not (transitional - set(acts)), "Hub.live is gone: delete the exception in this test"
     # story 7.4b (interface rule 1): `progress` is the one non-data argument of the whole
     # interface, so the pass-through hole must stay exactly this wide: wait passes `progress`
     # and nothing else passes anything.

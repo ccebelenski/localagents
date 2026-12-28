@@ -22,6 +22,8 @@ from localagents.router import decision
 from localagents.router import definitions as defsmod
 from localagents.router import mcp as router
 from localagents.router import scorecard
+from localagents.hub import boot
+from localagents import launch
 
 
 @pytest.fixture
@@ -265,9 +267,9 @@ def _calibrate_setup(monkeypatch):
     async def no_start():
         return 0
 
-    monkeypatch.setattr(server.shim, "start", no_start)
-    monkeypatch.setattr(server, "_ensure_sampler", lambda: None)
-    monkeypatch.setattr(server.store, "describe_server", lambda **kw: None)
+    monkeypatch.setattr(boot.shim, "start", no_start)
+    monkeypatch.setattr(launch, "keep_alive", lambda: None)
+    monkeypatch.setattr(boot.store, "describe_server", lambda **kw: None)
 
 
 def _served_row(conn):

@@ -24,6 +24,8 @@ from localagents.hub import run as hub_run  # the probes are the hub's since 7.9
 from localagents.registry import Defaults, Endpoint, Registry
 from localagents.harnesses import claude_code
 from sessions import session_for
+from localagents.hub import boot
+from localagents import launch
 
 SERVING = {"e": ["served-model"]}
 
@@ -53,9 +55,9 @@ def live(monkeypatch):
         return None
 
     monkeypatch.setattr(Registry, "probe", probe)
-    monkeypatch.setattr(server, "_reg", lambda: Live.reg)
-    monkeypatch.setattr(server, "run_job", runner.run_job)
-    monkeypatch.setattr(server.shim, "start", no_start)
+    monkeypatch.setattr(boot, "_reg", lambda: Live.reg)
+    monkeypatch.setattr(launch, "run_job", runner.run_job)
+    monkeypatch.setattr(boot.shim, "start", no_start)
     monkeypatch.setattr(hub_run, "fetch_metrics", no_metrics)
     return Live
 
@@ -185,7 +187,7 @@ def _one_session(live, monkeypatch, **run_agent_kw):
     scripted(monkeypatch, [init(), result("done")], then_hang=False, seen=seen)
     out = asyncio.run(server.run_agent(task="t", model="served-model", wait_s=5, timeout_s=5, **run_agent_kw))
     assert out["status"] == "succeeded", out
-    job = server.store.get(out["id"])
+    job = boot.store.get(out["id"])
     return out, seen[0], job.transcript_tail(0)
 
 
@@ -283,9 +285,9 @@ def test_the_record_does_not_carry_the_value_in_either_summary(live, monkeypatch
     from localagents import derive
 
     out, opts, transcript = _one_session(live, monkeypatch)
-    row = server.store.conn.execute("SELECT * FROM jobs WHERE id = ?", (out["id"],)).fetchone()
+    row = boot.store.conn.execute("SELECT * FROM jobs WHERE id = ?", (out["id"],)).fetchone()
     assert "background_tasks" not in out
-    assert "background_tasks" not in derive.summary_from_row(server.store.conn, row)
+    assert "background_tasks" not in derive.summary_from_row(boot.store.conn, row)
 
 
 def test_the_config_keys_parse(tmp_path):
@@ -316,7 +318,7 @@ def test_a_bad_config_value_is_named_and_the_default_kept(tmp_path, capsys, key,
 # ---- step 3: the session's end and the record, with background tasks (Part 2 a, b, c) ----
 
 def _bare_job():
-    job = server.store.new(task="t", model="m", endpoint="e", base_url="http://e:8080", backend="llama.cpp",
+    job = boot.store.new(task="t", model="m", endpoint="e", base_url="http://e:8080", backend="llama.cpp",
                            host="local", cwd="/w", run_cwd="/w", isolation="none")
     job.status, job.started_at = "running", time.time()
     return job
@@ -469,7 +471,7 @@ def test_a_cancel_after_a_result_keeps_it(live, monkeypatch):
     async def go():
         waiter = asyncio.create_task(server.run_agent(task="t", model="served-model", wait_s=30, timeout_s=60))
         await asyncio.sleep(0.3)
-        await server.cancel_job(next(iter(server.store.jobs)))
+        await server.cancel_job(next(iter(boot.store.jobs)))
         return await waiter
 
     out = asyncio.run(go())
@@ -509,7 +511,7 @@ def test_the_session_replaces_a_hubs_last_activity_write_by_assigning_its_text_a
 
     def fake_query(prompt, options):
         async def msgs():
-            job = next(iter(server.store.jobs.values()))
+            job = next(iter(boot.store.jobs.values()))
             yield text("the same words")
             # the hub's write, between the messages (the stall scan's shape, set by hand)
             job.last_activity = "stalled: no progress for 300 s"
@@ -521,9 +523,9 @@ def test_the_session_replaces_a_hubs_last_activity_write_by_assigning_its_text_a
     monkeypatch.setattr(claude_code, "query", fake_query)
     out = asyncio.run(server.run_agent(task="t", model="served-model", wait_s=5, timeout_s=5))
     assert out["status"] == "succeeded", out
-    job = server.store.get(out["id"])
+    job = boot.store.get(out["id"])
     assert job.last_activity == "the same words"  # the re-assignment replaced the hub's write
-    row = server.store.conn.execute("SELECT last_activity FROM jobs WHERE id = ?", (out["id"],)).fetchone()
+    row = boot.store.conn.execute("SELECT last_activity FROM jobs WHERE id = ?", (out["id"],)).fetchone()
     assert row["last_activity"] == "the same words"
 
 
@@ -548,7 +550,7 @@ def test_a_stall_notice_written_over_a_held_open_line_gives_way_at_the_re_invoca
     # the harness re-invokes: the new turn's [init] is the message that means more work
     _feed(job, init())
     assert job.last_activity == "re-invoked after its result"
-    row = server.store.conn.execute("SELECT last_activity FROM jobs WHERE id = ?",
+    row = boot.store.conn.execute("SELECT last_activity FROM jobs WHERE id = ?",
                                     (job.id,)).fetchone()
     assert row["last_activity"] == "re-invoked after its result"
 
@@ -570,9 +572,9 @@ def test_job_status_and_the_row_carry_the_line(live, monkeypatch):
     async def go():
         out = await server.run_agent(task="t", model="served-model", wait_s=1, timeout_s=60)
         status = await server.job_status(out["id"])
-        row = server.store.conn.execute("SELECT * FROM jobs WHERE id = ?", (out["id"],)).fetchone()
+        row = boot.store.conn.execute("SELECT * FROM jobs WHERE id = ?", (out["id"],)).fetchone()
         await server.cancel_job(out["id"])
-        return out, status, derive.summary_from_row(server.store.conn, row)
+        return out, status, derive.summary_from_row(boot.store.conn, row)
 
     out, status, from_row = asyncio.run(go())
     want = "result reported; waiting on 1 background task: sleep 3600"
@@ -622,7 +624,7 @@ def test_the_status_line_shows_the_held_open_line(live, monkeypatch):
 
     job = _feed(_bare_job(), init(), started("b1", "sleep 3600"), result("waiting"))
     job.changed()
-    entries, _ = status.collect(conn=server.store.conn)
+    entries, _ = status.collect(conn=boot.store.conn)
     assert len(entries) == 1, entries
     lines = status.render_lines(owner=entries[0]["owner"])
     assert any("result reported; waiting on 1 background task: sleep 3600" in ln for ln in lines), lines
@@ -634,11 +636,11 @@ def test_a_held_open_session_gets_no_stall_notice(live):
     job = _feed(_bare_job(), init(), started("b1", "sleep 3600"), result("waiting"))
     job.started_at = time.time() - 3 * dispatch.STALL_S
     job.changed()
-    asyncio.run(dispatch.stall_scan(server.store, server.store.conn, live.reg, time.time()))
+    asyncio.run(dispatch.stall_scan(boot.store, boot.store.conn, live.reg, time.time()))
     assert job.last_activity == "result reported; waiting on 1 background task: sleep 3600"
     assert job._stall_seen is None
     _feed(job, notified("b1"), init())  # re-invoked: an ordinary running session again
-    asyncio.run(dispatch.stall_scan(server.store, server.store.conn, live.reg, time.time()))
+    asyncio.run(dispatch.stall_scan(boot.store, boot.store.conn, live.reg, time.time()))
     assert job.last_activity.startswith("stalled: no progress for")
 
 

@@ -18,6 +18,8 @@ from localagents.registry import Defaults, Endpoint, Registry
 from localagents.router import definitions, dispatch, queue, scorecard
 from localagents.router.capacity import Capacity, Curve, save_capacity
 from localagents.router.decision import BriefScores
+from localagents.hub import boot
+from localagents import launch
 
 STRONG = {"software_dev": 4, "tool_use": 4, "computer_use": 4, "complexity": 4, "judgement": 4,
           "completeness": 4, "adherence": 4}
@@ -68,9 +70,9 @@ def _fleet(monkeypatch, endpoints: dict[str, Endpoint], facts: dict[str, dict], 
         return 0
 
     monkeypatch.setattr(Registry, "probe", probe)
-    monkeypatch.setattr(server, "_reg", lambda: reg)
-    monkeypatch.setattr(server, "run_job", no_run)
-    monkeypatch.setattr(server.shim, "start", no_start)
+    monkeypatch.setattr(boot, "_reg", lambda: reg)
+    monkeypatch.setattr(launch, "run_job", no_run)
+    monkeypatch.setattr(boot.shim, "start", no_start)
     monkeypatch.setattr(dispatch, "score", fake_score)
     return reg
 
@@ -85,14 +87,14 @@ def _facts(served, total):
 
 
 def _running(job_id):
-    j = server.store.get(job_id)
+    j = boot.store.get(job_id)
     j.status, j.started_at = "running", time.time()
     j.changed()
     return j
 
 
 def _entry(job_id):
-    return server.store.conn.execute("SELECT * FROM queue_entries WHERE job_id = ?",
+    return boot.store.conn.execute("SELECT * FROM queue_entries WHERE job_id = ?",
                                      (job_id,)).fetchone()
 
 
@@ -100,8 +102,8 @@ async def _settle_tasks():
     """Cancel every job task this test started, inside its own loop, so loop close never
     reaches a queued job's loop (item 7's rule is tested on its own)."""
     # story 7.7b: the tasks live in the front's own table now, keyed by job id
-    tasks = [server._tasks[j.id] for j in server.store.jobs.values()
-             if j.id in server._tasks and not server._tasks[j.id].done()]
+    tasks = [launch._tasks[j.id] for j in boot.store.jobs.values()
+             if j.id in launch._tasks and not launch._tasks[j.id].done()]
     for t in tasks:
         t.cancel()
     await asyncio.gather(*tasks, return_exceptions=True)
@@ -119,8 +121,8 @@ def bottleneck(monkeypatch):
     """One two-slot llama.cpp endpoint whose stored curve is MEASURED and bottlenecks at 2
     (2 x 0.35 < 0.75): the endpoint_capacity row the throughput probe would have written."""
     reg = _fleet(monkeypatch, {"second": _ep("second")}, {"second": _facts("big-model", 2)})
-    _row(server.store.conn, "second", "big-model", STRONG)
-    conn = server.store.conn
+    _row(boot.store.conn, "second", "big-model", STRONG)
+    conn = boot.store.conn
     eid = db.lookup_id(conn, "endpoints", name="second", base_url="http://second:8080",
                        backend="llama.cpp", host="local")
     save_capacity(conn, eid, "partitioned", MEASURED_LLAMA)
@@ -176,10 +178,10 @@ def test_a_routed_job_queued_for_the_bottleneck_slot_waits(bottleneck, tmp_path)
         _running(occ["id"])
         out = await server.run_agent(task="build it", model="auto", cwd=str(tmp_path))
         entry = dict(_entry(out["id"]))
-        before = len(server.store.jobs)
+        before = len(boot.store.jobs)
         now_ = await server.run_agent(task="build it too", model="auto", cwd=str(tmp_path),
                                       admit="now")
-        after = len(server.store.jobs)
+        after = len(boot.store.jobs)
         await _settle_tasks()
         return out, entry, now_, before, after
     out, entry, now_, before, after = asyncio.run(go())
@@ -215,7 +217,7 @@ def prior_box(monkeypatch):
     """The live box: one two-slot llama.cpp endpoint with NO endpoint_capacity row, so dispatch
     reads the llama.cpp prior curve (its shape crosses at 2, but a prior point holds nothing)."""
     reg = _fleet(monkeypatch, {"second": _ep("second")}, {"second": _facts("big-model", 2)})
-    _row(server.store.conn, "second", "big-model", STRONG)
+    _row(boot.store.conn, "second", "big-model", STRONG)
     return reg
 
 
@@ -274,14 +276,14 @@ def test_the_queue_line_names_a_bottleneck_hold(bottleneck, tmp_path):
         _running(occ["id"])
         held = await server.run_agent(task="named 2nd", model="big-model", cwd=str(tmp_path))
         held_entry = dict(_entry(held["id"]))
-        held_log = server.store.get(held["id"]).transcript_tail(0)
+        held_log = boot.store.get(held["id"]).transcript_tail(0)
         # the second slot taken (forced): the endpoint is full for a background job too
         occ2 = await server.run_agent(task="occupy 2", model="big-model", cwd=str(tmp_path),
                                       admit="force")
         _running(occ2["id"])
         full = await server.run_agent(task="bg 3rd", model="big-model", cwd=str(tmp_path),
                                       priority="background")
-        full_log = server.store.get(full["id"]).transcript_tail(0)
+        full_log = boot.store.get(full["id"]).transcript_tail(0)
         await _settle_tasks()
         return held_entry, held_log, full_log
     held_entry, held_log, full_log = asyncio.run(go())
@@ -296,7 +298,7 @@ def test_the_queue_line_names_a_bottleneck_hold(bottleneck, tmp_path):
 def _occupant(reg, name, served):
     """Another of our sessions on the endpoint: a named job whose entry is admitted (forced)."""
     ep = reg.endpoints[name]
-    job = dispatch.new_job(server.store, priority="normal", forced=True, task="occupy", model=served,
+    job = dispatch.new_job(boot.store, priority="normal", forced=True, task="occupy", model=served,
                            endpoint=name, base_url=ep.url, cwd="/w", run_cwd="/w",
                            isolation="none", backend=ep.backend, host=ep.host, context=131_072)
     job.status, job.started_at = "running", time.time()
@@ -306,7 +308,7 @@ def _occupant(reg, name, served):
 
 def _routed_job(routed, priority="normal"):
     res = routed.resolution
-    job = dispatch.new_job(server.store, priority=priority, routed=routed, task="build it",
+    job = dispatch.new_job(boot.store, priority=priority, routed=routed, task="build it",
                            model=res.served_model, endpoint=res.endpoint.name,
                            base_url=res.endpoint.url, cwd="/w", run_cwd="/w", isolation="none",
                            backend=res.endpoint.backend, host=res.endpoint.host,
@@ -321,8 +323,8 @@ def two_rows(monkeypatch):
     reg = _fleet(monkeypatch, {"first": _ep("first"), "second": _ep("second")},
                  {"first": _facts("model-a", 1), "second": _facts("model-b", 1)})
     monkeypatch.setattr(dispatch, "score", _score_software_dev_4)
-    best = _row(server.store.conn, "first", "model-a", STRONG)
-    near = _row(server.store.conn, "second", "model-b", NEAR)
+    best = _row(boot.store.conn, "first", "model-a", STRONG)
+    near = _row(boot.store.conn, "second", "model-b", NEAR)
     return reg, best, near
 
 
@@ -339,7 +341,7 @@ def test_a_diverted_queued_job_returns_to_the_best_row_when_it_frees(two_rows, m
     ticket (``flags.moved_from``; ``divert_at_wake`` only for a true divert) and keeps the
     entry's original ``enqueued``."""
     reg, best, near = two_rows
-    store = server.store
+    store = boot.store
     occ = _occupant(reg, "first", "model-a")
     real = queue.try_admit
     state = {"stolen": None}
@@ -381,7 +383,7 @@ def test_a_diverted_queued_job_returns_to_the_best_row_when_it_frees(two_rows, m
     assert "divert_at_wake" not in t["flags"] and "diverted_from" not in t["flags"]
     e = _entry(job.id)
     assert e["admitted"] is not None and e["enqueued"] == enqueued
-    assert server.store.conn.execute("SELECT e.name FROM jobs j JOIN endpoints e ON e.id = j.endpoint_id"
+    assert boot.store.conn.execute("SELECT e.name FROM jobs j JOIN endpoints e ON e.id = j.endpoint_id"
                                      " WHERE j.id = ?", (job.id,)).fetchone()[0] == "first"
 
 
@@ -389,7 +391,7 @@ def test_an_admitted_entry_never_moves(two_rows):
     """RULE (D2): a job that has been admitted never moves: ``_reapply`` re-reads the entry in
     its transaction and leaves an admitted one where it is, even when the best row is free."""
     reg, best, near = two_rows
-    store = server.store
+    store = boot.store
 
     async def go():
         router = reg.endpoints["auto"]
@@ -434,12 +436,12 @@ def test_admit_now_sees_an_earlier_pool_blocked_entry(pool_box, tmp_path):
         holder = await server.run_agent(task="holds the pool", model="mB", cwd=str(tmp_path))
         x = await server.run_agent(task="waits on the pool", model="mA", cwd=str(tmp_path))
         blocked = _entry(x["id"])["blocked_by"]
-        h = server.store.get(holder["id"])
+        h = boot.store.get(holder["id"])
         h.status, h.finished_at = "succeeded", time.time()
         h.changed()   # the pool frees; X's mark stands until X's own next wake
-        before = set(server.store.jobs)
+        before = set(boot.store.jobs)
         y = await server.run_agent(task="y", model="mB", cwd=str(tmp_path), admit="now")
-        after = set(server.store.jobs)
+        after = set(boot.store.jobs)
         await _settle_tasks()
         return blocked, y, before, after
     blocked, y, before, after = asyncio.run(go())
@@ -462,7 +464,7 @@ def test_a_true_lost_race_is_dropped_with_its_cause(pool_box, tmp_path, monkeypa
     y = asyncio.run(go())
     assert y["error"] == "would_queue"
     assert "another admission took the slot between the check and the claim" in y["message"]
-    row = server.store.conn.execute("SELECT status, error, started_at FROM jobs").fetchone()
+    row = boot.store.conn.execute("SELECT status, error, started_at FROM jobs").fetchone()
     assert (row["status"], row["error"], row["started_at"]) == ("dropped", dispatch.ADMIT_NOW_LOST_RACE, None)
 
 
@@ -471,7 +473,7 @@ def test_a_true_lost_race_is_dropped_with_its_cause(pool_box, tmp_path, monkeypa
 @pytest.fixture
 def one_slot(monkeypatch):
     reg = _fleet(monkeypatch, {"second": _ep("second")}, {"second": _facts("big-model", 1)})
-    row_id = _row(server.store.conn, "second", "big-model", STRONG)
+    row_id = _row(boot.store.conn, "second", "big-model", STRONG)
     return reg, row_id
 
 
@@ -486,22 +488,22 @@ def test_a_dropped_job_takes_no_verdict(one_slot, tmp_path):
         _running(occ["id"])
         q = await server.run_agent(task="build it", model="auto", cwd=str(tmp_path))
         c = await server.cancel_job(q["id"])
-        v = await feedback.apply_verdict(server.store.conn, reg, q["id"], False,
+        v = await feedback.apply_verdict(boot.store.conn, reg, q["id"], False,
                                          {"software_dev": -1})
         await _settle_tasks()
         return c, v
     c, v = asyncio.run(go())
     assert (c["status"], c["started_at"]) == ("dropped", None)
     assert v["error"] == "no_session"
-    assert server.store.conn.execute("SELECT COUNT(*) FROM verdicts").fetchone()[0] == 0
-    assert scorecard.observations(server.store.conn, row_id) == []
+    assert boot.store.conn.execute("SELECT COUNT(*) FROM verdicts").fetchone()[0] == 0
+    assert scorecard.observations(boot.store.conn, row_id) == []
 
 
 def test_observations_ignore_a_verdict_on_a_sessionless_job(one_slot, tmp_path):
     """RULE (D3, fail-closed for rows written before the fix): ``observations`` ignores verdicts
     whose job has a null ``started_at``; a started job's verdict still reads."""
     reg, row_id = one_slot
-    conn = server.store.conn
+    conn = boot.store.conn
 
     async def go():
         a = await server.run_agent(task="build it", model="auto", cwd=str(tmp_path))
@@ -528,12 +530,12 @@ def test_a_resumed_ticket_keeps_the_decision_and_drops_the_previous_jobs_marks(m
     ``admitted``; ``priority`` and ``forced`` come from the NEW call, and ``explain`` (the
     ticket read whole) and the summary agree."""
     _fleet(monkeypatch, {"second": _ep("second")}, {"second": _facts("big-model", 4)})
-    _row(server.store.conn, "second", "big-model", STRONG)
-    conn = server.store.conn
+    _row(boot.store.conn, "second", "big-model", STRONG)
+    conn = boot.store.conn
 
     async def go():
         first = await server.run_agent(task="build", model="auto", cwd=str(tmp_path), admit="force")
-        j = server.store.get(first["id"])
+        j = boot.store.get(first["id"])
         dispatch._merge_flags(conn, j.id, stalled={"at": 1.0, "notice": "stalled"},
                               row_down={"why": "x", "guidance": "y"}, diverted_from=7,
                               divert_at_wake=True)
@@ -575,9 +577,9 @@ def test_loop_close_leaves_a_queued_row_for_the_stale_owner_rule(one_slot, tmp_p
         await asyncio.sleep(0.05)
         return b
     b = asyncio.run(go())   # asyncio.run cancels the remaining tasks at loop close
-    job = server.store.get(b["id"])
+    job = boot.store.get(b["id"])
     assert (job.status, job.error, job.settled) == ("dropped", dispatch.SERVER_EXITED_WHILE_QUEUED, True)
-    row = server.store.conn.execute("SELECT status, error, started_at FROM jobs WHERE id = ?",
+    row = boot.store.conn.execute("SELECT status, error, started_at FROM jobs WHERE id = ?",
                                     (b["id"],)).fetchone()
     assert tuple(row) == ("queued", None, None)
     assert _entry(b["id"]) is not None
@@ -593,10 +595,10 @@ def test_the_stale_sweep_marks_an_exited_servers_queued_job_lost(one_slot, tmp_p
         await asyncio.sleep(0.05)
         return b
     b = asyncio.run(go())
-    conn = server.store.conn
+    conn = boot.store.conn
     eid = _entry(b["id"])["endpoint_id"]
     with db.immediate(conn):
-        conn.execute("UPDATE mcp_servers SET stopped = ? WHERE id = ?", (time.time(), server.store.server_id))
+        conn.execute("UPDATE mcp_servers SET stopped = ? WHERE id = ?", (time.time(), boot.store.server_id))
         queue._mark_stale(conn, [eid], time.time())
     row = conn.execute("SELECT status, error FROM jobs WHERE id = ?", (b["id"],)).fetchone()
     assert tuple(row) == ("lost", queue.LOST_WHILE_QUEUED)
@@ -614,7 +616,7 @@ def test_cancel_job_still_writes_cancelled_while_queued(one_slot, tmp_path):
         return b, out
     b, out = asyncio.run(go())
     assert (out["status"], out["error"]) == ("dropped", dispatch.CANCELLED_WHILE_QUEUED)
-    row = server.store.conn.execute("SELECT status, error FROM jobs WHERE id = ?", (b["id"],)).fetchone()
+    row = boot.store.conn.execute("SELECT status, error FROM jobs WHERE id = ?", (b["id"],)).fetchone()
     assert tuple(row) == ("dropped", dispatch.CANCELLED_WHILE_QUEUED)
 
 
@@ -651,7 +653,7 @@ def test_drop_acts_only_on_a_queued_or_running_job(conn):
 
 def _stalled_pair(reg):
     """Two routed running jobs whose last progress (their start) is 20 minutes ago."""
-    store = server.store
+    store = boot.store
 
     async def go():
         out = []
@@ -682,12 +684,12 @@ def test_a_failed_stall_flag_write_is_retried_and_never_stops_the_scan(two_rows,
         return real(conn, job_id, **flags)
 
     monkeypatch.setattr(dispatch, "_merge_flags", flaky)
-    conn = server.store.conn
-    asyncio.run(dispatch.stall_scan(server.store, conn, reg, time.time()))
+    conn = boot.store.conn
+    asyncio.run(dispatch.stall_scan(boot.store, conn, reg, time.time()))
     assert a._stall_seen is None and "stalled" not in dispatch.read_ticket(conn, a.id)["flags"]
     assert b._stall_seen is not None and "stalled" in dispatch.read_ticket(conn, b.id)["flags"]
     fail.clear()
-    asyncio.run(dispatch.stall_scan(server.store, conn, reg, time.time()))
+    asyncio.run(dispatch.stall_scan(boot.store, conn, reg, time.time()))
     assert a._stall_seen is not None and "stalled" in dispatch.read_ticket(conn, a.id)["flags"]
     assert a.last_activity.startswith("stalled: no progress for 20 min")
 
@@ -705,14 +707,14 @@ def test_the_stall_scan_writes_nothing_for_a_job_that_ended_during_its_probe(two
 
     reg, best, near = two_rows
     a, b = _stalled_pair(reg)
-    conn = server.store.conn
+    conn = boot.store.conn
 
     async def probe(ep):
         report.ended(a, "succeeded", None, time.time())  # memory only: the ending's own shape
         return {"up": True}
 
     monkeypatch.setattr(reg, "probe", probe)
-    asyncio.run(dispatch.stall_scan(server.store, conn, reg, time.time()))
+    asyncio.run(dispatch.stall_scan(boot.store, conn, reg, time.time()))
     row = conn.execute("SELECT status, last_activity FROM jobs WHERE id = ?", (a.id,)).fetchone()
     assert row["status"] == "running"  # the terminal row belongs to the finish step, not here
     assert row["last_activity"] == ""
@@ -731,7 +733,7 @@ def test_the_stall_scan_writes_nothing_for_a_job_held_open_by_the_time_its_probe
     no flag, and ``_stall_seen`` stays unset so a real stall later still gets its one."""
     reg, best, near = two_rows
     a, b = _stalled_pair(reg)
-    conn = server.store.conn
+    conn = boot.store.conn
     calls = []
 
     async def probe(ep):
@@ -741,7 +743,7 @@ def test_the_stall_scan_writes_nothing_for_a_job_held_open_by_the_time_its_probe
         return {"up": True}
 
     monkeypatch.setattr(reg, "probe", probe)
-    asyncio.run(dispatch.stall_scan(server.store, conn, reg, time.time()))
+    asyncio.run(dispatch.stall_scan(boot.store, conn, reg, time.time()))
     assert a._stall_seen is None
     assert "stalled" not in dispatch.read_ticket(conn, a.id)["flags"]
     assert a.last_activity == ""
@@ -757,14 +759,14 @@ def test_an_open_tool_call_is_activity_now(two_rows):
     it finishes, its finish is the progress moment."""
     reg, best, near = two_rows
     a, b = _stalled_pair(reg)
-    conn = server.store.conn
+    conn = boot.store.conn
     began = time.time() - 1000
     with db.immediate(conn):
         conn.execute("INSERT INTO tool_calls (job_id, t, finished, tool, tool_use_id) VALUES (?, ?, NULL,"
                      " 'Bash', 'tu1')", (a.id, began))
     now = time.time()
     assert dispatch._last_progress(conn, a, now) == now
-    asyncio.run(dispatch.stall_scan(server.store, conn, reg, now))
+    asyncio.run(dispatch.stall_scan(boot.store, conn, reg, now))
     assert a._stall_seen is None and "stalled" not in dispatch.read_ticket(conn, a.id)["flags"]
     assert b._stall_seen is not None   # b has no open call: still a stall
     with db.immediate(conn):
@@ -779,7 +781,7 @@ def test_garbled_ticket_flags_never_raise_on_the_admission_path(two_rows):
     mark (as ``read_ticket`` already does), never an exception on the admission path: the
     wake's re-applied policy still moves the job and it reaches ``try_admit_now``."""
     reg, best, near = two_rows
-    store = server.store
+    store = boot.store
 
     async def go():
         occ = _occupant(reg, "first", "model-a")
@@ -805,7 +807,7 @@ def test_read_ticket_reads_non_object_flags_as_unreadable(two_rows):
     named in ``unreadable``, so ``ticket_summary`` never calls ``.get`` on a list."""
     reg, best, near = two_rows
     a, _ = _stalled_pair(reg)
-    conn = server.store.conn
+    conn = boot.store.conn
     with db.immediate(conn):
         conn.execute("UPDATE router_tickets SET flags = '[1, 2]' WHERE job_id = ?", (a.id,))
     t = dispatch.read_ticket(conn, a.id)

@@ -18,6 +18,7 @@ from localagents import sampling, server
 from localagents.registry import Registry, local_path
 from localagents.shim import _apply_levers
 from test_foreground_jobs import _reg, init, live, result, scripted  # noqa: F401 -- live is a fixture
+from localagents.hub import boot
 
 QWEN = {"temperature": 0.6, "top_p": 0.95, "top_k": 20, "min_p": 0.0}
 
@@ -156,7 +157,7 @@ def _run(monkeypatch, **kw):
     scripted(monkeypatch, [init(), result("done")], then_hang=False, seen=seen)
     out = asyncio.run(server.run_agent(task="t", model="served-model", wait_s=5, timeout_s=5, **kw))
     assert out["status"] == "succeeded", out
-    return server.store.get(out["id"])
+    return boot.store.get(out["id"])
 
 
 def test_a_job_gets_the_configs_defaults_with_the_calls_values_over_them(live, monkeypatch):
@@ -192,16 +193,16 @@ def test_a_resume_keeps_the_calls_values_and_reads_the_defaults_again(live, monk
 
     outs = asyncio.run(go())
     assert [o["status"] for o in outs] == ["succeeded"] * 3, outs
-    assert [server.store.get(o["id"]).levers["sampling"] for o in outs] == [
+    assert [boot.store.get(o["id"]).levers["sampling"] for o in outs] == [
         {"top_k": 20, "temperature": 0.3}, {"top_k": 40, "temperature": 0.3}, {"top_k": 40, "temperature": 0.9}]
 
 
 @pytest.mark.parametrize("bad", [{"temperature": 70}, {"temp": 0.6}, "temperature=0.6"])
 def test_run_agent_refuses_bad_settings_before_any_job_exists(live, bad):
-    before = server.store.conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
+    before = boot.store.conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
     out = asyncio.run(server.run_agent(task="t", model="served-model", sampling=bad))
     assert out["error"] == "bad_argument" and "sampling" in out["message"], out
-    assert server.store.conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == before
+    assert boot.store.conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == before
 
 
 # ---- local_complete ----
@@ -356,10 +357,10 @@ def test_a_huge_integer_in_the_config_is_skipped_not_raised(capsys):
 
 
 def test_run_agent_refuses_a_huge_integer_before_any_job_exists(live):
-    before = server.store.conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
+    before = boot.store.conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
     out = asyncio.run(server.run_agent(task="t", model="served-model", sampling={"seed": 10**400}))
     assert out["error"] == "bad_argument" and "seed" in out["message"], out
-    assert server.store.conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == before
+    assert boot.store.conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0] == before
 
 
 @pytest.mark.parametrize("bad", ["temperature=0.6", ["top_k"], 42])

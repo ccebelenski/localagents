@@ -10,6 +10,7 @@ from localagents import server
 from localagents.registry import Defaults, Endpoint, Registry, fetch_metrics
 from localagents.harnesses.claude_code import build_env
 from localagents.shim import Shim
+from localagents.hub import boot
 
 KEY = "sk-strata-secret-123"
 URL = "http://ai1:8080"
@@ -95,7 +96,7 @@ def keyed_reg(monkeypatch, tmp_path):
         return {"up": True, "models": [f"{ep.name}-model"]}
 
     monkeypatch.setattr(Registry, "probe", probe)
-    monkeypatch.setattr(server, "_reg", lambda: r)
+    monkeypatch.setattr(boot, "_reg", lambda: r)
     return r
 
 

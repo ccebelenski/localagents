@@ -20,6 +20,8 @@ import time
 from types import SimpleNamespace
 
 import pytest
+from localagents.hub import boot
+from localagents import launch
 
 
 class Ctx:
@@ -43,10 +45,10 @@ def srv(tmp_path, monkeypatch):
     from localagents.hub import submit as hub_submit
 
     store = jobs.JobStore()
-    monkeypatch.setattr(server, "store", store)
+    monkeypatch.setattr(boot, "store", store)
     # 7.7c: the relay port's once-flag is hub/submit.py's module state, not server's
     monkeypatch.setattr(hub_submit, "_shim_port_recorded", True)  # no shim in these tests
-    monkeypatch.setattr(server, "_ensure_sampler", lambda: None)  # no heartbeat task to cancel
+    monkeypatch.setattr(launch, "keep_alive", lambda: None)  # no heartbeat task to cancel
     return SimpleNamespace(server=server, jobs=jobs, store=store, monkeypatch=monkeypatch)
 
 
@@ -109,8 +111,8 @@ def test_run_agent_answers_database_error_when_its_final_summary_cannot_be_read(
         job._done.set()
         job.changed()
 
-    srv.monkeypatch.setattr(server, "_reg", lambda: FakeReg())
-    srv.monkeypatch.setattr(server, "run_job", fake_run_job)
+    srv.monkeypatch.setattr(boot, "_reg", lambda: FakeReg())
+    srv.monkeypatch.setattr(launch, "run_job", fake_run_job)
     break_tool_calls(srv.store)
     out = asyncio.run(server.run_agent(task="t", wait_s=5))
     assert out["error"] == "database_error"
@@ -233,8 +235,8 @@ def test_run_agent_builds_its_final_record_once(srv):
         job._done.set()
         job.changed()
 
-    srv.monkeypatch.setattr(server, "_reg", lambda: FakeReg())
-    srv.monkeypatch.setattr(server, "run_job", fake_run_job)
+    srv.monkeypatch.setattr(boot, "_reg", lambda: FakeReg())
+    srv.monkeypatch.setattr(launch, "run_job", fake_run_job)
     calls = _count_record_builds(srv)
     out = asyncio.run(server.run_agent(task="t", wait_s=5))
     assert out["status"] == "succeeded" and out["result"] == "ok"
@@ -267,7 +269,7 @@ def test_run_agent_answers_database_error_on_a_newer_schema_file(srv):
     other.commit()
     other.close()
     fresh = srv.jobs.JobStore()  # a fresh store: the in-process jobs dict is empty, open fails
-    srv.monkeypatch.setattr(srv.server, "store", fresh)
+    srv.monkeypatch.setattr(boot, "store", fresh)
 
     from localagents.registry import Defaults, Endpoint, Resolution
 
@@ -282,7 +284,7 @@ def test_run_agent_answers_database_error_on_a_newer_schema_file(srv):
         async def resolve(self, model=None, endpoint=None):
             return Resolution(ep, "served-model")
 
-    srv.monkeypatch.setattr(srv.server, "_reg", lambda: FakeReg())
+    srv.monkeypatch.setattr(boot, "_reg", lambda: FakeReg())
     out = asyncio.run(srv.server.run_agent(task="t", wait_s=5))
     assert out["error"] == "database_error"
     assert "newer than this localagents knows" in out["message"]

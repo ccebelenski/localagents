@@ -2,7 +2,7 @@
 
 The pattern is ``tests/test_database_error_paths.py``'s FakeReg: a real ``JobStore`` on the
 test's own redirected database (tests/conftest.py), a registry whose probes answer from a
-dict, a relay that counts starts and binds nothing. The act is called as ``server.start_job``
+dict, a relay that counts starts and binds nothing. The act is called as ``launch.start_job``
 will call it — through ``Hub``, through the data check (``CHECK_DATA`` is on for the whole
 suite, so every request and reply below also travels the JSON round trip;
 test_the_request_must_be_plain_data pins that the check really wraps this act).
@@ -23,6 +23,7 @@ import pytest
 from localagents import jobs, sampling
 from localagents.hub.core import Hub
 from localagents.registry import Endpoint, Resolution
+from localagents import launch
 
 
 class FakeReg:
@@ -454,11 +455,13 @@ def test_the_job_carries_the_config_it_was_decided_on_and_the_front_loads_no_sec
     front's lines after ``hub.submit`` call ``_reg`` nowhere."""
     import inspect
 
-    from localagents import server
-
     out = asyncio.run(env.hub.submit(_req()))
-    job = env.hub.live(out["id"])
+    # 7.10a: Hub.live is deleted — the live record is read from the store this test built, which
+    # is where the accessor went to get it
+    job = env.store.get(out["id"])
     assert job._registry is env.reg
     assert job._resolution.endpoint is env.ep
-    after = inspect.getsource(server.start_job).split("await hub.submit(", 1)[1]
+    # the front's body is launch.start_job now (7.10a); the same pin, the same meaning: nothing
+    # after the submit call loads the config
+    after = inspect.getsource(launch.start_job).split("await hub.submit(", 1)[1]
     assert "_reg(" not in after
