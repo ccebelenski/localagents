@@ -804,8 +804,8 @@ def test_run_job_writes_the_worktree_before_the_first_message(monkeypatch, tmp_p
 
         return nothing()
 
-    monkeypatch.setattr(runner, "make_worktree", lambda j: dict(wt))
-    monkeypatch.setattr(runner, "finish_worktree", lambda j: None)
+    monkeypatch.setattr(runner, "make_worktree", lambda *a: dict(wt))
+    monkeypatch.setattr(runner, "finish_worktree", lambda *a: None)
     monkeypatch.setattr(runner, "fetch_metrics", no_metrics)
     monkeypatch.setattr(claude_code, "query", fake_query)
     ep = Endpoint(name="llamacpp", base_url="http://x:8080", backend="llama.cpp")
@@ -854,7 +854,7 @@ def test_a_metrics_failure_in_the_finally_cannot_strand_the_job(monkeypatch, tmp
     if fails == "metrics_delta":
         monkeypatch.setattr(runner, "metrics_delta", boom)
     monkeypatch.setattr(claude_code, "query", fake_query)
-    monkeypatch.setattr(runner, "finish_worktree", lambda j: calls.__setitem__("finish_worktree", 1))
+    monkeypatch.setattr(runner, "finish_worktree", lambda *a: calls.__setitem__("finish_worktree", 1))
     ep = Endpoint(name="llamacpp", base_url="http://x:8080", backend="llama.cpp")
     res = Resolution(ep, "served-model")
     asyncio.run(runner.run_job(

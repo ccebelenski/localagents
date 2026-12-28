@@ -137,7 +137,7 @@ def test_strict_mcp_and_setting_sources_reach_the_options(reg, monkeypatch):
         return object()
 
     monkeypatch.setattr(runner, "fetch_metrics", _no_metrics)
-    monkeypatch.setattr(runner, "finish_worktree", lambda j: None)
+    monkeypatch.setattr(runner, "finish_worktree", lambda *a: None)
     monkeypatch.setattr(claude_code, "query", _empty_query)
     monkeypatch.setattr(claude_code, "ClaudeAgentOptions", fake_options)
 
@@ -177,7 +177,7 @@ def test_run_job_maps_the_levers_onto_the_sdk_options(monkeypatch, tmp_path, thi
         return object()
 
     monkeypatch.setattr(runner, "fetch_metrics", _no_metrics)
-    monkeypatch.setattr(runner, "finish_worktree", lambda j: None)
+    monkeypatch.setattr(runner, "finish_worktree", lambda *a: None)
     monkeypatch.setattr(claude_code, "query", _empty_query)
     monkeypatch.setattr(claude_code, "ClaudeAgentOptions", fake_options)
     ep = Endpoint(name="e", base_url="http://e:8080", backend="llama.cpp")

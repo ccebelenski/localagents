@@ -7,8 +7,8 @@
   ``__pycache__``, test-runner caches) is not something that would be lost.
 - D2: every git call on the finish path is bounded; a timeout is named in the note, the tree is
   kept (a read that could not see never says unchanged), and the job settles.
-- D3: the diff's names and diffstat come from feedback's copy-index read, so the tree's own
-  index is never touched (what the agent staged stays staged).
+- D3: the diff's names and diffstat come from tree.py's copy-index read (localagents.tree
+  since 7.9a), so the tree's own index is never touched (what the agent staged stays staged).
 """
 
 import asyncio
@@ -20,9 +20,8 @@ from pathlib import Path
 
 import pytest
 
-from localagents import runner
+from localagents import runner, tree
 from localagents.jobs import Job, JobStore
-from localagents.router import feedback
 from localagents.runner import finish_worktree, make_worktree
 from localagents.harnesses import claude_code
 
@@ -54,7 +53,7 @@ def _job(repo, tmp_path, jid="jf1"):
     logs.mkdir(parents=True)
     j = Job(id=jid, task="t", model="m", endpoint="e", base_url="http://e", cwd=str(repo),
             run_cwd=str(repo), isolation="worktree", log_dir=str(logs))
-    j.worktree = make_worktree(j)
+    j.worktree = make_worktree(j.id, j.cwd, j.worktree)
     return j
 
 
@@ -74,7 +73,7 @@ def test_an_ignored_report_keeps_the_tree(repo, tmp_path):
     report = Path(j.worktree["root"]) / "t" / "REVIEW.md"
     report.parent.mkdir()
     report.write_text("findings\n")
-    finish_worktree(j)
+    finish_worktree(j.worktree, j.log_dir, j.log_text)
     wt = j.worktree
     assert wt["kept"] is True
     assert report.read_text() == "findings\n"
@@ -92,7 +91,7 @@ def test_what_the_tools_recreate_does_not_keep_the_tree(repo, tmp_path):
                 "stray.pyc", ".pytest_cache/v/cache/lastfailed"):
         (root / rel).parent.mkdir(parents=True, exist_ok=True)
         (root / rel).write_text("x\n")
-    finish_worktree(j)
+    finish_worktree(j.worktree, j.log_dir, j.log_text)
     assert j.worktree["kept"] is False and not root.exists()
     assert j.worktree["note"] == "no changes; worktree removed"
 
@@ -103,7 +102,7 @@ def test_an_ignored_file_inside_a_tool_directory_does_not_keep_the_tree(repo, tm
     p = Path(j.worktree["root"]) / "t" / ".venv" / "bin" / "python"
     p.parent.mkdir(parents=True)
     p.write_text("x\n")
-    finish_worktree(j)
+    finish_worktree(j.worktree, j.log_dir, j.log_text)
     assert j.worktree["kept"] is False
 
 
@@ -115,7 +114,7 @@ def test_a_changed_tree_names_its_ignored_files_too(repo, tmp_path):
     (root / "b.txt").write_text("new\n")
     (root / "t").mkdir()
     (root / "t" / "REVIEW.md").write_text("r\n")
-    finish_worktree(j)
+    finish_worktree(j.worktree, j.log_dir, j.log_text)
     wt = j.worktree
     assert wt["kept"] is True and "Changes left" in wt["note"]
     assert "t/REVIEW.md" in wt["note"]
@@ -129,7 +128,7 @@ def test_the_named_ignored_files_are_bounded(repo, tmp_path):
     n = runner.IGNORED_NAMED + 5
     for i in range(n):
         (t / f"r{i:02d}.md").write_text("r\n")
-    finish_worktree(j)
+    finish_worktree(j.worktree, j.log_dir, j.log_text)
     note = j.worktree["note"]
     assert j.worktree["kept"] is True
     assert "t/r00.md" in note and f"t/r{runner.IGNORED_NAMED - 1:02d}.md" in note
@@ -150,7 +149,7 @@ def hanging_git(tmp_path, monkeypatch):
     stub = bindir / "git"
     stub.write_text(f'#!/bin/sh\ncase "$1 $2" in "$HANG_ON"*) sleep 20;; esac\nexec {REAL_GIT} "$@"\n')
     stub.chmod(0o755)
-    monkeypatch.setattr(feedback, "GIT_TIMEOUT_S", 1.0)
+    monkeypatch.setattr(tree, "GIT_TIMEOUT_S", 1.0)
 
     def hang(prefix):
         monkeypatch.setenv("HANG_ON", prefix)
@@ -171,7 +170,7 @@ def test_a_hung_git_is_bounded_named_and_keeps_the_tree(repo, tmp_path, hanging_
         shutil.rmtree(root)
     hanging_git(step)
     started = time.monotonic()
-    finish_worktree(j)
+    finish_worktree(j.worktree, j.log_dir, j.log_text)
     assert time.monotonic() - started < 10
     wt = j.worktree
     assert "timed out after 1s" in wt["note"] and f"git {step}" in wt["note"]
@@ -233,7 +232,7 @@ def test_what_the_agent_staged_stays_staged(repo, tmp_path):
     (root / "staged.txt").write_text("s\n")
     git(root, "add", "staged.txt")
     (root / "loose.txt").write_text("l\n")
-    finish_worktree(j)
+    finish_worktree(j.worktree, j.log_dir, j.log_text)
     assert git(root, "diff", "--cached", "--name-only") == "staged.txt"
     assert sorted(j.worktree["files"]) == ["loose.txt", "staged.txt"]
     assert "staged.txt" in j.worktree["diffstat"] and "loose.txt" in j.worktree["diffstat"]
@@ -245,15 +244,15 @@ def test_the_finish_and_the_gates_read_the_same_names(repo, tmp_path):
     root = Path(j.worktree["root"])
     (root / "a.txt").write_text("edited\n")
     (root / "new.txt").write_text("n\n")
-    names, _ = feedback.read_diff(j.worktree, j.log_dir)
-    finish_worktree(j)
+    names, _ = tree.read_diff(j.worktree, j.log_dir)
+    finish_worktree(j.worktree, j.log_dir, j.log_text)
     assert j.worktree["files"] == names == ["a.txt", "new.txt"]
 
 
 def test_the_copy_index_is_removed_after_the_read(repo, tmp_path):
     j = _job(repo, tmp_path)
     (Path(j.worktree["root"]) / "b.txt").write_text("b\n")
-    finish_worktree(j)
+    finish_worktree(j.worktree, j.log_dir, j.log_text)
     assert j.worktree["files"] == ["b.txt"]
     assert not list(Path(j.log_dir).glob("feedback-*"))
 
@@ -264,7 +263,7 @@ def test_read_diff_says_unreadable_when_git_hangs(repo, tmp_path, hanging_git):
     (Path(j.worktree["root"]) / "b.txt").write_text("b\n")
     hanging_git("add -A")
     started = time.monotonic()
-    assert feedback.read_diff(j.worktree, j.log_dir) is None
+    assert tree.read_diff(j.worktree, j.log_dir) is None
     assert time.monotonic() - started < 10
 
 
@@ -272,7 +271,7 @@ def test_only_the_checkout_is_left_unbounded(monkeypatch):
     """``worktree add`` is a checkout, whose time grows with the repository; every other call
     runner makes is bounded."""
     seen = []
-    monkeypatch.setattr(feedback, "git", lambda cwd, *args, **kw: seen.append((args[:2], kw["bounded"])))
+    monkeypatch.setattr(tree, "git", lambda cwd, *args, **kw: seen.append((args[:2], kw["bounded"])))
     for args in (("worktree", "add", "-b", "b", "p", "HEAD"), ("worktree", "remove", "--force", "p"),
                  ("status", "--porcelain"), ("branch", "-D", "b")):
         runner._git("/r", *args)
@@ -285,14 +284,14 @@ def test_a_tree_that_came_back_clean_drops_the_old_diffstat(repo, tmp_path):
     finish's diffstat and file list are not this tree's truth."""
     j1 = _job(repo, tmp_path, "jr1")
     (Path(j1.worktree["root"]) / "b.txt").write_text("b\n")
-    finish_worktree(j1)
+    finish_worktree(j1.worktree, j1.log_dir, j1.log_text)
     assert "b.txt" in j1.worktree["diffstat"]
     logs = tmp_path / "logs" / "jr2"
     logs.mkdir(parents=True)
     j2 = Job(id="jr2", task="t", model="m", endpoint="e", base_url="http://e", cwd=str(repo),
              run_cwd=str(repo), isolation="worktree", log_dir=str(logs), worktree=dict(j1.worktree))
-    j2.worktree = make_worktree(j2)
+    j2.worktree = make_worktree(j2.id, j2.cwd, j2.worktree)
     (Path(j2.worktree["root"]) / "b.txt").unlink()
-    finish_worktree(j2)
+    finish_worktree(j2.worktree, j2.log_dir, j2.log_text)
     assert j2.worktree["kept"] is False and "diffstat" not in j2.worktree
     assert j2.worktree["files"] == []

@@ -276,11 +276,12 @@ def test_sessions_at_start_counts_running_jobs_on_the_endpoint(conn):
 # --- on_finish (§9: worktree jobs only for the diff gates; evidence only) --------------------
 
 def test_on_finish_writes_gates_and_a_speed_sample(conn, tmp_path, repo):
+    from localagents import runner
     from localagents.runner import make_worktree
 
     j = _job(conn, "j1", tmp_path, task="Write src/new.py and b.txt; run pytest -q.",
              isolation="worktree", cwd=repo, metrics={"generate_tps": 31.5})
-    j.worktree = make_worktree(j)
+    j.worktree = make_worktree(j.id, j.cwd, j.worktree)
     root = Path(j.worktree["root"])
     (root / "src").mkdir()
     (root / "src" / "new.py").write_text("X = 1\n")       # untracked: the diff must still see it
@@ -289,7 +290,10 @@ def test_on_finish_writes_gates_and_a_speed_sample(conn, tmp_path, repo):
     git(root, "commit", "-q", "-m", "b")                 # committed: the diff is against base
     _tool(conn, "j1", "pytest -q", 0)
 
-    asyncio.run(feedback.on_finish(j, _res(), sessions=2))
+    # the facts the runner builds on its own tree (7.9a): this job is the names+text shape
+    facts = asyncio.run(runner._diff_for_gates(j))
+    assert facts is not None and set(facts) == {"names", "text"} and facts["names"]
+    asyncio.run(feedback.on_finish(j, _res(), sessions=2, diff=facts))
 
     stored = json.loads(conn.execute("SELECT gates FROM jobs WHERE id = 'j1'").fetchone()[0])
     assert stored == j.gates
@@ -310,8 +314,11 @@ def test_on_finish_writes_gates_and_a_speed_sample(conn, tmp_path, repo):
 
 
 def test_on_finish_skips_diff_gates_for_non_worktree_jobs(conn, tmp_path):
+    from localagents import runner
+
     j = _job(conn, "j1", tmp_path, task=CLEAN_BRIEF, isolation="none",
              metrics={"generate_tps": 12.0})
+    assert asyncio.run(runner._diff_for_gates(j)) is None  # the no-tree shape of the four
     _tool(conn, "j1", "uv run pytest -q", 0)
     asyncio.run(feedback.on_finish(j, _res(), sessions=1))
     g = json.loads(conn.execute("SELECT gates FROM jobs WHERE id = 'j1'").fetchone()[0])
@@ -328,6 +335,69 @@ def test_on_finish_skips_diff_gates_for_non_worktree_jobs(conn, tmp_path):
     m = _job(conn, "m1", tmp_path, task=CLEAN_BRIEF, metrics=None)
     asyncio.run(feedback.on_finish(m, _res(), sessions=None))
     assert conn.execute("SELECT 1 FROM speed_samples WHERE job_id = 'm1'").fetchone() is None
+
+
+def test_the_over_limit_shape_replaces_text_with_size(conn, tmp_path, repo, monkeypatch):
+    """DIFF_TEXT_MAX patched small: a text that long rides as names plus size, not text."""
+    from localagents import runner, tree
+
+    monkeypatch.setattr(tree, "DIFF_TEXT_MAX", 4)
+    j = _job(conn, "j1", tmp_path, task="t", isolation="worktree", cwd=repo)
+    j.worktree = runner.make_worktree(j.id, j.cwd, j.worktree)
+    (Path(j.worktree["root"]) / "a.txt").write_text("1\n2\n3\n")
+    names, text = tree.read_diff(j.worktree, j.log_dir)  # the unpatched read: same tree, full text
+    facts = asyncio.run(runner._diff_for_gates(j))
+    assert set(facts) == {"names", "size"} and facts["names"] == names and facts["size"] == len(text)
+
+
+def test_on_finish_over_the_limit_nulls_the_text_gates_and_judges_the_names(
+        conn, tmp_path, repo, monkeypatch):
+    """The over-limit fact through on_finish: the new [feedback] line with the size and limit,
+    files_n and files_within judged from the names, the text's gates (no_tmp, lint) null."""
+    from localagents import runner, tree
+
+    monkeypatch.setattr(tree, "DIFF_TEXT_MAX", 4)
+    j = _job(conn, "j1", tmp_path, task=CLEAN_BRIEF, isolation="worktree", cwd=repo,
+             result="done")
+    j.worktree = runner.make_worktree(j.id, j.cwd, j.worktree)
+    (Path(j.worktree["root"]) / "src").mkdir()
+    (Path(j.worktree["root"]) / "src" / "a.py").write_text("def f():\n    return 1\n")
+    _tool(conn, "j1", "uv run pytest -q", 0)
+    facts = asyncio.run(runner._diff_for_gates(j))
+
+    asyncio.run(feedback.on_finish(j, _res(), sessions=1, diff=facts))
+
+    stored = json.loads(conn.execute("SELECT gates FROM jobs WHERE id = 'j1'").fetchone()[0])
+    assert stored["files_n"] == 1 and stored["files_within"] is True  # judged from the names
+    assert stored["no_tmp"] is None and stored["lint"] is None        # the text's gates are null
+    assert stored["lint_detail"] is None and stored["tests"] is True
+    line = (f"[feedback] the diff is {facts['size']} characters, over the limit of 4:"
+            " the gates that read its text are null")
+    assert line in (Path(j.log_dir) / "transcript.txt").read_text()
+
+
+def test_on_finish_unread_diff_line_is_unchanged(conn, tmp_path):
+    """The unread fact: today's line, the names and text None, the diff gates null."""
+    j = _job(conn, "j1", tmp_path, task=CLEAN_BRIEF, isolation="worktree")
+    asyncio.run(feedback.on_finish(j, _res(), sessions=1, diff={"unread": True}))
+    stored = json.loads(conn.execute("SELECT gates FROM jobs WHERE id = 'j1'").fetchone()[0])
+    assert [stored[k] for k in ("stop_rule", "no_tmp", "files_within", "lint", "files_n")] == [None] * 5
+    assert "[feedback-error] the worktree diff could not be read; its gates are null" in \
+        (Path(j.log_dir) / "transcript.txt").read_text()
+
+
+def test_gates_with_names_but_no_text_judges_the_names_only(conn, tmp_path):
+    """The gates' smallest change: names without text (the over-limit fact) still judge
+    files_n, stop_rule and files_within; no_tmp, lint and lint_detail stay null."""
+    j = _job(conn, "j1", tmp_path, task=CLEAN_BRIEF, isolation="worktree")
+    g = feedback.gates(j, conn, ["src/a.py"], None, feedback.brief_files(CLEAN_BRIEF))
+    assert g["files_n"] == 1 and g["files_within"] is True
+    assert g["no_tmp"] is None and g["lint"] is None and g["lint_detail"] is None
+    # the stop claim reads the names alone too
+    j.result = ("The brief names feedback.sessions, which does not exist, so I stopped rather"
+                " than invent it.")
+    assert feedback.gates(j, conn, [], None, feedback.brief_files(CLEAN_BRIEF))["stop_rule"] is True
+    assert feedback.gates(j, conn, ["src/a.py"], None, feedback.brief_files(CLEAN_BRIEF))["stop_rule"] is False
 
 
 def test_on_finish_failure_never_fails_the_job(conn, tmp_path, monkeypatch):

@@ -45,12 +45,12 @@ def job(jid, repo, log_dir, worktree=None):
 
 def test_no_change_job_removes_tree_and_branch(repo, tmp_path):
     j = job("j1", repo, tmp_path / "logs" / "j1")
-    j.worktree = make_worktree(j)
+    j.worktree = make_worktree(j.id, j.cwd, j.worktree)
     assert Path(j.worktree["root"]).is_dir()
     # 3.10f-1: the branch and directory carry the job's id, its one key
     assert j.worktree["branch"] == "local-agent/j1"
     assert j.worktree["root"] == str(state_dir() / "worktrees" / "repo" / "j1")
-    finish_worktree(j)
+    finish_worktree(j.worktree, j.log_dir, j.log_text)
     assert j.worktree["kept"] is False
     assert not Path(j.worktree["root"]).exists()
     assert "local-agent/j1" not in git(repo, "branch", "--list", "local-agent/*")
@@ -64,7 +64,7 @@ def test_a_failed_removal_is_recorded_not_reported_removed(repo, tmp_path, monke
     from localagents import runner, server
 
     j = job("j9", repo, tmp_path / "logs" / "j9")
-    j.worktree = make_worktree(j)
+    j.worktree = make_worktree(j.id, j.cwd, j.worktree)
     real = runner._git
 
     def failing(cwd, *args):
@@ -73,7 +73,7 @@ def test_a_failed_removal_is_recorded_not_reported_removed(repo, tmp_path, monke
         return real(cwd, *args)
 
     monkeypatch.setattr(runner, "_git", failing)
-    finish_worktree(j)
+    finish_worktree(j.worktree, j.log_dir, j.log_text)
     assert j.worktree["kept"] is True
     assert "fatal: simulated failure" in j.worktree["note"]
     assert j.worktree["note"] != "no changes; worktree removed"
@@ -83,8 +83,8 @@ def test_a_failed_removal_is_recorded_not_reported_removed(repo, tmp_path, monke
 
 def test_resume_recreates_removed_tree_at_base(repo, tmp_path):
     j1 = job("j1", repo, tmp_path / "logs" / "j1")
-    j1.worktree = make_worktree(j1)
-    finish_worktree(j1)
+    j1.worktree = make_worktree(j1.id, j1.cwd, j1.worktree)
+    finish_worktree(j1.worktree, j1.log_dir, j1.log_text)
     carried = {k: j1.worktree[k] for k in RESUME_KEYS}
 
     # the repo moves on; the resumed session should still see the tree it remembers
@@ -92,7 +92,7 @@ def test_resume_recreates_removed_tree_at_base(repo, tmp_path):
     git(repo, "commit", "-q", "-am", "later")
 
     j2 = job("j2", repo, tmp_path / "logs" / "j2", worktree=carried)
-    j2.worktree = make_worktree(j2)
+    j2.worktree = make_worktree(j2.id, j2.cwd, j2.worktree)
     assert j2.worktree["recreated"] is True
     assert j2.worktree["root"] == carried["root"] and Path(j2.worktree["path"]).is_dir()
     assert git(j2.worktree["root"], "rev-parse", "HEAD") == carried["base"]
@@ -100,7 +100,7 @@ def test_resume_recreates_removed_tree_at_base(repo, tmp_path):
     assert (Path(j2.worktree["path"]) / "a.txt").read_text() == "one\n"
 
     # still nothing changed: cleaned up again
-    finish_worktree(j2)
+    finish_worktree(j2.worktree, j2.log_dir, j2.log_text)
     assert j2.worktree["kept"] is False and not Path(j2.worktree["root"]).exists()
 
 
@@ -152,16 +152,16 @@ def test_run_job_offloads_worktree_git_to_a_thread(repo, tmp_path, monkeypatch):
 
 def test_resume_reuses_kept_tree_and_reports_its_diff(repo, tmp_path):
     j1 = job("j1", repo, tmp_path / "logs" / "j1")
-    j1.worktree = make_worktree(j1)
+    j1.worktree = make_worktree(j1.id, j1.cwd, j1.worktree)
     (Path(j1.worktree["path"]) / "b.txt").write_text("new\n")
-    finish_worktree(j1)
+    finish_worktree(j1.worktree, j1.log_dir, j1.log_text)
     assert j1.worktree["kept"] is True and "b.txt" in j1.worktree["diffstat"]
 
     j2 = job("j2", repo, tmp_path / "logs" / "j2", worktree={k: j1.worktree[k] for k in RESUME_KEYS})
-    j2.worktree = make_worktree(j2)
+    j2.worktree = make_worktree(j2.id, j2.cwd, j2.worktree)
     assert "recreated" not in j2.worktree and j2.worktree["root"] == j1.worktree["root"]
     (Path(j2.worktree["path"]) / "c.txt").write_text("more\n")
-    finish_worktree(j2)
+    finish_worktree(j2.worktree, j2.log_dir, j2.log_text)
     assert j2.worktree["kept"] is True
     assert "b.txt" in j2.worktree["diffstat"] and "c.txt" in j2.worktree["diffstat"]
 
@@ -293,10 +293,10 @@ def test_the_row_turns_terminal_only_after_the_finally_work(repo, monkeypatch):
     entered, release = threading.Event(), threading.Event()
     real = runner.finish_worktree
 
-    def blocked(j):
+    def blocked(wt, scratch, log):
         entered.set()
         release.wait(10)
-        return real(j)
+        return real(wt, scratch, log)
 
     monkeypatch.setattr(runner, "finish_worktree", blocked)
     store, j = _store_job(repo)
@@ -503,9 +503,9 @@ def test_kept_note_shows_untracked_files_to_the_reviewer(repo, tmp_path):
     `Review with: git -C <root> diff <base>`, which prints nothing for an untracked file while
     the diffstat names it. The review instruction now leads with `status --short`."""
     j = job("j11", repo, tmp_path / "logs" / "j11")
-    j.worktree = make_worktree(j)
+    j.worktree = make_worktree(j.id, j.cwd, j.worktree)
     (Path(j.worktree["path"]) / "newfile.txt").write_text("brand new\n")
-    finish_worktree(j)
+    finish_worktree(j.worktree, j.log_dir, j.log_text)
     assert j.worktree["kept"] is True
     assert "newfile.txt" in j.worktree["diffstat"]
     assert "status --short" in j.worktree["note"]
@@ -518,10 +518,10 @@ def test_finish_over_a_missing_directory_records_it(repo, tmp_path):
     import shutil
 
     j = job("j12", repo, tmp_path / "logs" / "j12")
-    j.worktree = make_worktree(j)
+    j.worktree = make_worktree(j.id, j.cwd, j.worktree)
     root = j.worktree["root"]
     shutil.rmtree(root)
-    finish_worktree(j)
+    finish_worktree(j.worktree, j.log_dir, j.log_text)
     assert j.worktree["kept"] is False
     assert "removed while the job ran" in j.worktree["note"]
     # the branch may hold commits the user wants: it is left for them to delete
@@ -537,10 +537,10 @@ def test_finish_over_an_unreadable_git_pointer_records_it(repo, tmp_path):
     claimed a clean-looking keep with an empty diffstat and a "Changes left ... Review with"
     note pointing at two commands that fail. The truth is recorded instead."""
     j = job("j13", repo, tmp_path / "logs" / "j13")
-    j.worktree = make_worktree(j)
+    j.worktree = make_worktree(j.id, j.cwd, j.worktree)
     root = Path(j.worktree["root"])
     (root / ".git").write_text("this is not a gitdir pointer\n")
-    finish_worktree(j)  # no exception
+    finish_worktree(j.worktree, j.log_dir, j.log_text)  # no exception
     assert j.worktree["kept"] is True  # the tree exists; nothing was removed
     assert "could not read" in j.worktree["note"]
     assert j.worktree.get("diffstat") is None
@@ -621,7 +621,7 @@ def test_make_worktree_names_a_branch_its_cleanup_could_not_delete(repo, tmp_pat
 
     monkeypatch.setattr(runner, "Path", Unrelated)
     with pytest.raises(RuntimeError) as ei:
-        make_worktree(j)
+        make_worktree(j.id, j.cwd, j.worktree)
     assert "fatal: simulated branch failure" in str(ei.value)
     assert "local-agent/j5" in str(ei.value)  # the leftover branch is named
     assert _branch_exists(repo, "local-agent/j5")  # and really is left
@@ -636,7 +636,7 @@ def test_a_make_worktree_error_during_a_cancel_is_not_dropped(repo, monkeypatch)
 
     from localagents import runner, server
 
-    def slow_fail(job):
+    def slow_fail(*a):
         time.sleep(0.5)
         raise RuntimeError("git worktree add failed: fatal: simulated")
 
@@ -687,7 +687,7 @@ def test_a_partially_failed_add_deletes_the_branch_it_created(repo, tmp_path):
     wt.mkdir(parents=True)
     (wt / "occupied").write_text("leftover\n")  # the add fails: the target already exists
     with pytest.raises(RuntimeError) as ei:
-        make_worktree(j)
+        make_worktree(j.id, j.cwd, j.worktree)
     assert "git worktree add failed" in str(ei.value)  # git's own reason is still there
     assert f"branch local-agent/{j.id} removed" in str(ei.value)
     assert not _branch_exists(repo, f"local-agent/{j.id}")

@@ -406,12 +406,11 @@ def test_a_failed_git_step_on_a_changed_tree_is_recorded(tmp_path, monkeypatch, 
     and ``git reset -q`` and read none of their return codes — a failed add or diff recorded an
     empty or partial diffstat under the "Changes left" note, and it was not said. Each failure is
     in the note and a [worktree-error] line (the no-change branch's shape); the tree is kept; a
-    diffstat is recorded only when the read worked. (2026-11-15: the read is feedback.tree_diff
+    diffstat is recorded only when the read worked. (2026-11-15: the read is tree.tree_diff
     on a copy of the index, so there is no reset on the tree's own index left to fail.)"""
 
-    from localagents import runner
+    from localagents import runner, tree
     from localagents.jobs import Job
-    from localagents.router import feedback
 
     def git(cwd, *args):
         subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args],
@@ -427,10 +426,10 @@ def test_a_failed_git_step_on_a_changed_tree_is_recorded(tmp_path, monkeypatch, 
     logs.mkdir()
     j = Job(id="j311", task="t", model="m", endpoint="e", base_url="http://e", cwd=str(repo),
             run_cwd=str(repo), isolation="worktree", log_dir=str(logs))
-    j.worktree = runner.make_worktree(j)
+    j.worktree = runner.make_worktree(j.id, j.cwd, j.worktree)
     (Path(j.worktree["root"]) / "b.txt").write_text("new\n")  # the job changed something
 
-    real = feedback.git
+    real = tree.git
     step = {"add": ("add", "-A"), "diff": ("diff", "--cached")}[fails]
 
     def failing(cwd, *args, **kw):
@@ -438,8 +437,8 @@ def test_a_failed_git_step_on_a_changed_tree_is_recorded(tmp_path, monkeypatch, 
             return subprocess.CompletedProcess(["git", *args], 128, "", "fatal: simulated failure")
         return real(cwd, *args, **kw)
 
-    monkeypatch.setattr(feedback, "git", failing)
-    runner.finish_worktree(j)
+    monkeypatch.setattr(tree, "git", failing)
+    runner.finish_worktree(j.worktree, j.log_dir, j.log_text)
     wt = j.worktree
     assert wt["kept"] is True and Path(wt["root"]).is_dir()
     assert "fatal: simulated failure" in wt["note"] and "Changes left" in wt["note"]

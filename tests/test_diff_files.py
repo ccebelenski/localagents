@@ -46,7 +46,7 @@ def _job(repo, isolation="worktree"):
     j = store.new(task="t", model="served-model", endpoint="e", base_url="http://e:8080", cwd=str(repo),
                   run_cwd=str(repo), isolation=isolation, backend="llama.cpp", host="e")
     if isolation == "worktree":
-        j.worktree = make_worktree(j)
+        j.worktree = make_worktree(j.id, j.cwd, j.worktree)
         j.run_cwd = j.worktree["path"]
     return store, j
 
@@ -64,7 +64,7 @@ def _shell_write(j, rel: str, where: str) -> None:
 
 def _finish(store, j):
     if j.worktree:
-        finish_worktree(j)
+        finish_worktree(j.worktree, j.log_dir, j.log_text)
     j.status, j.started_at, j.finished_at = "succeeded", 1000.0, 1060.0
     j.changed()
     row = store.conn.execute("SELECT * FROM jobs WHERE id = ?", (j.id,)).fetchone()
@@ -187,21 +187,21 @@ def test_a_tree_removed_under_the_job_is_null_not_empty(repo):
 
 def test_a_failed_name_list_is_null_and_named(repo, monkeypatch):
     """The name-only read failing leaves the list absent (null) and says so in the note and the
-    transcript. The names and the diffstat are one copy-index read (feedback.tree_diff), so a
+    transcript. The names and the diffstat are one copy-index read (tree.tree_diff), so a
     failed read takes neither, and the tree's own index is never touched (nothing staged)."""
-    from localagents.router import feedback
+    from localagents import tree
 
     store, j = _job(repo)
     wt = Path(j.worktree["path"])
     (wt / "n.txt").write_text("n\n")
-    real = feedback.git
+    real = tree.git
 
     def failing(cwd, *args, **kw):
         if "--name-only" in args:
             return subprocess.CompletedProcess(["git", *args], 128, "", "fatal: simulated failure")
         return real(cwd, *args, **kw)
 
-    monkeypatch.setattr(feedback, "git", failing)
+    monkeypatch.setattr(tree, "git", failing)
     for s in _finish(store, j):
         assert s["diff_files"] is None
         assert "no diffstat or file list was taken" in s["worktree"]["note"]

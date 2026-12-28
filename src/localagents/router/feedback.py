@@ -2,8 +2,10 @@
 evidence for the pass (§8) and never a cell.
 
 - **Mechanical gates**, always on: ``on_finish`` runs in the runner's guarded finish step and
-  writes ``jobs.gates`` from the job's record and, for a worktree job only, its worktree diff
-  (a non-isolated job's diff mixes the operator's and other jobs' changes). It also writes the
+  writes ``jobs.gates`` from the job's record and, for a worktree job only, the diff facts the
+  runner read from its tree (story 7.9a: reading the tree is the job side's act; this side
+  judges facts, never a tree. A non-isolated job's diff mixes the operator's and other jobs'
+  changes). It also writes the
   job's ``speed_samples`` row, the capacity curve's refinement evidence (§7). It never raises
   and never moves the job's status or error: a failure is a ``[feedback-error]`` line.
 - **The verdict**, explicit: ``apply_verdict`` (the ``verdict`` tool, §11) upserts the
@@ -19,21 +21,16 @@ counted as a pass), plus ``files_n`` (the diff's file count, the ceiling's evide
 
 from __future__ import annotations
 
-import asyncio
 import fnmatch
 import json
 import os
 import re
-import shutil
-import signal
-import subprocess
 import time
-from pathlib import Path
 from typing import Any
 
 import httpx
 
-from localagents import db, derive
+from localagents import db, derive, tree
 from localagents.harnesses import tools as harness_tools
 from localagents.jobs import TERMINAL_STATUSES
 from localagents.registry import backend_kind
@@ -45,7 +42,6 @@ GATES = ("tests", "stop_rule", "not_capped", "no_tmp", "files_within", "lint")
 # the hints' three lint rules a model ignores, by the name lint_detail records
 LINT_RULES = ("constant_after_use", "rethrow_wrapper", "literal_tab")
 LINT_DETAIL_MAX = 20  # a tab-indented file would otherwise put one entry per line in the row
-GIT_TIMEOUT_S = 60.0
 
 # a test runner named in a brief or run through Bash; the edges keep test_pytest.py and
 # pytest-cov from reading as a run
@@ -309,80 +305,8 @@ def lint(diff_text: str) -> list[dict[str, Any]]:
     return found[:LINT_DETAIL_MAX]
 
 
-def git(cwd: str, *args: str, env: dict[str, str] | None = None,
-        bounded: bool = True) -> subprocess.CompletedProcess:
-    """Every git call a job's reads and its worktree make and finish run (runner._git is this).
-    Output is decoded as UTF-8 with ``errors="replace"`` (``-z`` prints names unquoted: a
-    non-UTF-8 name never raises), stdin is closed, and the call is bounded by GIT_TIMEOUT_S, read
-    at call time. Past the bound git and everything it started are killed (its own process
-    group: a hook or filter child holds the output pipes, so killing git alone leaves the read
-    blocked) and subprocess.TimeoutExpired is raised for the caller to name. ``bounded=False`` is
-    for a step whose time grows with the repository (a checkout)."""
-    with subprocess.Popen(["git", *args], cwd=cwd, env=env, stdin=subprocess.DEVNULL,
-                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8",
-                          errors="replace", start_new_session=True) as p:
-        try:
-            out, err = p.communicate(timeout=GIT_TIMEOUT_S if bounded else None)
-        except BaseException as e:
-            try:
-                os.killpg(p.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            if isinstance(e, subprocess.TimeoutExpired):
-                try:  # reap; a child that left the group keeps a pipe open: stop waiting on it
-                    p.communicate(timeout=1)
-                except subprocess.TimeoutExpired:
-                    pass
-            raise
-    return subprocess.CompletedProcess(p.args, p.returncode, out, err)
-
-
-class DiffUnread(Exception):
-    """A git step of ``tree_diff`` exited non-zero; the message names the step and git's error."""
-
-
-def tree_diff(root: str, base: str, scratch_dir: str, *reads: tuple[str, ...]) -> tuple[list[str], list[str]]:
-    """The one reader of a worktree's changes against ``base``, committed and not, untracked
-    files included (files git ignores are not: ``add -A`` leaves them out). Returns the changed
-    paths (``--no-renames``: a rename is both paths; the record's diff_files and the gates'
-    files_n) and the output of ``git diff --cached <read> <base>`` for each further read. The
-    tree's own index is never touched: ``git add -A`` runs against a copy of it in
-    ``scratch_dir``, so what the agent staged stays staged and a killed git leaves no lock in
-    the tree. Raises DiffUnread, subprocess.TimeoutExpired (a step hung past GIT_TIMEOUT_S) or
-    OSError; the caller names it."""
-    index = Path(scratch_dir) / f"feedback-{db.new_uuid()}.index"
-    env = dict(os.environ, GIT_INDEX_FILE=str(index))
-
-    def step(*args: str, env: dict[str, str] | None = None) -> str:
-        r = git(root, *args, env=env)
-        if r.returncode != 0:
-            raise DiffUnread(f"git {' '.join(args)} failed ({' '.join(r.stderr.split()) or f'exit {r.returncode}'})")
-        return r.stdout
-
-    try:
-        src = Path(root) / step("rev-parse", "--git-path", "index").strip()
-        if src.is_file():
-            shutil.copyfile(src, index)   # the copy keeps the stat cache: add -A rehashes less
-        else:
-            step("read-tree", "HEAD", env=env)
-        step("add", "-A", env=env)
-        names = step("diff", "--cached", "--no-renames", "--name-only", "-z", base, env=env)
-        return [n for n in names.split("\0") if n], [step("diff", "--cached", *r, base, env=env) for r in reads]
-    finally:
-        for p in (index, Path(f"{index}.lock")):
-            p.unlink(missing_ok=True)
-
-
-def read_diff(worktree: dict[str, Any], scratch_dir: str) -> tuple[list[str], str] | None:
-    """``tree_diff``'s names and unified diff for the gates, or None when they cannot be read."""
-    root, base = worktree.get("root"), worktree.get("base")
-    if not root or not base or not Path(root).is_dir():
-        return None
-    try:
-        names, (text,) = tree_diff(root, base, scratch_dir, ("--no-renames", "--no-color", "--no-ext-diff"))
-    except (DiffUnread, OSError, subprocess.SubprocessError):
-        return None
-    return names, text
+# git, DiffUnread, tree_diff, read_diff and their bound GIT_TIMEOUT_S are localagents.tree's
+# now (story 7.9a): the tree is the job side's, and a hub-side module reads none of it.
 
 
 # --- the gates (§9) --------------------------------------------------------------------------
@@ -390,10 +314,12 @@ def read_diff(worktree: dict[str, Any], scratch_dir: str) -> tuple[list[str], st
 def gates(job, conn, diff_names: list[str] | None, diff_text: str | None,
           brief_files: list[str] | None, *, brief_text: str | None = None) -> dict[str, Any]:
     """The gate results for one finished job. ``tests`` and ``not_capped`` read the record;
-    the rest read the diff and are None when ``diff_names``/``diff_text`` is None (a
-    non-worktree job, or a diff that could not be read). ``stop_rule`` is None unless the
-    report claims a stop, then true only for an empty diff; ``files_within`` is None when
-    the brief names no file."""
+    the rest read the diff. ``files_n``, ``stop_rule`` and ``files_within`` read the names
+    alone, so they are judged whenever ``diff_names`` is not None; ``no_tmp`` and the two lint
+    gates need the text and stay None when it is (a diff that could not be read, or one whose
+    text was over ``tree.DIFF_TEXT_MAX`` and rode as a size alone). ``stop_rule`` is None
+    unless the report claims a stop, then true only for an empty diff; ``files_within`` is
+    None when the brief names no file."""
     text = brief_text if brief_text is not None else _brief_text(job)
     out: dict[str, Any] = {
         "tests": _tests_gate(conn, job.id, text),
@@ -405,17 +331,19 @@ def gates(job, conn, diff_names: list[str] | None, diff_text: str | None,
         "lint_detail": None,
         "files_n": None,
     }
-    if diff_names is None or diff_text is None:
+    if diff_names is None:
         return out
     names = list(diff_names)
     out["files_n"] = len(names)
     if _STOP_CLAIM.search(job.result or ""):
         out["stop_rule"] = not names
+    if brief_files is not None:
+        out["files_within"] = all(_within(n, brief_files) for n in names)
+    if diff_text is None:
+        return out  # names-only fact: the gates that read the text stay null, never a pass
     files = _diff_files(diff_text)
     out["no_tmp"] = not any(kind == "+" and _TMP.search(text)
                             for _, lines in files for kind, _, text in lines)
-    if brief_files is not None:
-        out["files_within"] = all(_within(n, brief_files) for n in names)
     findings = lint(diff_text)
     out["lint"] = not findings
     out["lint_detail"] = findings
@@ -428,14 +356,22 @@ def _is_evidence(job) -> bool:
     return job.session_id is not None and job.status != "cancelled"
 
 
-async def _write_gates(job, conn) -> None:
+async def _write_gates(job, conn, diff: dict[str, Any] | None) -> None:
+    """Judge the facts the runner read from its own tree (``runner.diff_facts``, 7.9a: the
+    tree is the job side's; this side reads none). The read line and the judgement are this
+    module's: unread keeps its [feedback-error] line, the over-limit fact gets its [feedback]
+    line, and the gates that read the text go null with it."""
     names = text = None
-    if job.isolation == "worktree" and job.worktree:
-        got = await asyncio.to_thread(read_diff, job.worktree, job.log_dir)
-        if got is None:
+    if diff is not None:
+        if diff.get("unread"):
             job._log_safe("[feedback-error] the worktree diff could not be read; its gates are null")
         else:
-            names, text = got
+            names = diff["names"]
+            if "size" in diff:
+                job._log_safe(f"[feedback] the diff is {diff['size']} characters, over the limit"
+                              f" of {tree.DIFF_TEXT_MAX}: the gates that read its text are null")
+            else:
+                text = diff["text"]
     brief = _brief_text(job)
     result = gates(job, conn, names, text, brief_files(brief), brief_text=brief)
     job.gates = result
@@ -540,13 +476,13 @@ def _fold_curve(job, conn, res) -> None:
     job._log_safe(line)
 
 
-async def _on_finish(job, res, sessions: int | None) -> None:
+async def _on_finish(job, res, sessions: int | None, diff: dict[str, Any] | None) -> None:
     conn = job._conn
     if conn is None:
         return  # a Job built outside JobStore.new has no row to write to
     if _is_evidence(job):
         try:
-            await _write_gates(job, conn)
+            await _write_gates(job, conn, diff)
         except Exception as e:  # noqa: BLE001 -- one feed failing must not drop the other
             job._log_safe(f"[feedback-error] gates: {type(e).__name__}: {e}")
     try:
@@ -561,14 +497,18 @@ async def _on_finish(job, res, sessions: int | None) -> None:
             job._log_safe(f"[feedback-error] curve: {type(e).__name__}: {e}")
 
 
-async def on_finish(job, res, sessions: int | None = None) -> None:
+async def on_finish(job, res, sessions: int | None = None,
+                    diff: dict[str, Any] | None = None) -> None:
     """The finish hook (runner._finish): the gates on ``jobs.gates``, the speed sample, and
     the curve's fold over the endpoint's recent samples. ``sessions`` (``note_start``'s count
     at the job's start) is no longer read: a sample's concurrency is the occupancy its run held
-    (``run_occupancy``). Evidence only: it never raises and never changes the job's status or
-    error."""
+    (``run_occupancy``). ``diff`` is the job's tree read by the job side and handed over as
+    plain facts (``runner.diff_facts``, story 7.9a): None (no tree), ``{"unread": True}``,
+    ``{"names", "text"}``, or ``{"names", "size"}`` when the text was over
+    ``tree.DIFF_TEXT_MAX`` and only its size rode. Evidence only: it never raises and never
+    changes the job's status or error."""
     try:
-        await _on_finish(job, res, sessions)
+        await _on_finish(job, res, sessions, diff)
     except Exception as e:  # noqa: BLE001 -- evidence never fails the job (design §9)
         job._log_safe(f"[feedback-error] {type(e).__name__}: {e}")
 

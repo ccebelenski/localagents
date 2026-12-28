@@ -12,8 +12,8 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from .derive import DIFF_FILES_MAX
-from . import harnesses
+from . import harnesses, tree
+from .tree import DIFF_FILES_MAX
 from .harnesses import SessionSpec
 from .harnesses.lines import background_tasks_named
 from .harnesses.session import Session
@@ -25,21 +25,24 @@ from .router import feedback
 # ---------------- worktree isolation ----------------
 
 def _git(cwd: str, *args: str) -> subprocess.CompletedProcess:
-    """feedback.git, the one git runner (it owns the bound, GIT_TIMEOUT_S, and the decoding): a
+    """tree.git, the one git runner (it owns the bound, GIT_TIMEOUT_S, and the decoding): a
     hung call raises subprocess.TimeoutExpired, which finish_worktree names. ``worktree add`` is
     a checkout, whose time grows with the repository: the one call left unbounded."""
-    return feedback.git(cwd, *args, bounded=args[:2] != ("worktree", "add"))
+    return tree.git(cwd, *args, bounded=args[:2] != ("worktree", "add"))
 
 
-def make_worktree(job: Job) -> dict[str, Any]:
-    if job.worktree:
-        return _restore_worktree(job.worktree)
-    top = _git(job.cwd, "rev-parse", "--show-toplevel")
+def make_worktree(job_id: str, cwd: str, earlier: dict | None) -> dict[str, Any]:
+    """The job's tree: ``earlier`` (a resume's dict) is restored as now, else a new tree for
+    ``job_id`` is added at ``cwd``. Plain data in, plain data out (story 7.9a): the worktree
+    helpers take what a tree actually needs, not the live record."""
+    if earlier:
+        return _restore_worktree(earlier)
+    top = _git(cwd, "rev-parse", "--show-toplevel")
     if top.returncode != 0:
-        raise RuntimeError(f"isolation=worktree requires a git repo at {job.cwd}: {top.stderr.strip()}")
+        raise RuntimeError(f"isolation=worktree requires a git repo at {cwd}: {top.stderr.strip()}")
     repo = top.stdout.strip()
-    branch = f"local-agent/{job.id}"
-    wt = state_dir() / "worktrees" / Path(repo).name / job.id
+    branch = f"local-agent/{job_id}"
+    wt = state_dir() / "worktrees" / Path(repo).name / job_id
     wt.parent.mkdir(parents=True, exist_ok=True)
     r = _git(repo, "worktree", "add", "-b", branch, str(wt), "HEAD")
     if r.returncode != 0:
@@ -58,7 +61,7 @@ def make_worktree(job: Job) -> dict[str, Any]:
     try:
         base = _git(repo, "rev-parse", "HEAD").stdout.strip()
         # keep the relative position inside the repo
-        rel = Path(job.cwd).resolve().relative_to(Path(repo).resolve())
+        rel = Path(cwd).resolve().relative_to(Path(repo).resolve())
         return {"repo": repo, "path": str(wt / rel), "root": str(wt), "branch": branch, "base": base}
     except BaseException as e:
         # the tree and branch exist but job.worktree will never name them, so nothing else
@@ -154,12 +157,13 @@ def _stopped(e: BaseException) -> str:
     return f"a step could not run ({type(e).__name__}: {e})"
 
 
-def finish_worktree(job: Job) -> None:
-    wt = job.worktree
+def finish_worktree(wt: dict | None, scratch_dir: str, log: Callable[[str], None]) -> None:
+    """Finish the tree ``wt``: its read records mutate that dict in place, and the lines go
+    through ``log`` (story 7.9a: plain data, not the live record). None finishes nothing."""
     if not wt:
         return
     try:
-        _finish_tree(job, wt)
+        _finish_tree(wt, scratch_dir, log)
     except (subprocess.TimeoutExpired, OSError) as e:
         # every git call here is bounded (D2): a hung one is named, the tree is left as that
         # step left it (a read that could not see never says unchanged) and the job settles
@@ -168,10 +172,10 @@ def finish_worktree(job: Job) -> None:
         wt.update(kept=kept, note=(
             f"{what}; the finish stopped at that step and nothing after it ran: the worktree is "
             f"{'left at' if kept else 'not on disk at'} {root} and branch {wt['branch']} is left in {wt['repo']}"))
-        job.log_text(f"[worktree-error] {what}")
+        log(f"[worktree-error] {what}")
 
 
-def _finish_tree(job: Job, wt: dict[str, Any]) -> None:
+def _finish_tree(wt: dict[str, Any], scratch_dir: str, log: Callable[[str], None]) -> None:
     root, repo = wt["root"], wt["repo"]
     # a previous finish's diffstat and file list (a resumed job's tree) are not this tree's
     # truth: each branch below records what it read, and a list it could not read stays absent
@@ -185,7 +189,7 @@ def _finish_tree(job: Job, wt: dict[str, Any]) -> None:
         wt.update(kept=False, note=f"the worktree directory was removed while the job ran; "
                                    f"it is left out of git (worktree prune); "
                                    f"branch {wt['branch']} is left in {repo}")
-        job.log_text(f"[worktree-error] worktree directory missing at {root}")
+        log(f"[worktree-error] worktree directory missing at {root}")
         return
     # --ignored=matching: a file git ignores is listed too (a review's t/REVIEW.md where t/* is
     # ignored), an ignored directory as one entry (.venv/), never walked
@@ -203,7 +207,7 @@ def _finish_tree(job: Job, wt: dict[str, Any]) -> None:
             note=(f"git could not read the worktree at {root} ({err}); it is left in place "
                   f"on branch {wt['branch']} in {repo}; nothing was removed"),
         )
-        job.log_text(f"[worktree-error] git could not read the worktree: {err}")
+        log(f"[worktree-error] git could not read the worktree: {err}")
         return
     changes, lost = _status(st.stdout)
     head = hd.stdout.strip()
@@ -227,27 +231,27 @@ def _finish_tree(job: Job, wt: dict[str, Any]) -> None:
             failed = f"git worktree remove failed: {rm.stderr.strip()}"
             wt.update(kept=True, note=f"no changes, but the worktree was not removed ({failed}); "
                                       f"it is left at {root} on branch {wt['branch']}")
-            job.log_text(f"[worktree-error] {failed}")
+            log(f"[worktree-error] {failed}")
             return
         br = _git(repo, "branch", "-D", wt["branch"])
         if br.returncode != 0:
             failed = f"git branch -D failed: {br.stderr.strip()}"
             wt.update(kept=True, note=f"no changes; the worktree was removed but its branch was not "
                                       f"({failed}): branch {wt['branch']} is left in {repo}")
-            job.log_text(f"[worktree-error] {failed}")
+            log(f"[worktree-error] {failed}")
             return
         wt.update(kept=False, note="no changes; worktree removed")
         return
     # the diffstat and the file list (what the record's diff_files shows: every path the job
     # changed against the base, shell writes included; the diffstat cuts long paths to ".../")
-    # come from feedback's one copy-index reader, so the tree's own index is never touched.
+    # come from tree's one copy-index reader, so the tree's own index is never touched.
     # A read that failed or hung is named in the note and a line; the tree is kept either way.
     problem = None
     try:
-        names, (stat,) = feedback.tree_diff(root, wt["base"], job.log_dir, ("--stat",))
-    except (feedback.DiffUnread, subprocess.TimeoutExpired, OSError) as e:
-        problem = f"{e if isinstance(e, feedback.DiffUnread) else _stopped(e)}: no diffstat or file list was taken"
-        job.log_text(f"[worktree-error] {problem}")
+        names, (stat,) = tree.tree_diff(root, wt["base"], scratch_dir, ("--stat",))
+    except (tree.DiffUnread, subprocess.TimeoutExpired, OSError) as e:
+        problem = f"{e if isinstance(e, tree.DiffUnread) else _stopped(e)}: no diffstat or file list was taken"
+        log(f"[worktree-error] {problem}")
     else:
         _set_files(wt, names)
         wt["diffstat"] = stat.strip()
@@ -292,7 +296,7 @@ async def _make_worktree_shielded(job: Job) -> dict[str, Any]:
     it a job cancelled during worktree creation had an empty transcript (story 1.9a row 3)."""
     task = asyncio.current_task()
     started = task.cancelling() if task is not None else 0
-    made = asyncio.ensure_future(asyncio.to_thread(make_worktree, job))
+    made = asyncio.ensure_future(asyncio.to_thread(make_worktree, job.id, job.cwd, job.worktree))
     try:
         return await asyncio.shield(made)
     except asyncio.CancelledError:
@@ -464,6 +468,21 @@ async def _to_the_end(job: Job, aw: Any, what: str) -> None:
         job._log_safe(f"[{what}-error] {type(e).__name__}: {e}")
 
 
+async def _diff_for_gates(job: Job) -> dict[str, Any] | None:
+    """The job's diff facts for the gates: one of the four shapes design review 18 names for
+    ``finish(job_id, diff)`` — None when the job has no tree, otherwise ``tree.diff_facts``
+    (unread, names with the text, or names with the size alone). In a thread as the read
+    always was (blocking git, story 1.7 item 7) and guarded like the other steps of _finish:
+    an exception is a transcript line and unread facts, never a failed finish."""
+    if not (job.isolation == "worktree" and job.worktree):
+        return None
+    try:
+        return await asyncio.to_thread(tree.diff_facts, job.worktree, job.log_dir)
+    except Exception as e:  # noqa: BLE001 -- evidence never fails the job (design §9)
+        job._log_safe(f"[feedback-error] diff: {type(e).__name__}: {e}")
+        return {"unread": True}
+
+
 async def _finish(job: Job, res: Resolution, metrics_before: dict[str, float] | None, probe_timeout_s: float,
                   sessions_at_start: int | None = None) -> None:
     """The finally's work before the tail: the metrics delta, the feedback gates, then the
@@ -488,8 +507,13 @@ async def _finish(job: Job, res: Resolution, metrics_before: dict[str, float] | 
     # and never moves the status or error). After the metrics, whose generate_tps the sample
     # reads; before finish_worktree, which removes an unchanged tree: the diff gates read the
     # tree as the session left it, so "could not read" is never confused with "nothing changed".
-    await feedback.on_finish(job, res, sessions=sessions_at_start)
+    # 7.9a (design review 18): the read is here, the judgement and the lines stay in feedback,
+    # which now takes the facts. A job that is not evidence (a cancelled one) pays the read
+    # too, where _write_gates never ran: _is_evidence is feedback's rule and stays there, and
+    # one bounded read on a cancelled job is cheaper than a second copy of that rule here.
+    diff = await _diff_for_gates(job)
+    await feedback.on_finish(job, res, sessions=sessions_at_start, diff=diff)
     try:
-        await asyncio.to_thread(finish_worktree, job)
+        await asyncio.to_thread(finish_worktree, job.worktree, job.log_dir, job.log_text)
     except Exception as e:  # noqa: BLE001
         job._log_safe(f"[worktree-error] {e}")

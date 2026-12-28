@@ -21,6 +21,11 @@ from .harnesses import tools as harness_tools
 # these are the same objects, so every derive.X reader reads what it always read.
 from .harnesses.lines import TOOL_DISPLAY_CHARS, activity_line, background_tasks_named, display_input, held_open, held_open_line  # noqa: F401 -- re-exported: the hub-side readers name them on derive (7.8a)
 
+# the diff's file-list limit: moved to tree.py by story 7.9a (the tree is the job side's).
+# Imported, not re-derived: the same object, so every derive.DIFF_FILES_MAX reader reads what
+# it always read.
+from .tree import DIFF_FILES_MAX  # noqa: F401 -- re-exported: tests name it on derive (7.9a)
+
 # What the tool_calls row stores is the shared vocabulary's write rule (Epic 6.5:
 # harnesses/tools.py, Vocabulary.stored_input, which every harness's reader calls): a shell
 # call's command up to COMMAND_CHARS; any other tool's input JSON up to TOOL_INPUT_CHARS (a
@@ -66,11 +71,6 @@ def progress_activity(last_activity: str | None, last_tool: str | None) -> str |
     else the last tool (in-process and foreign waits alike)."""
     return last_activity if held_open(last_activity) else last_tool
 
-
-# the most names a worktree's recorded file list keeps (runner.finish_worktree writes it,
-# diff_files reads it); ``worktree.files_n`` counts them all. A story touches tens of files; a
-# tree that grew a vendored directory would otherwise put thousands into every list_jobs row.
-DIFF_FILES_MAX = 100
 
 # the jobs columns holding the /metrics delta, rebuilt into Job.metrics at read time
 _METRICS_COLUMNS = (

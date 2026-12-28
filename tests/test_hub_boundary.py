@@ -25,7 +25,9 @@ from localagents.hub import core
 PKG = Path(__file__).resolve().parent.parent / "src" / "localagents"
 
 # The job side by the spec's "The two sides": files, and every file of a directory.
-JOB_SIDE = ("server.py", "runner.py", "status.py", "harnesses", "clients")
+# story 7.9a: tree.py (the git reads a job's tree makes) is job-side by design review 18; it
+# imports nothing, so both sides may read it and neither owes the other a re-export.
+JOB_SIDE = ("server.py", "runner.py", "status.py", "tree.py", "harnesses", "clients")
 
 # What a job-side module may not import: the store, the readers over it, the config and probes,
 # the queue and router, the monitor, the relay. ``localagents.hub`` is the way in.
@@ -44,7 +46,9 @@ KNOWN: dict[str, set[str]] = {
     # story 7.8b: the harnesses work on a Session (harnesses/session.py, standard library
     # only) and report through the hub, so their import of localagents.jobs went too and both
     # entries left the list
-    "runner.py": {"localagents.derive", "localagents.jobs", "localagents.registry",
+    # story 7.9a: DIFF_FILES_MAX is imported from tree.py now, so the runner's import of
+    # localagents.derive went with it
+    "runner.py": {"localagents.jobs", "localagents.registry",
                   "localagents.router.feedback"},
     # story 7.7b: the queue handover moved behind the hub (wait_turn, cancel, turn_over), so
     # the front's import of router.dispatch went with it
@@ -317,3 +321,11 @@ def test_no_hub_module_imports_the_front():
     acceptance read of 7.7a found one)."""
     found = {p.name for p in sorted((PKG / "hub").glob("*.py")) if "localagents.server" in _imports(p)}
     assert found == set()
+
+
+def test_feedback_reads_no_tree():
+    """Story 7.9a (design review 18, "The tree is the job side's"): the hub's feedback judges
+    the diff facts the runner hands it and never a tree of its own — its source holds no
+    call of the tree's readers."""
+    src = (PKG / "router" / "feedback.py").read_text()
+    assert "read_diff(" not in src and "tree_diff(" not in src
