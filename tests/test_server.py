@@ -1256,7 +1256,7 @@ def _row_status(store, job):
 
 
 async def _one_tick(reg):
-    await hub_tick.tick_once(server.store, reg)
+    await hub_tick.tick_once(boot.store, reg)
 
 
 def _settled_job_with_a_failed_last_write(store):
@@ -1285,12 +1285,12 @@ def test_the_tick_retries_a_settled_job_whose_last_row_write_failed(reg):
     (``_row_stale``), and the tick retries the write through ``j.changed()`` — the one
     writer: the retry lands, the flag clears, the [db-repair] line says so, the row reads
     terminal."""
-    job, lock = _settled_job_with_a_failed_last_write(server.store)
+    job, lock = _settled_job_with_a_failed_last_write(boot.store)
     assert job.settled and job._row_stale
-    assert _row_status(server.store, job) == "running"  # the defect: the row says running
+    assert _row_status(boot.store, job) == "running"  # the defect: the row says running
     _unlock(lock)
     asyncio.run(_one_tick(reg))
-    assert _row_status(server.store, job) == "succeeded"  # the retry wrote the terminal row
+    assert _row_status(boot.store, job) == "succeeded"  # the retry wrote the terminal row
     assert job._row_stale is False and job._row_retries == 1
     t = _job_transcript(job)
     assert "[db-repair] the job's row was written on retry 1" in t
@@ -1303,11 +1303,11 @@ def test_the_tick_gives_up_on_a_stale_row_once_the_tries_are_spent(reg):
     row's status read with the drop repair's bad-day guard — and a further tick, even with
     the database free, tries nothing: the count on the record is the guard. Each failed try
     still writes _row_update's own [db-error] line; the retry does not suppress it."""
-    job, lock = _settled_job_with_a_failed_last_write(server.store)
+    job, lock = _settled_job_with_a_failed_last_write(boot.store)
     try:
         async def go():
             for _ in range(hub_tick.ROW_RETRY_MAX):
-                await hub_tick.tick_once(server.store, reg)
+                await hub_tick.tick_once(boot.store, reg)
 
         asyncio.run(go())
         t = _job_transcript(job)
@@ -1325,19 +1325,19 @@ def test_the_tick_gives_up_on_a_stale_row_once_the_tries_are_spent(reg):
     asyncio.run(_one_tick(reg))
     assert _job_transcript(job) == before  # not one new line
     assert job._row_retries == hub_tick.ROW_RETRY_MAX
-    assert _row_status(server.store, job) == "running"  # and the row still reads running
+    assert _row_status(boot.store, job) == "running"  # and the row still reads running
 
 
 def test_a_running_job_with_a_stale_row_is_not_touched_by_the_retry(reg):
     """A job that is not settled is never the retry's: a running job's next state write is
     its own retry (the runner's, at its own pace). The tick leaves its stale row alone."""
-    job = server.store.new(
+    job = boot.store.new(
         task="t", model="default-model", endpoint="first", base_url="http://first:8080",
         backend="llama.cpp", host="local", cwd="/tmp", run_cwd="/tmp", isolation="none",
     )
     job.status, job.started_at = "running", time.time()
     job.changed()  # lands: the row reads running
-    lock = _lock_the_database(server.store)
+    lock = _lock_the_database(boot.store)
     try:
         job.last_activity = "a write that fails"
         job.changed()  # swallowed: the flag is set, but the job is NOT settled
@@ -1355,7 +1355,7 @@ def test_a_running_job_with_a_stale_row_is_not_touched_by_the_retry(reg):
 def test_a_settled_job_with_a_clean_row_costs_no_write(reg):
     """The retry is for stale rows only: a settled job whose row holds its latest state is
     not written again — no UPDATE touches its row, no line, no count."""
-    job = server.store.new(
+    job = boot.store.new(
         task="t", model="default-model", endpoint="first", base_url="http://first:8080",
         backend="llama.cpp", host="local", cwd="/tmp", run_cwd="/tmp", isolation="none",
     )
@@ -1365,12 +1365,12 @@ def test_a_settled_job_with_a_clean_row_costs_no_write(reg):
     job.finished_at = time.time()
     job.changed()  # the terminal write lands: the flag stays False
     assert not job._row_stale
-    before = server.store.conn.execute("SELECT updated FROM jobs WHERE id = ?",
+    before = boot.store.conn.execute("SELECT updated FROM jobs WHERE id = ?",
                                        (job.id,)).fetchone()["updated"]
 
     asyncio.run(_one_tick(reg))
 
-    after = server.store.conn.execute("SELECT updated FROM jobs WHERE id = ?",
+    after = boot.store.conn.execute("SELECT updated FROM jobs WHERE id = ?",
                                       (job.id,)).fetchone()["updated"]
     assert after == before  # not one write touched the row
     assert job._row_retries == 0
