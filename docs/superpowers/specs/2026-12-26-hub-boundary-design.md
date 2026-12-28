@@ -526,6 +526,27 @@ against the lines it cites and changes or sharpens the tables above.
       on the hub side; 7.10's design note moves the brief's text (point 8). 7.9 touches
       `monitor/smoke.py`'s call of `run_job` to keep it working; 7.10 routes it through the
       interface.
+    - *As built (7.9b, 2026-12-27), three corrections from its reviews.* `close`'s ending
+      carries the runner's decision as well as the worktree: `status`, `error` and
+      `finished_at`. The `ended` event was the decision's only carrier, and when that one
+      call failed `close` wrote a `running` row and the job held its slot for good (race
+      review, reproduced by making the call fail; in one process it cannot fail, across a
+      network it can). `close` alone now ends a job: an ending that names none of the
+      runner's four statuses, or is not a mapping, ends a live record as `failed`. What a
+      lost `ended` call still costs is the state that rode beside it, such as a result
+      OpenCode assigned after its last row write. Second, the sentence above about a
+      harness the install lacks was short: it costs two metrics reads, and on an endpoint
+      that answers them the failed job gains a `[metrics]` line and filled metric columns.
+      Third, a failed diff read's `[feedback-error] diff:` line now comes before the
+      `[metrics]` line, which follows from reading the diff first.
+    - *Found in both trees by the same review, not caused by this story.* A lone surrogate
+      character in a Bash command or a result makes every later row write raise
+      `UnicodeEncodeError`, which `Job._row_update` does not catch, and the row stays
+      `running`. A stall scan suspended in its probe while the session ends writes a
+      terminal row before the finish step. The done event is not set when the transcript
+      row, the transcript file and stderr all fail together. A database locked past the
+      busy timeout during the last write leaves the row `running`, with no retry. The first
+      three are a hardening fold after 7.9b; the fourth needs a decision on retrying.
 
 ## Single owners
 
@@ -540,7 +561,7 @@ against the lines it cites and changes or sharpens the tables above.
 ## Deliberate changes
 
 Everything else behaves as before. These do not, and each is pinned by a test that names
-this section (the fourth gets its test in 7.9):
+this section:
 
 1. A queued job's cancel is one transaction (the audit's `cancel_job` Act B).
 2. A progress line for a job that has finished and not yet settled stops counting at its
@@ -550,6 +571,8 @@ this section (the fourth gets its test in 7.9):
    with its notice, shows "re-invoked after its result". Before 7.8b the notice stayed until
    the next message that wrote an activity. The harness now reads its own record, not the
    hub's, and the session is no longer stalled at that point (review of 7.8b, 2026-12-27).
+   The stall scan skips a held-open job today, so the overwritten state is reached only by
+   another writer of the activity line; the test writes it by hand and says so.
 
 ## The boundary test
 
