@@ -439,7 +439,12 @@ undetermined adds no observation and is named in `no_observation`. `correction` 
 brief's true scores where d3 mis-scored it, logged against the ticket's definitions
 version. A routed job's ticket already holds its scores; a job that ran a named model has
 none, so its brief is scored through d3 at verdict time and the reply's
-`scored_at_verdict` flag says so. The reply carries the row's notices, where `pass
+`scored_at_verdict` flag says so. When that scoring cannot be done, because the config has
+no router entry, the brief cannot be read or d3 does not answer, the verdict is still
+recorded. It then has no scores, a pass does not read it, and the reply says `scored: false`
+with `unscored` naming the reason. A verdict that carries a `correction` is refused in that
+case, since there are no scores to correct. The main server has a `verdict` tool too, taking
+only the job and the answer. The reply carries the row's notices, where `pass
 pending` and `needs recalibration` mean what the scorecard section says. A scorecard pass
 is what folds the accumulated gates, verdicts and probe results into cells, and a routing
 decision reads the cells as they stand and records the pass it read in the ticket.
