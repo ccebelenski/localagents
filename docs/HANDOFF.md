@@ -4,7 +4,7 @@ Resume note for the next session. Rewritten at every session close; history is i
 
 **2026-12-28, later the same day: two stories after Epic 7 are landed (R1, R2), and the
 operator answered Step 2's design questions without approving a build.** Main at the commit
-this note rides on, suite 2139 passed, 1 skipped, nothing pushed, schema 14. (The heading says two
+this note rides on, suite 2140 passed, 1 skipped, nothing pushed, schema 14. (The heading says two
 stories; R3 landed after it was written, see below.)
 
 - R1 (4d808b4): `list_models` carries a `record` per served model, the last 30 days from the
@@ -23,6 +23,11 @@ stories; R3 landed after it was written, see below.)
   main server; where the brief cannot be scored it is stored unscored and counted in the
   record, and the scorecard does not read it. The coordinator records a verdict for every job
   it reviews (the server's instructions say so). Reviews: `t/reviewR3/`.
+- R4 (507bfd2): the relay no longer forwards `defer_loading` on a tool. Found when the probe
+  `tool-mcp-stats` timed out on two new builds; every earlier pass of that probe had called
+  the tools blind. Open: the operator's calibrations run with Claude Code's tool search on and
+  the coordinator's runs from inside a session do not, and why is not known. Calibrations of
+  the two new builds should be rerun for that probe.
 - Discussed, nothing built: a peer-graded "advanced" calibration tier (different models grade
   each other's probes; the process is code; a model only breaks ties) and verdicts as routine
   evidence with a periodic scorecard pass. The requirements are in the memory note for the
