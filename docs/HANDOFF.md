@@ -28,6 +28,10 @@ stories; R3 landed after it was written, see below.)
   the tools blind. Open: the operator's calibrations run with Claude Code's tool search on and
   the coordinator's runs from inside a session do not, and why is not known. Calibrations of
   the two new builds should be rerun for that probe.
+- For the benchmark-set work (the operator: "just add it to the pile"): the `review-clean`
+  fixture's `average()` has an unstated input contract and breaks its docstring on an empty
+  generator, so a strict reviewer is marked down for a defensible finding. State the contract
+  in the fixture when the set is next versioned.
 - Discussed, nothing built: a peer-graded "advanced" calibration tier (different models grade
   each other's probes; the process is code; a model only breaks ties) and verdicts as routine
   evidence with a periodic scorecard pass. The requirements are in the memory note for the
