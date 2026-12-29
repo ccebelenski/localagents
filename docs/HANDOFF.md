@@ -4,7 +4,8 @@ Resume note for the next session. Rewritten at every session close; history is i
 
 **2026-12-28, later the same day: two stories after Epic 7 are landed (R1, R2), and the
 operator answered Step 2's design questions without approving a build.** Main at the commit
-this note rides on, suite 2121 passed, 1 skipped, nothing pushed, schema 14.
+this note rides on, suite 2139 passed, 1 skipped, nothing pushed, schema 14. (The heading says two
+stories; R3 landed after it was written, see below.)
 
 - R1 (4d808b4): `list_models` carries a `record` per served model, the last 30 days from the
   store (`hub/record.py`). R2 (69bfb36): `run_agent` refuses a named model this server has not
@@ -18,9 +19,10 @@ this note rides on, suite 2121 passed, 1 skipped, nothing pushed, schema 14.
   operator's answers (HTTP; hub down means refusal; one token generated on the hub and copied
   into the remotes' yaml; a remote holds only the pointer to the hub; a workgroup is who it is
   for) are in the hub spec, "Operator decisions for Step 2". No Step 2 work without a go.
-- Open for the operator: a verdict needs the router's MCP server and its scoring service, so
-  none has ever been recorded (0 in the store) and the record's accepted and rejected counts
-  stay empty. Whether a plain accept or reject may be stored without scoring is undecided.
+- R3 (78e1fbd): a plain verdict is always recordable. `verdict(job_id, accepted)` is on the
+  main server; where the brief cannot be scored it is stored unscored and counted in the
+  record, and the scorecard does not read it. The coordinator records a verdict for every job
+  it reviews (the server's instructions say so). Reviews: `t/reviewR3/`.
 - Discussed, nothing built: a peer-graded "advanced" calibration tier (different models grade
   each other's probes; the process is code; a model only breaks ties) and verdicts as routine
   evidence with a periodic scorecard pass. The requirements are in the memory note for the

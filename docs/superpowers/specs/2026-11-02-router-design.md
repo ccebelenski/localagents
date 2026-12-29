@@ -496,6 +496,13 @@ brief text, the scored and the corrected values and the definitions version: the
 editing definitions (now), a nearest-neighbour correction memory (later, if corrections repeat),
 a fine-tune (if ever). None of those is in this build; the log is.
 
+True since 2026-12-28 (story R3): where a directly named job's brief cannot be scored (no
+router entry, no brief or an unreadable one, d3 not answering) a verdict without a correction is
+recorded all the same, with no ticket, and the reply says `scored: false` and `unscored: <why>`.
+Such a verdict is no observation and no evidence item for a pass; the main server's `list_models`
+record counts it. A verdict with a correction still refuses there. The main server carries a
+`verdict(job_id, accepted)` tool beside this one.
+
 ## 10. Calibration: the interface this spec fixes
 
 The set itself (which instances from which sources, how many per tier and language, the nominal

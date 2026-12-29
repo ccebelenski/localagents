@@ -116,6 +116,12 @@ and how long ago the model was last used. A model nobody has used reads `jobs: 0
 that is no longer served is not listed. Accepted and rejected verdicts are counted when any
 have been recorded.
 
+A verdict is your own judgement of a job after you have reviewed its work, recorded with
+`verdict(job_id, accepted)`. It is the one part of the record that says whether the work was
+good, so it is worth recording for every job you review. If a router entry is configured and
+its scoring service answers, the verdict also becomes evidence for the router's scorecard
+([router.md](router.md)), and the reply's `scored` says whether it did.
+
 `run_agent` starts a job on a named model only if this server listed that model on that
 endpoint within the last 15 minutes. Otherwise it answers `look_first` and starts nothing. This
 is there for the coordinating model, which tends to send every job to the model it used last.
@@ -130,6 +136,7 @@ model its session ran on. Set `defaults.require_look: false` to turn the check o
 |---|---|
 | `list_models` | endpoints with live health (`host` up/down separately from the endpoint), served ids, context window, slot occupancy, and each served model's `record` of the last 30 days; `brief=true` returns a short form with one entry per served model |
 | `run_agent` | start a job: `task`, `model`, `endpoint`, `harness` (`claude-code`/`opencode`), `cwd`, `isolation` (`none`/`worktree`), `wait_s`, `timeout_s`, `max_turns`, `permission_mode`, `allowed_tools`, `system_prompt_append`, `resume_job`, `background_tasks`, `effort` (`low`/`medium`/`high`), `sampling`, `priority`, and the router's `admit`, `tolerance` and `avoid_job` ([router.md](router.md)) |
+| `verdict` | record whether you accepted a finished job's work: `job_id`, `accepted`. One per job, and a second replaces the first |
 | `wait_job` / `wait_jobs` / `cancel_job` | the waits block on any server's job — another server's is polled from its row in the shared database — reporting progress while they block; `wait_jobs` takes several ids (`mode` all/any); `cancel_job` stops a job this server started and returns its final record once the session's teardown has settled it (up to two minutes, with progress; a `note` says when it has not) |
 | `job_status` / `job_log` / `list_jobs` | read any server's jobs, from the database; `job_log(tools=N)` adds the last N tool calls and carries a `note` when neither the finished job's `transcripts` row nor its directory exists — a finished job's transcript is read from the database, so it outlives the file's retention — `job_log(tail_lines=0)` returns the whole transcript, `list_jobs(all=True)` spans every server's, and the listing answers with the 50 newest by default (`limit=0` lists everything) |
 | `foreign_job` | the answer only `cancel_job` and `run_agent(resume_job=…)` give for a job another server started (they need its process); the waits and the three reads above work on any job |
