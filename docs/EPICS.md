@@ -3489,6 +3489,17 @@ spec's 7.1 and 7.2 are built as one story (the same module and the same four fil
 
 Epic 7 closed 2026-12-28. Retrospective: `docs/retros/2026-12-28-hub-boundary.md`. What Step 2 inherits is the spec's section "As built, and what Step 2 inherits".
 
+## After Epic 7: the record and the look (operator 2026-12-28)
+
+The operator, on a coordinator that picks models from habit and old notes: "What would be good is if we can remove some of that judgement from your 'notes' and make it more grounded in current facts", then "it needs to live in the MCP otherwise you're burning tokens - it has to be 'cheap'", and for the gate "You can't call run_agent without first getting a token from the new endpoint? That would ensure you at least look first."
+
+| story | build | review | landed |
+|---|---|---|---|
+| R1: `list_models` carries a `record` per served model (`hub/record.py`, one statement for the fleet, 30 days) | Hy4.1-flash/dgx1-a, job 83b18e04, 60 turns, 15 min (its first job here) | Qwen4-35B/ai9, job bd2d876e, 59 turns, 7 min, and Muse-Glimmer-1.5/ai1-1, job 32f937a7, 33 turns, 3 min: no defect; fold by the coordinator of two shared observations (every finished status named; the age never below zero) | 4d808b4, 2099 passed |
+| R2: `run_agent` refuses a named model this server has not listed in the last 15 minutes (`look_first`, nothing written); `list_models(brief=true)`; `defaults.require_look` | Hy4.1-flash/dgx1-a, job 46a3f430, 118 turns, 34 min | Qwen3.8-Flash-Next/ai1, job eb348990, 64 turns, 21 min, and Muse-Glimmer-1.5/ai1-1, job 8209e5af, 40 turns, 8 min: no defect; fold by the coordinator (a resume is exempt where its session ran; the texts held to the constant) | 69bfb36, 2121 passed |
+
+Open: a verdict cannot be recorded without the router's MCP server and its scoring service, so the record's accepted and rejected counts stay empty (the store held 0 verdicts on 2026-12-28). Whether a plain accept or reject may be stored without scoring is the operator's.
+
 ## Epic 4: operations (V2, not scheduled)
 
 Open items the operator has named but not shaped (2026-10-30): database purge ("It does need to

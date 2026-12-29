@@ -384,7 +384,7 @@ standing preference in the same syntax), `harness` (`claude-code` or `opencode`)
 `permission_mode` (`acceptEdits`), `allowed_tools` and `disallowed_tools`,
 `setting_sources`, `max_turns` (60), `timeout_s` (1800), `background_tasks` (true) with
 `bash_timeout_s` (600) and `bash_max_timeout_s` (1800) for foreground-only jobs,
-`probe_timeout_s` (2.5), `job_retention_days` (7), the debugging switches `log_events` and
+`probe_timeout_s` (2.5), `job_retention_days` (7), `require_look` (true), the debugging switches `log_events` and
 `dump_requests`, and `system_prompt_append`, a suffix telling the agent it's a delegate and
 how to report back. The tool and permission settings use Claude Code's names; an
 OpenCode job gets them translated ([docs/opencode.md](docs/opencode.md)). `monitor:` is the monitor's own

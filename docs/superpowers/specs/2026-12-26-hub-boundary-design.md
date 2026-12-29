@@ -841,6 +841,9 @@ What one process still hides, for whoever designs Step 2:
 - Writing the ticket's `admitted` inside the admission's transaction (point 15) was left: it
   changes the admission path and no defect stands against today's order.
 - `db.py`'s v9 migration spells the live statuses itself; it cannot import their owner.
+- The look that `run_agent` requires (story R2) is remembered per hub, which is per client
+  while each client has its own process. A hub serving many sessions must remember it per
+  session, or one caller's listing covers every caller's jobs.
 - The boundary test's import scan reads import statements; an `importlib` call is seen only by
   the fresh-interpreter part, and only if it runs at import.
 
