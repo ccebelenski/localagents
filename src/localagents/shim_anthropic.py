@@ -13,6 +13,9 @@ relay core (shim.py) forwards the request and records it; this module is what is
   that are adjacent to the assistant's tool call; the mixed message breaks that adjacency behind
   llama.cpp's ``/v1/messages`` converter and the model never sees any of its tool output.
 * A tool result's ``tool_reference`` items (ToolSearch's answer) become text.
+* A tool marked ``defer_loading`` (one the session loaded through ToolSearch) loses the mark,
+  and Claude Code's ``DeferredToolPlaceholder`` is not sent: a local server has no
+  tool_reference to reveal a deferred tool by, and the ones measured drop it from the prompt.
 * ``/v1/messages/count_tokens`` falls back to a char/4 estimate if the backend lacks it, and
   Claude Code's ``/api/hello`` warm-up is answered without reaching the backend.
 * Backend "context exceeded" errors (shim_wire.context_overflow) are rewritten into Anthropic's
@@ -48,7 +51,48 @@ def answer_locally(path: str) -> dict[str, Any] | None:
 
 def prepare(path: str, body: dict[str, Any]) -> dict[str, Any]:
     """The request as the backend gets it, with the shim's note under ``_localagents``."""
-    return normalise_messages_body(body) if path.endswith("/v1/messages") else body
+    if not path.endswith("/v1/messages"):
+        return body
+    undeferred = _undefer_tools(body)
+    if undeferred:
+        body.setdefault("_localagents", {})["tools_undeferred"] = undeferred
+    return normalise_messages_body(body)
+
+
+# Claude Code's own entry in ``tools`` while tool search is on; its description says "never
+# call this tool". It exists for Anthropic's API and means nothing to a local server.
+DEFERRED_PLACEHOLDER = "DeferredToolPlaceholder"
+
+
+def _undefer_tools(body: dict[str, Any]) -> int:
+    """Make each tool the session loaded through ToolSearch an ordinary tool. With tool search
+    on, Claude Code holds a deferred tool back until ToolSearch names it, then sends its
+    definition marked ``defer_loading: true``: Anthropic's API reveals such a tool to the model
+    when a ``tool_reference`` in the conversation names it. The shim turns that reference into
+    text (_text_tool_references), and a local server has no such rule: the two engine families
+    measured on 2026-12-29 drop a marked tool from the prompt, so the model is told the tool
+    is loaded and never sees it. The mark is removed (true or false: the key is Anthropic's)
+    and the placeholder entry is not sent. Returns how many deferred tools became ordinary
+    ones; a ``tools`` value that is not a list is left as it is."""
+    tools = body.get("tools")
+    if not isinstance(tools, list):
+        return 0
+    kept: list[Any] = []
+    n = 0
+    for t in tools:
+        if not isinstance(t, dict):
+            kept.append(t)
+            continue
+        if t.get("name") == DEFERRED_PLACEHOLDER:
+            continue
+        if "defer_loading" in t:
+            if t["defer_loading"]:
+                n += 1
+            t = {k: v for k, v in t.items() if k != "defer_loading"}
+        kept.append(t)
+    if len(kept) != len(tools) or n or any(isinstance(t, dict) and "defer_loading" in t for t in tools):
+        body["tools"] = kept
+    return n
 
 
 def count_tokens_estimate(path: str, status: int, raw: bytes) -> int | None:

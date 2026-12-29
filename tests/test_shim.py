@@ -622,3 +622,50 @@ def test_a_tool_reference_in_a_tool_result_reaches_the_backend_as_text():
     assert out["_localagents"]["tool_references_as_text"] == 1
     assert "tool_reference" not in json.dumps({k: v for k, v in out.items() if k != "_localagents"}).replace(
         "tool_reference: ", "")
+
+
+def test_a_deferred_tool_reaches_the_backend_as_an_ordinary_tool():
+    """Calibration of two new builds, 2026-12-29 (jobs d9b4d972 and its twin on another box):
+    with Claude Code's tool search on, a tool the session loaded through ToolSearch arrives on
+    the next request carrying ``defer_loading: true`` (Anthropic's API shows such a tool to the
+    model once a ``tool_reference`` names it). A local server knows no tool_reference: both
+    engine families measured that day DROPPED the marked tool from the prompt (a two-tool
+    request shrank from 845 to 286 prompt tokens with the mark; a model asked for its tools
+    named only the unmarked one), so the model was told the tool was loaded, never saw it, and
+    looped until its timeout. The tool entries below are a dumped request's own.
+
+    The mark is gone by the time the body leaves the shim, the placeholder Claude Code adds to
+    keep deferred loading alive is not sent at all, every other key and tool is untouched, and
+    the count rides the note."""
+    from localagents.shim_anthropic import prepare
+
+    bash = {"name": "Bash", "description": "run a command",
+            "input_schema": {"type": "object", "properties": {"command": {"type": "string"}}}}
+    status = {"name": "mcp__localagents__job_status",
+              "description": "Current status, last activity, files changed, and result (if finished) of a job.",
+              "input_schema": {"type": "object", "properties": {"job_id": {"title": "Job Id", "type": "string"}},
+                               "required": ["job_id"], "title": "job_statusArguments"},
+              "defer_loading": True}
+    placeholder = {"name": "DeferredToolPlaceholder",
+                   "description": "Reserved placeholder that keeps deferred tool loading active; never call this tool.",
+                   "input_schema": {"type": "object", "properties": {}}, "defer_loading": True}
+    body = {"messages": [{"role": "user", "content": "go"}],
+            "tools": [dict(bash), dict(status), dict(placeholder)]}
+    out = prepare("/v1/messages", body)
+    want_status = {k: v for k, v in status.items() if k != "defer_loading"}
+    assert out["tools"] == [bash, want_status]
+    assert out["_localagents"]["tools_undeferred"] == 1
+    assert "defer_loading" not in json.dumps(out)
+
+    # a request with no deferred tool is not touched and carries no note for it
+    plain = {"messages": [{"role": "user", "content": "go"}], "tools": [dict(bash)]}
+    out = prepare("/v1/messages", plain)
+    assert out["tools"] == [bash] and "tools_undeferred" not in out.get("_localagents", {})
+    # no tools at all, and a tools value that is not a list, pass through
+    assert "tools" not in prepare("/v1/messages", {"messages": [{"role": "user", "content": "go"}]})
+    odd = prepare("/v1/messages", {"messages": [{"role": "user", "content": "go"}], "tools": "x"})
+    assert odd["tools"] == "x"
+    # a mark that is false is no deferral: the key goes, the tool stays, nothing is counted
+    off = prepare("/v1/messages", {"messages": [{"role": "user", "content": "go"}],
+                                   "tools": [{**bash, "defer_loading": False}]})
+    assert off["tools"] == [bash] and "tools_undeferred" not in off.get("_localagents", {})
