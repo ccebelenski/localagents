@@ -17,6 +17,7 @@ import httpx
 
 from .. import db
 from .. import sampling as sampler
+from . import record
 from ..jobs import JobStore
 from ..probeset import load_set  # shared (7.10e build 3): safe at top, probeset imports nothing of the package
 from ..registry import ModelUnavailable, Registry, local_path, update_local
@@ -118,12 +119,15 @@ async def fleet_view(store: JobStore, reg: Registry) -> dict[str, Any]:
     facts_error = None
     exposed: dict[str, dict] = {}
     router_facts: dict[str, Any] = {}
+    recent: dict[tuple[str, str], dict] = {}
+    now = time.time()
     try:
         conn = store.conn
-        exposed, pools = await _exposed_endpoints(reg, conn, probes, time.time())
+        exposed, pools = await _exposed_endpoints(reg, conn, probes, now)
         router_facts = _exposed_router(conn, pools)
+        recent = record.records(conn, now)
     except (sqlite3.Error, db.SchemaError) as e:
-        exposed, router_facts = {}, {}
+        exposed, router_facts, recent = {}, {}, {}
         facts_error = f"{type(e).__name__}: {e}"
     endpoints = {}
     for n, e in reg.endpoints.items():
@@ -139,6 +143,9 @@ async def fleet_view(store: JobStore, reg: Registry) -> dict[str, Any]:
             if defaults:
                 d["sampling"] = defaults
             # `backend_sampling` (the server's own defaults, from the probe) is already in d
+            if facts_error is None and probes[n].get("up"):
+                d["record"] = {m: recent.get((n, m), {"jobs": 0})
+                               for m in probes[n].get("models") or []}
         endpoints[n] = d
     out: dict[str, Any] = {"config": str(reg.path), "default_model": reg.defaults.model,
                            "endpoints": endpoints}

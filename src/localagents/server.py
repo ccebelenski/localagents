@@ -70,6 +70,10 @@ async def list_models() -> dict[str, Any]:
     An entry declared `backend: detect` shows the kind its server named in `backend`, with
     `detected` (`backend`, and `by`: where the name was read, null when the server named
     nothing and is read as `other`); while it is down `backend` is `detect`.
+    Every real endpoint that is up also carries `record`, each served id's finished-job record over
+    30 days with `jobs`, `succeeded`, `timeout`, `failed`, `lost`, `cancelled`, `dropped`,
+    `empty`, `compacted`, `median_minutes`, `last_days`, `accepted` and `rejected` (zero counts
+    and a missing median are omitted, and a served id with no jobs reads `jobs`: 0).
     A `router` entry serves only its own name: it carries `router: True` and the fleet's
     `context_range` — the smallest and largest real windows probed right now — instead of a
     window of its own, plus `calibrated_rows` (endpoint x served id with a complete core

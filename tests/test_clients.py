@@ -72,6 +72,13 @@ CHANGED_SINCE: list[tuple[str, str, str]] = [
     ("detect", "    llama.cpp-compatible but advertise nothing).\n",
      "    llama.cpp-compatible but advertise nothing). `detect` reads the kind from the server's own\n"
      "    name on every probe, for an address whose server is swapped by hand.\n"),
+    # R1: list_models names the recent record its real endpoints carry
+    ("R1", "    nothing and is read as `other`); while it is down `backend` is `detect`.\n",
+     "    nothing and is read as `other`); while it is down `backend` is `detect`.\n"
+     "    Every real endpoint that is up also carries `record`, each served id's finished-job record over\n"
+     "    30 days with `jobs`, `succeeded`, `timeout`, `failed`, `lost`, `cancelled`, `dropped`,\n"
+     "    `empty`, `compacted`, `median_minutes`, `last_days`, `accepted` and `rejected` (zero counts\n"
+     "    and a missing median are omitted, and a served id with no jobs reads `jobs`: 0).\n"),
 ]
 # tools added since the snapshot, with the story that added each: their text is their own
 ADDED_SINCE = {"set_sampling": "sampling"}
