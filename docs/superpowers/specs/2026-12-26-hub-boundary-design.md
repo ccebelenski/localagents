@@ -867,3 +867,12 @@ vs complete knowledge." These answers bind a design if one is asked for.
   store of the machine that becomes the hub; every other machine's store is kept as a file and
   not merged. Row ids are per store and the scorecard rows of two stores measure the same
   endpoints, so a merge is one-off code that produces duplicates.
+- A remote machine's config: the operator, same day: "the remote machines don't need to hold
+  the full fleet information - they should pull it from the hub and only have the pointer to the
+  hub." So a remote's yaml holds the hub's URL and the token and no endpoint entries. Step 1
+  already makes this possible: the job side cannot import the registry (the boundary test's
+  forbidden list), an endpoint's URL and key never reach it (`complete`, and the grant of point
+  18), and `fleet_view` is the fleet as data.
+- Who it is for, the operator, same day: a workgroup sharing one hub, with the single monitor
+  view as the main value, and the router later. Open for a design: whether any member may
+  change the fleet through `register_endpoint` and `set_sampling`, or only the hub machine.
