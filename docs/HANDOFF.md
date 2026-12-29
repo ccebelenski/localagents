@@ -2,6 +2,31 @@
 
 Resume note for the next session. Rewritten at every session close; history is in git.
 
+**2026-12-28, later the same day: two stories after Epic 7 are landed (R1, R2), and the
+operator answered Step 2's design questions without approving a build.** Main at the commit
+this note rides on, suite 2121 passed, 1 skipped, nothing pushed, schema 14.
+
+- R1 (4d808b4): `list_models` carries a `record` per served model, the last 30 days from the
+  store (`hub/record.py`). R2 (69bfb36): `run_agent` refuses a named model this server has not
+  listed in the last 15 minutes (`look_first`); `list_models(brief=true)` is the short form;
+  `defaults.require_look` turns it off (`hub/look.py`). Table and job ids: `docs/EPICS.md`,
+  "After Epic 7". Reviews and probes: `t/reviewR1/`, `t/reviewR2/`. Running MCP servers need a
+  reconnect to get both.
+- Full live calibrations through the hub ran on the real store: ai1 and a first calibration of
+  a new model, 14 of 14 each, runs complete, scorecard passes written.
+- Step 2 is still undecided ("the tradeoff is simplicity vs complete knowledge"). The
+  operator's answers (HTTP; hub down means refusal; one token generated on the hub and copied
+  into the remotes' yaml; a remote holds only the pointer to the hub; a workgroup is who it is
+  for) are in the hub spec, "Operator decisions for Step 2". No Step 2 work without a go.
+- Open for the operator: a verdict needs the router's MCP server and its scoring service, so
+  none has ever been recorded (0 in the store) and the record's accepted and rejected counts
+  stay empty. Whether a plain accept or reject may be stored without scoring is undecided.
+- Discussed, nothing built: a peer-graded "advanced" calibration tier (different models grade
+  each other's probes; the process is code; a model only breaks ties) and verdicts as routine
+  evidence with a periodic scorecard pass. The requirements are in the memory note for the
+  benchmark epic. The calibration set does not separate models today: 208 of 210 core results
+  pass and 13 of 14 rows hold identical cells.
+
 **2026-12-28: Epic 7, the hub boundary, is closed (Step 1 of the hub split).** Main at the
 commit this note rides on, suite 2083 passed, 1 skipped, nothing pushed; schema 14, unchanged.
 The operator's go was for Step 1 only ("After that we can step back and consider step 2
