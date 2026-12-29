@@ -316,6 +316,10 @@ def test_last_named_backend_walks_the_endpoint_rows_and_probes_endpoint_t(conn):
     plan = _plan(conn, db._LAST_NAMED_BACKEND_SQL, ("ai2", "http://10.0.0.60:8080", "ai2"))
     assert any("SEARCH e USING COVERING INDEX sqlite_autoindex_endpoints_1 (name=? AND base_url=?)" in d
                for d in plan), plan
-    walks = [d for d in plan if "SEARCH p USING COVERING INDEX probes_endpoint_t (endpoint_id=?)" in d]
+    # SQLite 3.50 and later label the EXISTS subquery's walk "SEARCH p EXISTS USING ..." (seen on
+    # CI's Python 3.13, 2026-12-29); older ones print the same walk without the word.
+    walks = [d for d in plan
+             if d.replace("SEARCH p EXISTS ", "SEARCH p ").count(
+                 "SEARCH p USING COVERING INDEX probes_endpoint_t (endpoint_id=?)")]
     assert len(walks) == 3, plan
     assert not any(d.startswith("SCAN") for d in plan), plan
