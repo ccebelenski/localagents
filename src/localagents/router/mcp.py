@@ -335,8 +335,18 @@ async def queue(endpoint: str | None = None, drop: str | None = None) -> dict[st
     return await hub.queue_view({"endpoint": endpoint})
 
 
+def _close_session() -> None:
+    """main's exit hook, as the main server's (server._close_session): the `calibrate` tool
+    opens this process's session row, and the row is marked stopped when the process ends. The
+    session the hub holds AT EXIT is the one closed; a process that never opened one closes
+    nothing (close_session is idempotent and never raises)."""
+    hub = boot.local()
+    hub.close_session(hub.session_id)
+
+
 def main(argv: list[str] | None = None) -> None:
     import argparse
+    import atexit
 
     ap = argparse.ArgumentParser(
         prog="localagents router",
@@ -349,4 +359,5 @@ def main(argv: list[str] | None = None) -> None:
     a = ap.parse_args(argv)
     if a.config:
         os.environ["LOCALAGENTS_CONFIG"] = str(Path(a.config).expanduser().resolve())
+    atexit.register(_close_session)
     mcp.run(transport=a.transport)

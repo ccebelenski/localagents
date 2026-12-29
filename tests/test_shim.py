@@ -669,3 +669,131 @@ def test_a_deferred_tool_reaches_the_backend_as_an_ordinary_tool():
     off = prepare("/v1/messages", {"messages": [{"role": "user", "content": "go"}],
                                    "tools": [{**bash, "defer_loading": False}]})
     assert off["tools"] == [bash] and "tools_undeferred" not in off.get("_localagents", {})
+
+
+def _count_body():
+    return {
+        "model": "m",
+        "messages": [
+            {"role": "system", "content": "reminder"},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t1",
+                 "content": [{"type": "tool_reference", "tool_name": "TaskStop"}]},
+                {"type": "text", "text": "kept"},
+            ]},
+        ],
+        "tools": [
+            {"name": "Bash", "input_schema": {"type": "object"}},
+            {"name": "status", "defer_loading": True, "input_schema": {"type": "object"}},
+            {"name": "DeferredToolPlaceholder", "input_schema": {"type": "object"}},
+        ],
+    }
+
+
+def _relay_capture(tmp_path, monkeypatch, path, body, send, *, levers=None, hook=None):
+    """Drive one relay request and return its reply, request row, and job."""
+    import asyncio
+
+    from starlette.requests import Request
+
+    from localagents import jobs
+    from localagents.shim import Shim
+
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    monkeypatch.setenv("LOCALAGENTS_DB", str(tmp_path / "relay.db"))
+    extra = {} if levers is None else {"levers": levers}
+    job = jobs.JobStore().new(
+        task="t", model="m", endpoint="e", base_url="http://x:8080", backend="llama.cpp", host="local",
+        cwd="/srv", run_cwd="/srv", isolation="none", **extra,
+    )
+    job._on_request = hook
+    shim = Shim(lambda jid: job)
+    shim._client.send = send
+    raw = json.dumps(body).encode()
+
+    async def receive():
+        return {"type": "http.request", "body": raw, "more_body": False}
+
+    scope = {
+        "type": "http", "method": "POST", "headers": [(b"content-type", b"application/json")],
+        "path": f"/job/{job.id}{path}", "query_string": b"", "root_path": "",
+        "path_params": {"job_id": job.id, "path": path.lstrip("/")},
+    }
+    resp = asyncio.run(shim.relay(Request(scope, receive)))
+    row = job._conn.execute(
+        "SELECT r.* FROM requests r JOIN paths p ON p.id = r.path_id"
+    ).fetchone()
+    return resp, row, job
+
+
+def test_count_tokens_gets_the_same_rewrites_as_messages(tmp_path, monkeypatch):
+    import httpx
+
+    seen = []
+
+    async def send(upstream, stream=True):
+        seen.append(upstream.content)
+        return httpx.Response(200, json={"input_tokens": 1}, request=upstream)
+
+    body = _count_body()
+    _relay_capture(tmp_path, monkeypatch, "/v1/messages/count_tokens", body, send)
+    _relay_capture(tmp_path, monkeypatch, "/v1/messages", body, send)
+    count, messages = [json.loads(raw) for raw in seen]
+    assert count["tools"] == messages["tools"]
+    assert count["messages"] == messages["messages"]
+    assert [tool["name"] for tool in count["tools"]] == ["Bash", "status"]
+    assert "defer_loading" not in json.dumps(count["tools"])
+    assert "DeferredToolPlaceholder" not in json.dumps(count["tools"])
+    assert '"type": "tool_reference"' not in json.dumps(count["messages"])
+    assert "_localagents" not in count
+
+
+def test_count_tokens_skips_levers_and_observer_and_keeps_its_row(tmp_path, monkeypatch):
+    import httpx
+
+    seen = []
+    observed = []
+
+    async def send(upstream, stream=True):
+        seen.append(upstream.content)
+        return httpx.Response(200, json={"input_tokens": 1}, request=upstream)
+
+    body = _count_body()
+    _, row, _ = _relay_capture(
+        tmp_path, monkeypatch, "/v1/messages/count_tokens", body, send,
+        levers={"thinking": False, "effort": "high", "sampling": {"temperature": 0.25}},
+        hook=lambda path, body: observed.append((path, body)),
+    )
+    sent = json.loads(seen[0])
+    assert not {"chat_template_kwargs", "reasoning_effort", "output_config", "temperature"} & sent.keys()
+    assert observed == []
+    # The count's record remains the record of the request as it arrived, as it is today.
+    assert row["bytes"] == len(json.dumps(body))
+    assert row["messages"] == len(body["messages"])
+    assert row["tools"] == len(body["tools"])
+    assert row["moved_system"] is None and row["folded_text"] is None
+
+
+def test_count_tokens_fallback_estimates_the_rewritten_bytes(tmp_path, monkeypatch):
+    import copy
+
+    import httpx
+
+    from localagents.shim_anthropic import prepare
+
+    body = _count_body()
+    expected = prepare("/v1/messages", copy.deepcopy(body))
+    expected.pop("_localagents", {})
+    expected_raw = json.dumps(expected).encode()
+    seen = []
+
+    async def send(upstream, stream=True):
+        seen.append(upstream.content)
+        return httpx.Response(404, request=upstream)
+
+    resp, row, _ = _relay_capture(tmp_path, monkeypatch, "/v1/messages/count_tokens", body, send)
+    assert resp.status_code == 200
+    assert json.loads(resp.body) == {"input_tokens": max(1, len(expected_raw) // 4)}
+    assert seen[0] == expected_raw
+    assert row["http_status"] == 404
+    assert row["error"] == "count_tokens unsupported; estimated"

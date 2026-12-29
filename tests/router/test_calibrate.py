@@ -1498,6 +1498,60 @@ def test_a_refused_command_has_opened_a_session_first(conn, monkeypatch, capsys)
     assert row["transport"] == "calibrate"
 
 
+@pytest.mark.parametrize("argv,result,exit_code", [
+    (["ep", "--estimate"], {"outcome": "estimate"}, None),
+    (["ep"], {"outcome": "config_error", "message": "bad config"}, 2),
+    (["ep"], {"outcome": "unknown_endpoint"}, 2),
+    (["ep"], {"outcome": "endpoint_busy"}, 1),
+    (["ep"], {"outcome": "run-id", "status": "complete"}, 0),
+    (["ep"], {"outcome": "run-id", "status": "incomplete"}, 1),
+])
+def test_cli_closes_its_session_row_after_every_run_exit(monkeypatch, argv, result, exit_code):
+    monkeypatch.setattr(launch, "keep_alive", lambda: None)
+
+    async def fake_run(*args, **kwargs):
+        return result
+
+    monkeypatch.setattr(calibrate, "run", fake_run)
+    if exit_code is None:
+        calibrate.main(argv)
+    else:
+        with pytest.raises(SystemExit) as exc:
+            calibrate.main(argv)
+        assert exc.value.code == exit_code
+    row = boot.store.conn.execute(
+        "SELECT stopped FROM mcp_servers WHERE id = ?", (boot.store.server_id,)
+    ).fetchone()
+    assert row["stopped"] is not None
+
+
+def test_cli_closes_its_session_row_when_run_raises(monkeypatch):
+    monkeypatch.setattr(launch, "keep_alive", lambda: None)
+
+    async def fake_run(*args, **kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(calibrate, "run", fake_run)
+    with pytest.raises(RuntimeError, match="boom"):
+        calibrate.main(["ep"])
+    row = boot.store.conn.execute(
+        "SELECT stopped FROM mcp_servers WHERE id = ?", (boot.store.server_id,)
+    ).fetchone()
+    assert row["stopped"] is not None
+
+
+def test_cli_closes_a_recompute_row_opened_lazily(monkeypatch):
+    async def fake_recompute(endpoint, set_path=None):
+        boot.store.conn.execute("SELECT 1").fetchone()  # the store's first use creates its row
+
+    monkeypatch.setattr(calibrate, "_recompute", fake_recompute)
+    calibrate.main(["ep", "--recompute"])
+    row = boot.store.conn.execute(
+        "SELECT stopped FROM mcp_servers WHERE id = ?", (boot.store.server_id,)
+    ).fetchone()
+    assert row["stopped"] is not None
+
+
 def test_an_estimate_only_run_does_not_start_the_relay(conn, probes, installed, seam, monkeypatch):
     """Intended difference 2 (story 7.10e build 2): "An estimate-only run no longer starts the
     relay (it never used it)." The command's start-up called ``boot.shim.start`` before every
@@ -1559,6 +1613,9 @@ def test_recompute_runs_a_pass(conn, tmp_path, monkeypatch, capsys):
     cfg.write_text("")
     _reg()  # the command checks the name against the hub's config first
     calibrate.main(["ep", "--recompute", "--config", str(cfg)])
+    assert boot.store.conn.execute(
+        "SELECT stopped FROM mcp_servers WHERE id = ?", (boot.store.server_id,)
+    ).fetchone()[0] is not None
     assert conn.execute("SELECT COUNT(*) FROM scorecard_passes WHERE row_id = ?",
                         (row.id,)).fetchone()[0] == 1
     out = capsys.readouterr().out

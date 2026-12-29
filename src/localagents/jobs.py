@@ -628,6 +628,7 @@ class JobStore:
         self.jobs: dict[str, Job] = {}
         self._conn: sqlite3.Connection | None = None
         self._server_id: str | None = None
+        self._closed = False  # this store's row was closed; reopen() revives that row only
 
     # The database is opened on first use, not at construction: server.py builds the store at
     # import time, and importing the server (tests, `localagents --help`) must not create or
@@ -748,6 +749,21 @@ class JobStore:
         with db.immediate(self.conn):
             self.conn.execute("UPDATE mcp_servers SET updated = ? WHERE id = ?", (time.time(), self.server_id))
 
+    def reopen(self) -> None:
+        """Revive this store's row after its own close: clear stopped and move updated to now.
+        A row this store never closed is untouched; the hub's first-open writes stay first-only."""
+        if not self._closed or self._conn is None:
+            return
+        try:
+            with db.immediate(self._conn):
+                self._conn.execute(
+                    "UPDATE mcp_servers SET stopped = NULL, updated = ? WHERE id = ?",
+                    (time.time(), self.server_id),
+                )
+            self._closed = False
+        except (sqlite3.Error, db.SchemaError):
+            pass  # a later open can retry; a database failure must not fail the session
+
     def close(self) -> None:
         """Mark this server's row stopped (clean exit). Idempotent and never raises: it runs at
         exit via atexit, where a locked or broken database must not add noise to the shutdown."""
@@ -759,6 +775,7 @@ class JobStore:
                     "UPDATE mcp_servers SET stopped = ? WHERE id = ? AND stopped IS NULL",
                     (time.time(), self.server_id),
                 )
+            self._closed = True
         except sqlite3.Error:
             pass  # a row left unstopped ages out by heartbeat instead
 

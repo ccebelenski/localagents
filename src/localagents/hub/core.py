@@ -285,7 +285,8 @@ class Hub:
 
         The row's birth facts (pid, owner pid, cwd, build stamp) are still read by the store's
         lazy ``_open`` from this process, because in this step the hub and the session are one
-        process; the spec moves them into ``facts`` when the hub is its own process."""
+        process; the spec moves them into ``facts`` when the hub is its own process. A reopen
+        after close revives the row through the store, without repeating the config fill or sweep."""
         # config and transport only, not every describable column: shim_port is the relay's and
         # keeps its own once-guard in start_job until the story that makes it the hub's fact.
         # Checked before anything is opened or written (review of 7.5): a refused call leaves
@@ -295,6 +296,7 @@ class Hub:
             raise ValueError(f"open_session facts are config, transport, client; got {', '.join(sorted(bad))}")
         store = self._store_of()
         self.session_id  # if the store turned over, resets the state above
+        store.reopen()  # only a row this store closed; never touch a live row's heartbeat
         if not self._config_filled:
             # story 7.10a (design review 19): the config path is the hub's fact — the front
             # used to read registry.config_path() and hand it in, and now hands the transport

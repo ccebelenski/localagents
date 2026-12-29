@@ -651,3 +651,37 @@ def test_queue_lists_waiting_and_running_and_drops(monkeypatch):
     assert tuple(row) == ("dropped", "dropped by the queue tool")
     assert asyncio.run(router.queue(drop=waiting.id)) == {"dropped": False, "job_id": waiting.id}
     store.close()
+
+
+def test_the_router_server_closes_its_session_row_at_exit(monkeypatch):
+    """The reviews of R5 (and the builder's own table): the router server's `calibrate` tool
+    opens the process's session row (`hub.open_session({"transport": "calibrate"})`) and
+    nothing ever marked it stopped, so every `localagents router` process that served one left
+    a row reading live until its heartbeat aged out. The server registers an exit hook, as the
+    main server does, and the hook closes the session the hub holds at exit. (A real store:
+    this file's ``dbconn`` hands the hub a store with no server row, which is the wrong double
+    for a test about the row.)"""
+    import atexit
+
+    from localagents.hub import boot
+
+    hub = boot.local()
+    sid = hub.open_session({"transport": "calibrate"})["session_id"]   # what the tool does
+    assert sid is not None
+    read = db.open_db()
+    try:
+        def stopped():
+            return read.execute("SELECT stopped FROM mcp_servers WHERE id = ?", (sid,)).fetchone()[0]
+        assert stopped() is None
+        router._close_session()
+        assert stopped() is not None
+        router._close_session()   # idempotent: a second exit hook changes nothing and does not raise
+    finally:
+        read.close()
+
+    # and main registers it before serving
+    registered = []
+    monkeypatch.setattr(atexit, "register", lambda fn, *a, **k: registered.append(fn))
+    monkeypatch.setattr(router.mcp, "run", lambda **k: None)
+    router.main([])
+    assert router._close_session in registered

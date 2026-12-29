@@ -836,21 +836,27 @@ def main(argv=None) -> None:
     # The command reads no config and opens no database of its own since story 7.10e build 2:
     # the config failure is calibration_plan's config_error reply, and the endpoint refusals
     # ride the same act inside run. Both map to today's exit codes below.
-    if a.recompute:
-        asyncio.run(_recompute(a.endpoint, a.set_path))
-        return
-    result = asyncio.run(_go(a))
-    outcome = result["outcome"]
-    if outcome == "estimate":
-        return
-    if outcome == "config_error":
-        # today's line, with the act's message (which carries the exception's type name, as
-        # the tool's reply has always had it)
-        print(f"localagents calibrate: cannot read the config: {result['message']}",
-              file=sys.stderr)
-        raise SystemExit(2)
-    if outcome in ("unknown_endpoint", "not_calibratable", "no_probes"):
-        raise SystemExit(2)
-    if outcome in ("model_unavailable", "endpoint_busy", "run_in_progress"):
-        raise SystemExit(1)
-    raise SystemExit(0 if result["status"] == "complete" else 1)
+    hub = boot.local()
+    try:
+        if a.recompute:
+            asyncio.run(_recompute(a.endpoint, a.set_path))
+            return
+        result = asyncio.run(_go(a))
+        outcome = result["outcome"]
+        if outcome == "estimate":
+            return
+        if outcome == "config_error":
+            # today's line, with the act's message (which carries the exception's type name, as
+            # the tool's reply has always had it)
+            print(f"localagents calibrate: cannot read the config: {result['message']}",
+                  file=sys.stderr)
+            raise SystemExit(2)
+        if outcome in ("unknown_endpoint", "not_calibratable", "no_probes"):
+            raise SystemExit(2)
+        if outcome in ("model_unavailable", "endpoint_busy", "run_in_progress"):
+            raise SystemExit(1)
+        raise SystemExit(0 if result["status"] == "complete" else 1)
+    finally:
+        # The session may have been opened by _go, or lazily by _recompute's first store use.
+        # Every return, refusal and exception ends the command's row, just like the smoke front.
+        hub.close_session(hub.session_id)

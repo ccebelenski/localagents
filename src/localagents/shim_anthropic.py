@@ -51,7 +51,7 @@ def answer_locally(path: str) -> dict[str, Any] | None:
 
 def prepare(path: str, body: dict[str, Any]) -> dict[str, Any]:
     """The request as the backend gets it, with the shim's note under ``_localagents``."""
-    if not path.endswith("/v1/messages"):
+    if not (path.endswith("/v1/messages") or path.endswith("/v1/messages/count_tokens")):
         return body
     undeferred = _undefer_tools(body)
     if undeferred:

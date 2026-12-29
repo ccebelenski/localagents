@@ -199,6 +199,74 @@ def test_close_session_writes_stopped(hub_store):
     assert _row(hub_store)["stopped"] is not None
 
 
+def test_reopen_after_close_clears_stopped_and_refreshes_heartbeat(hub_store):
+    hub = core.Hub(lambda: hub_store)
+    sid = hub.open_session({"transport": "stdio"})["session_id"]
+    hub.close_session(sid)
+    closed = _row(hub_store)
+    assert closed["stopped"] is not None
+    time.sleep(0.01)
+    hub.open_session({"client": "claude-code"})
+    row = _row(hub_store)
+    assert row["stopped"] is None
+    assert row["updated"] > closed["updated"]
+
+
+def test_a_job_started_after_reopen_is_not_lost_by_a_second_store(hub_store):
+    hub = core.Hub(lambda: hub_store)
+    sid = hub.open_session({"transport": "stdio"})["session_id"]
+    hub.close_session(sid)
+    hub.open_session({"transport": "stdio"})
+    job = hub_store.new(
+        task="t", model="m", endpoint="e", base_url="http://x:8080", backend="llama.cpp", host="local",
+        cwd="/srv", run_cwd="/srv", isolation="none",
+    )
+    job.status = "running"
+    job.changed()
+    other = jobs.JobStore()
+    try:
+        assert other.mark_lost_jobs() == 0
+        assert hub_store.conn.execute(
+            "SELECT status FROM jobs WHERE id = ?", (job.id,)
+        ).fetchone()[0] == "running"
+    finally:
+        other.close()
+
+
+def test_close_after_reopen_stops_it_again(hub_store):
+    hub = core.Hub(lambda: hub_store)
+    sid = hub.open_session({"transport": "stdio"})["session_id"]
+    hub.close_session(sid)
+    first_stop = _row(hub_store)["stopped"]
+    time.sleep(0.01)
+    hub.open_session({"transport": "stdio"})
+    hub.close_session(sid)
+    assert _row(hub_store)["stopped"] > first_stop
+
+
+def test_second_open_without_close_leaves_liveness_untouched(hub_store):
+    hub = core.Hub(lambda: hub_store)
+    hub.open_session({"transport": "stdio"})
+    before = _row(hub_store)
+    time.sleep(0.01)
+    hub.open_session({"client": "claude-code"})
+    after = _row(hub_store)
+    assert after["stopped"] is None
+    assert after["updated"] == before["updated"]
+
+
+def test_reopen_does_not_repeat_first_open_startup_writes(hub_store, monkeypatch):
+    swept = _sweeps(hub_store)
+    monkeypatch.setenv("LOCALAGENTS_CONFIG", "/cfg/first.yaml")
+    hub = core.Hub(lambda: hub_store)
+    sid = hub.open_session({"transport": "stdio"})["session_id"]
+    hub.close_session(sid)
+    monkeypatch.setenv("LOCALAGENTS_CONFIG", "/cfg/later.yaml")
+    hub.open_session({"client": "claude-code"})
+    assert swept[0] == 1
+    assert _row(hub_store)["config"] == "/cfg/first.yaml"
+
+
 def test_a_wrong_session_id_changes_nothing(hub_store, capsys):
     """One session exists in this step; the argument exists so the interface does not change
     when there are more. An id that is not this hub's session: one stderr line, no write."""

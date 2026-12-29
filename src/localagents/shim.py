@@ -14,6 +14,7 @@ the hub's request observer (Epic 6.7, hub/observe.py — installed at the turn's
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import os
 import socket
@@ -140,22 +141,29 @@ class Shim:
                 body = None
             if not isinstance(body, dict):
                 body = None
-        if body is not None and api is not None and not path.endswith("/count_tokens"):
-            body = api.prepare(path, body)
-            note = body.pop("_localagents", {})
-            applied = _apply_levers(body, job.levers, messages_api=api is shim_anthropic)
-            if applied:
-                note["levers_applied"] = applied
-            # the observer ends with the job (7.8a): a request that arrives after its job ended
-            # counts nothing, as the harness's removal of the hook at its process's end did
-            hook = job._on_request if not job.done else None
-            if hook is not None:
-                # the hub's view of the request (Epic 6.7: OpenCode's compactions); never fails it
-                try:
-                    hook(path, body)
-                except Exception as e:  # noqa: BLE001
-                    job._log_safe(f"[hook-error] {type(e).__name__}: {e}")
-            raw = json.dumps(body).encode()
+        if body is not None and api is not None:
+            if path.endswith("/count_tokens"):
+                # Count requests keep their original body for the row, as today. Prepare a copy for
+                # the backend, but do not apply levers or the request observer to a count.
+                sent = api.prepare(path, copy.deepcopy(body))
+                sent.pop("_localagents", {})
+                raw = json.dumps(sent).encode() if sent != body else raw
+            else:
+                body = api.prepare(path, body)
+                note = body.pop("_localagents", {})
+                applied = _apply_levers(body, job.levers, messages_api=api is shim_anthropic)
+                if applied:
+                    note["levers_applied"] = applied
+                # the observer ends with the job (7.8a): a request that arrives after its job ended
+                # counts nothing, as the harness's removal of the hook at its process's end did
+                hook = job._on_request if not job.done else None
+                if hook is not None:
+                    # the hub's view of the request (Epic 6.7: OpenCode's compactions); never fails it
+                    try:
+                        hook(path, body)
+                    except Exception as e:  # noqa: BLE001
+                        job._log_safe(f"[hook-error] {type(e).__name__}: {e}")
+                raw = json.dumps(body).encode()
         headers = {k: v for k, v in req.headers.items() if k.lower() not in HOP_HEADERS}
         ep = self.endpoint_lookup(job.endpoint) if self.endpoint_lookup else None
         if ep is not None and ep.api_key:
