@@ -29,6 +29,17 @@ stories; R3 landed after it was written, see below.)
   the tools blind. Open: the operator's calibrations run with Claude Code's tool search on and
   the coordinator's runs from inside a session do not, and why is not known. Calibrations of
   the two new builds should be rerun for that probe.
+- R5 (f2336ad), landed after the push and NOT pushed: the calibrate command and the router
+  server stop their session rows at exit, a reopened session is live again, and the relay's
+  token count describes the request as sent. Local main is ahead of the remote by this story
+  and its docs. Reviews: `t/reviewR5/`.
+- Not built, and the reason: a periodic scorecard pass. The router design says "A pass is
+  initiated, never implicit" and "The router never spends resources on its own" (§8), in the
+  operator's words; a timer would reverse that, so it is the operator's to change.
+- Unexplained: the operator's calibrations run the MCP probe with Claude Code's tool search on;
+  runs started from inside a coordinator's session do not. Ruled out: the inherited Claude Code
+  variables, the agent marker variable, the scratch state directory. R4 makes the probe's
+  outcome the same either way.
 - For the benchmark-set work (the operator: "just add it to the pile"): the `review-clean`
   fixture's `average()` has an unstated input contract and breaks its docstring on an empty
   generator, so a strict reviewer is marked down for a defensible finding. State the contract
