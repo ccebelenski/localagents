@@ -2,6 +2,25 @@
 
 Resume note for the next session. Rewritten at every session close; history is in git.
 
+**2026-12-29, session close: the operator put a pin in the work ("this is a good state for
+now").** Main at 17a64df is the remote's tip, CI green on Python 3.12 and 3.13, suite
+2157 passed, 1 skipped, schema 14. Nothing is running and no worktree is open. Step 2 (the
+network hub) is on hold and needs the operator's decision and go. The entry below is the
+session's record; what changed after it was written:
+
+- R5 is pushed (the entry below says it is not).
+- The project environment moved to Python 3.12.13 (SQLite 3.50.4, was 3.47.1): CI's newer
+  SQLite words a query plan differently, and `tests/test_query_plans.py` failed there twice
+  while passing here. The one pin that broke reads both spellings now (17a64df).
+- A scorecard pass was run for all 16 live rows on the operator's word: about 0.6 s per
+  endpoint, no model call. Only `completeness` moved (14 of 144 cells; it is the one dimension
+  jobs feed), and none of the 13 verdicts counted, because a pass reads verdicts for routed
+  jobs only. So a pass costs nothing; what limits it is what it reads. An idea, not approved:
+  let verdicts on jobs dispatched by name reach the scorecard.
+- Open, the operator's to choose from: the benchmark-set pile (harder tier, peer-graded
+  advanced calibration, graded scoring, the review-clean fixture), the verdict idea above,
+  Step 2.
+
 **2026-12-28, later the same day: two stories after Epic 7 are landed (R1, R2), and the
 operator answered Step 2's design questions without approving a build.** Main at the commit
 this note rides on, suite 2140 passed, 1 skipped, schema 14. PUSHED 2026-12-29 on the operator's word ("we should
