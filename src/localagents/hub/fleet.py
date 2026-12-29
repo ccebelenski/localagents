@@ -17,7 +17,7 @@ import httpx
 
 from .. import db
 from .. import sampling as sampler
-from . import record
+from . import look, record
 from ..jobs import JobStore
 from ..probeset import load_set  # shared (7.10e build 3): safe at top, probeset imports nothing of the package
 from ..registry import ModelUnavailable, Registry, local_path, update_local
@@ -151,6 +151,34 @@ async def fleet_view(store: JobStore, reg: Registry) -> dict[str, Any]:
                            "endpoints": endpoints}
     if facts_error is not None:
         out["facts_error"] = facts_error
+    return out
+
+
+def brief(view: dict) -> dict[str, Any]:
+    """The short listing, derived from a full ``fleet_view`` dict and read nowhere else: one
+    entry per served id of each real endpoint that is up, in config order, with its context
+    window, free slots, queue count and recent record (when the view carries one); plus the down
+    endpoints' names and ``facts_error`` when the view has it. A router entry appears in neither
+    list."""
+    up, down = look.real_and_down(view)
+    models: list[dict[str, Any]] = []
+    for name, entry in up:
+        sessions = entry.get("sessions")
+        queue = entry.get("queue")
+        free = (max(0, sessions["capacity"] - sessions["ours"] - sessions["foreign"])
+                if sessions is not None else None)
+        queued = queue.get("count") if isinstance(queue, dict) else None
+        context = entry.get("context") or {}
+        rec = entry.get("record") if isinstance(entry.get("record"), dict) else None
+        for served in entry.get("models") or []:
+            item = {"endpoint": name, "model": served, "context": context.get(served),
+                    "free": free, "queued": queued}
+            if rec is not None and served in rec:
+                item["record"] = rec[served]
+            models.append(item)
+    out: dict[str, Any] = {"models": models, "down": down}
+    if "facts_error" in view:
+        out["facts_error"] = view["facts_error"]
     return out
 
 

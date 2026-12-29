@@ -31,11 +31,14 @@ Delegate work to agents on LOCAL models (llama.cpp / vLLM) on the user's hardwar
 job is a headless agent session (Claude Code, or OpenCode with harness=) on a local model.
 
 Workflow:
-  1. `list_models`: live endpoints and what they serve. Nothing is vetted; you judge suitability.
+  1. `list_models` first: live endpoints and what they serve; `list_models(brief=True)` is the
+     short form, cheap to repeat. Nothing is vetted; you judge suitability.
      Prefer instruct/coder ids with `context` >= 128k (`context_warning` = too small). Say which
      served model you use; ask the user about an unfamiliar or chat-looking id.
   2. `run_agent(task, model=<served id>, wait_s=<the job's timeout_s, default 1800>)` blocks until
      the job ends and returns the record. {wait}
+     `run_agent` refuses a named model that was not in a listing from the last 15 minutes with
+     `look_first`: repeat `list_models(brief=True)` and choose from what it shows.
      `model_unavailable`: tell the user what is up, ask them to start a model, retry when told.
      `endpoint=` picks between live endpoints.
 {wait_more}\
@@ -68,8 +71,10 @@ RUN_AGENT = """Delegate a task to an agent on a local model and (with `wait_s`) 
 # tests/test_clients.py holds each against the 6.1 snapshot's `Args:` block.
 RUN_AGENT_ARGS = {
     "task": "The brief; be explicit, local models infer less than {infer}.",
-    "model": "Served id, glob or fuzzy name (list_models), or a router entry's name to route "
-             "(the record names the real endpoint and model, plus `routed_by`).",
+    "model": "Served id, glob or fuzzy name from a `list_models` listing of the last 15 minutes "
+             "(use `list_models(brief=True)` to repeat it cheaply), or a router entry's name to "
+             "route (the record names the real endpoint and model, plus `routed_by`). A named model "
+             "outside that listing is refused with `look_first`.",
     "endpoint": "Force an endpoint (no `model`: whatever it serves). A router entry routes alone: "
                 "a real `model` or `endpoint` beside it is bad_argument.",
     "cwd": "Working directory (default: the server's).",

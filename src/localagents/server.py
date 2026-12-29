@@ -52,7 +52,7 @@ hub = boot.local()
 
 
 @mcp.tool()
-async def list_models() -> dict[str, Any]:
+async def list_models(brief: bool = False) -> dict[str, Any]:
     """List configured endpoints with live health and what each is serving right now.
 
     Per endpoint: `up`, `models` (served ids), `context` (real per-request window per served id),
@@ -79,9 +79,14 @@ async def list_models() -> dict[str, Any]:
     window of its own, plus `calibrated_rows` (endpoint x served id with a complete core
     calibration), `notices` (per scorecard row) and `pools` (name: cap, members, used).
     `facts_error` names a database failure that left the queue facts out.
+    `brief=True` returns the short form (`models`, `down`, `valid_s`, and `facts_error` when set)
+    with one entry per served id and its window, free slots, queue count and recent record.
+    Repeat this short form shortly before `run_agent`: it is the cheap look that lets it name a model.
     """
     # the listing is the hub's act (story 7.6); this front adds only its own two keys, in
     # today's order: server_cwd is this process's directory and GUIDANCE this server's text
+    if brief:
+        return await hub.fleet_brief()
     view = await hub.fleet_view()
     out = {
         "config": view["config"],
@@ -225,6 +230,7 @@ async def run_agent(
             avoid_job=avoid_job, background_tasks=background_tasks,
             effort=effort, sampling=sampling, harness=harness, owner_session=clients.owner_session(ctx),
             resume_job=resume_job, resume_run_cwd_missing=resume_run_cwd_missing,
+            look_required=True,
         )
     except launch.JobRefused as e:
         return e.reply

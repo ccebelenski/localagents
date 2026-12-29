@@ -79,6 +79,25 @@ CHANGED_SINCE: list[tuple[str, str, str]] = [
      "    30 days with `jobs`, `succeeded`, `timeout`, `failed`, `lost`, `cancelled`, `dropped`,\n"
      "    `empty`, `compacted`, `median_minutes`, `last_days`, `accepted` and `rejected` (zero counts\n"
      "    and a missing median are omitted, and a served id with no jobs reads `jobs`: 0).\n"),
+    # R2: list_models documents brief=True, and the instructions and model argument name the look rule
+    ("R2", "    `facts_error` names a database failure that left the queue facts out.\n",
+     "    `facts_error` names a database failure that left the queue facts out.\n"
+     "    `brief=True` returns the short form (`models`, `down`, `valid_s`, and `facts_error` when set)\n"
+     "    with one entry per served id and its window, free slots, queue count and recent record.\n"
+     "    Repeat this short form shortly before `run_agent`: it is the cheap look that lets it name a model.\n"),
+    ("R2", "  1. `list_models`: live endpoints and what they serve. Nothing is vetted; you judge suitability.\n",
+     "  1. `list_models` first: live endpoints and what they serve; `list_models(brief=True)` is the\n"
+     "     short form, cheap to repeat. Nothing is vetted; you judge suitability.\n"),
+    ("R2", "     `model_unavailable`: tell the user what is up, ask them to start a model, retry when told.\n",
+     "     `run_agent` refuses a named model that was not in a listing from the last 15 minutes with\n"
+     "     `look_first`: repeat `list_models(brief=True)` and choose from what it shows.\n"
+     "     `model_unavailable`: tell the user what is up, ask them to start a model, retry when told.\n"),
+    ("R2", "      model: Served id, glob or fuzzy name (list_models), or a router entry's name to route\n"
+     "        (the record names the real endpoint and model, plus `routed_by`).\n",
+     "      model: Served id, glob or fuzzy name from a `list_models` listing of the last 15 minutes\n"
+     "        (use `list_models(brief=True)` to repeat it cheaply), or a router entry's name to route\n"
+     "        (the record names the real endpoint and model, plus `routed_by`). A named model outside\n"
+     "        that listing is refused with `look_first`.\n"),
 ]
 # tools added since the snapshot, with the story that added each: their text is their own
 ADDED_SINCE = {"set_sampling": "sampling"}

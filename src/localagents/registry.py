@@ -246,6 +246,9 @@ class Defaults:
     bash_max_timeout_s: int = 1800
     # Epic 6.4: the harness a job runs in when run_agent names none (harnesses.names())
     harness: str = "claude-code"
+    # R2: run_agent refuses a named model the coordinator has not just seen in list_models;
+    # LOCALAGENTS_REQUIRE_LOOK=0 turns this off whatever the config says
+    require_look: bool = True
 
     def check(self) -> None:
         """The foreground keys' values: a wrong type or a number under 1 is named on stderr and
@@ -263,6 +266,10 @@ class Defaults:
             print(f"localagents: defaults: background_tasks must be true or false, got "
                   f"{self.background_tasks!r}; using {str(base.background_tasks).lower()}", file=sys.stderr)
             self.background_tasks = base.background_tasks
+        if not isinstance(self.require_look, bool):
+            print(f"localagents: defaults: require_look must be true or false, got "
+                  f"{self.require_look!r}; using {str(base.require_look).lower()}", file=sys.stderr)
+            self.require_look = base.require_look
         for key in ("bash_timeout_s", "bash_max_timeout_s"):
             v = getattr(self, key)
             if isinstance(v, bool) or not isinstance(v, int) or v < 1:

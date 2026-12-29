@@ -42,7 +42,7 @@ from ..registry import ModelUnavailable, Registry
 from ..router import dispatch
 from ..router import queue as router_queue
 from ..router.decision import DecisionUnavailable
-from . import grant
+from . import grant, look
 from .core import _database_error, foreign_or_unknown
 from .settle import settle
 
@@ -110,19 +110,22 @@ async def _route(store: JobStore, reg: Registry, router_ep: Any,
 
 
 async def submit(store: JobStore, reg_of: Callable[[], Registry],
-                 shim_of: Callable[[], Any] | None, request: dict[str, Any]) -> dict[str, Any]:
+                 shim_of: Callable[[], Any] | None, request: dict[str, Any],
+                 look_of: Callable[[], Any] | None = None) -> dict[str, Any]:
     """The act's body, one level under ``Hub.submit`` (which wraps it in the data check): a
     refusal raised anywhere inside is the reply, so the act answers dicts and never raises
     what is a caller's ordinary answer. See ``Hub.submit`` for the request's and the reply's
-    shape."""
+    shape. ``look_of`` returns the hub's last look, as ``shim_of`` returns its relay; without one
+    the gate sees no look (fail closed)."""
     try:
-        return await _submit(store, reg_of, shim_of, request)
+        return await _submit(store, reg_of, shim_of, request, look_of)
     except _Refused as e:
         return e.reply
 
 
 async def _submit(store: JobStore, reg_of: Callable[[], Registry],
-                  shim_of: Callable[[], Any] | None, request: dict[str, Any]) -> dict[str, Any]:
+                  shim_of: Callable[[], Any] | None, request: dict[str, Any],
+                  look_of: Callable[[], Any] | None = None) -> dict[str, Any]:
     """The moved ``start_job``, line for line: the order below is its order, so every refusal
     answers the same dict in the same order of refusals as today."""
     if shim_of is None:
@@ -170,6 +173,7 @@ async def _submit(store: JobStore, reg_of: Callable[[], Registry],
     owner_session = request.get("owner_session")
     resume_job = request.get("resume_job")
     resume_run_cwd_missing = request.get("resume_run_cwd_missing", False)
+    look_required = request.get("look_required", False)
 
     # --- the preamble of a resume (story 7.7a: run_agent's, in today's place and order) ---
     # Everything else about the earlier job comes from its own live record; the one thing the
@@ -182,6 +186,7 @@ async def _submit(store: JobStore, reg_of: Callable[[], Registry],
     run_cwd = None
     worktree = None
     copy_ticket_from = None
+    resumed_on: tuple[str, str] | None = None  # the endpoint and served id the session ran on
     if resume_job:
         try:
             prev = store.get(resume_job)
@@ -197,6 +202,7 @@ async def _submit(store: JobStore, reg_of: Callable[[], Registry],
         if not prev.session_id:
             raise _Refused({"error": "bad_argument", "message": f"job {resume_job} has no session to resume"})
         resume_session = prev.session_id
+        resumed_on = (prev.endpoint, prev.model)
         # the resumed session runs as its first run did unless the call says otherwise (None:
         # the earlier record predates 7.7c's resolving at submit and had no resolved value to
         # carry: the config's then). These three ride no column (spec design review, 2): the
@@ -325,6 +331,7 @@ async def _submit(store: JobStore, reg_of: Callable[[], Registry],
         routed = await _route(store, reg, named_router, priority, tolerance,
                               avoided, brief)
         res = routed.resolution
+        now = time.time()
     else:
         try:
             res = await reg.resolve(model=model, endpoint=endpoint)
@@ -341,8 +348,31 @@ async def _submit(store: JobStore, reg_of: Callable[[], Registry],
             raise _bad(f"model '{res.served_model}' is the one avoid_job {avoid_job} ran on; name "
                        "another model, or route with model='auto'")
 
+        # R2: a `run_agent` call must have looked at the fleet shortly before naming a model.
+        # The gate sits before the record (and before starting the relay): a refusal writes
+        # nothing — no job row, no queue entry, no ticket.
+        now = time.time()
+        # a resume is exempt exactly when it runs where its session ran: nothing was chosen.
+        # Asked of the resolution, not of the arguments: a router's name keeps the row (the
+        # preamble above), and an `endpoint` alone can move the session to another one
+        resume_in_place = resumed_on == (res.endpoint.name, res.served_model)
+        gate_on = (look_required and not calibration and not resume_in_place
+                   and defaults.require_look and os.environ.get("LOCALAGENTS_REQUIRE_LOOK") != "0")
+        if gate_on:
+            try:
+                current = look_of() if look_of is not None else None
+            except Exception:  # noqa: BLE001 -- a look that cannot be checked is no look
+                current = None
+            if not look.covers(current, res.endpoint.name, res.served_model, now):
+                raise _Refused({
+                    "error": "look_first",
+                    "message": "call list_models first (brief=true is the short form) and choose from "
+                               "what it shows: run_agent starts a job only on a model this server "
+                               f"listed in the last {look.LOOK_VALID_S // 60} minutes",
+                    "guidance": GUIDANCE,
+                })
+
     # the admission facts, read before the record (probes outside any transaction, §7)
-    now = time.time()
     try:
         if routed is not None:
             facts = routed.facts

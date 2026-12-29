@@ -113,6 +113,7 @@ async def start_job(
     owner_session: str | None = None,
     resume_job: str | None = None,
     resume_run_cwd_missing: bool = False,
+    look_required: bool = False,
 ) -> str:
     """Record one job, pass it through admission and start its task: run_agent's dispatch
     between the tool's arguments and the running job (router 8, router 12).
@@ -151,6 +152,8 @@ async def start_job(
     session; ``owner_session`` is the calling client's session id, when it sent one (Epic 6.4).
     ``sampling`` is the caller's sampler settings, laid over the config's defaults for the row
     the job lands on (sampling.resolve) and written into each request by the shim.
+    ``look_required`` marks a call from the ``run_agent`` tool, where a named model must have
+    appeared in one of this server's recent ``list_models`` listings (story R2).
     """
     work = str(Path(cwd or os.getcwd()).expanduser().resolve())
     # the brief's pointer is resolved here (story 7.7a): reading it touches the job's directory,
@@ -174,6 +177,7 @@ async def start_job(
         "harness": harness, "owner_session": owner_session,
         # the resume travels as the id and the one fact the act cannot read for itself (7.7a)
         "resume_job": resume_job, "resume_run_cwd_missing": resume_run_cwd_missing,
+        "look_required": look_required,
     })
     if "id" not in reply:
         # every refusal dict of before carries no id (the lost-race would_queue names its

@@ -79,7 +79,7 @@ def _record(tool: str, args: dict[str, Any]) -> None:
 
 
 @mcp.tool()
-async def list_models() -> dict[str, Any]:
+async def list_models(brief: bool = False) -> dict[str, Any]:
     """List configured endpoints with live health and what each is serving right now."""
     _record("list_models", {})
     return copy.deepcopy(CANNED["list_models"])

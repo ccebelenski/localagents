@@ -30,7 +30,7 @@ from ..jobs import Job, JobStore, TERMINAL_STATUSES, oldest_first, state_dir
 from ..registry import Registry, config_path
 from ..router import dispatch
 from ..router import queue as router_queue
-from . import fleet, live, tick, waits
+from . import fleet, live, look, tick, waits
 
 # tests/conftest.py flips this true for the whole suite (the boundary test, 3).
 CHECK_DATA = False
@@ -247,6 +247,12 @@ class Hub:
         # the config path was filled for this session (first open only, story 7.10a)
         self._config_filled = False
         self._tick: asyncio.Future[None] | None = None  # the hub's own tick task, started by beat
+        # the last fleet listing this hub took (story R2: look before dispatch); None until then
+        self._look: look.Look | None = None
+
+    def _look_of(self) -> look.Look | None:
+        """The hub's look as a callable, passed to the submit act the same way ``shim_of`` is."""
+        return self._look
 
     # ----- session acts (story 7.5) -----
 
@@ -699,8 +705,20 @@ class Hub:
         ``list_models`` of before this moved except the two keys that are the front's own
         process fact and text (spec 7.6: ``server_cwd``, ``guidance`` stay there). The config
         is read at call time through ``reg_of``, as the tool called ``_reg()`` every call.
-        The body is ``fleet.fleet_view``."""
-        return await fleet.fleet_view(self._store_of(), self._reg_of())
+        The body is ``fleet.fleet_view``; a successful view (even one with ``facts_error``)
+        replaces the look this hub remembers for ``run_agent``."""
+        view = await fleet.fleet_view(self._store_of(), self._reg_of())
+        self._look = look.Look(at=time.time(), seen=look.seen_in(view))
+        return view
+
+    @data_only
+    async def fleet_brief(self) -> dict[str, Any]:
+        """The short listing for repeating the look before ``run_agent``: builds the full view
+        ONCE through ``fleet_view`` (one probe round) and derives ``fleet.brief`` from it, with
+        ``valid_s`` saying how long the look stays good. No second read of the store or the
+        endpoints, and no state handed back to the front."""
+        view = await self.fleet_view()
+        return {**fleet.brief(view), "valid_s": look.LOOK_VALID_S}
 
     @data_only
     async def endpoint_load(self, name: str) -> dict[str, Any]:
@@ -764,7 +782,8 @@ class Hub:
         the dropped job in its message only, as today). The body is ``submit.submit``; the
         module is imported inside because it reads this module's helpers."""
         from . import submit as _submit  # call time: hub.submit imports _database_error from here
-        return await _submit.submit(self._store_of(), self._reg_of, self._shim_of, request)
+        return await _submit.submit(self._store_of(), self._reg_of, self._shim_of, request,
+                                    self._look_of)
 
     # ----- the turn (story 7.7b) -----
 

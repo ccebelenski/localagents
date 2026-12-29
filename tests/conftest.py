@@ -20,6 +20,8 @@ def fresh_server_store(request, monkeypatch, tmp_path):
     cfg = tmp_path / "models.yaml"
     cfg.write_text("")
     monkeypatch.setenv("LOCALAGENTS_CONFIG", str(cfg))
+    # the existing suite calls run_agent without looking; R2's gate has its own tests
+    monkeypatch.setenv("LOCALAGENTS_REQUIRE_LOOK", "0")
     # the hub's data-only check, on for the whole suite (spec "The boundary test", 3): every
     # act's arguments and return pass through json.loads(json.dumps(x)) in the decorator, so a
     # suite run is the boundary run. Imported here, not looked up in sys.modules: a module that
