@@ -4,7 +4,8 @@ Resume note for the next session. Rewritten at every session close; history is i
 
 **2026-12-28, later the same day: two stories after Epic 7 are landed (R1, R2), and the
 operator answered Step 2's design questions without approving a build.** Main at the commit
-this note rides on, suite 2140 passed, 1 skipped, nothing pushed, schema 14. (The heading says two
+this note rides on, suite 2140 passed, 1 skipped, schema 14. PUSHED 2026-12-29 on the operator's word ("we should
+push to github after your check"): Epic 7 and R1 to R4, 87 commits beyond the remote's last tip. (The heading says two
 stories; R3 landed after it was written, see below.)
 
 - R1 (4d808b4): `list_models` carries a `record` per served model, the last 30 days from the
