@@ -298,32 +298,17 @@ async def verdict(
     listed in `no_observation`. `correction` optionally gives the brief's true scores
     ({dimension: band or option}) when d3 mis-scored it; it is logged with the ticket's
     definitions version. One verdict per job: a second replaces the first. A job run on a
-    named model has no ticket: its brief is scored by d3 now so its demand bands exist. Answers
+    named model has no ticket: its brief is scored by d3 now so its demand bands exist. When
+    that cannot be done (no router entry, an unreadable brief, d3 not answering) the verdict is
+    recorded without scores and is no evidence for a pass: `scored` is false and `unscored`
+    names why; with a `correction` it is refused, since there are no scores to correct. Answers
     `recorded` with the row's notices, or a refusal dict that wrote nothing.
     """
-    from localagents import calibrate as calibrate_mod
+    # R3: the front steps (the probe set's version, job_brief, the pointer read, the act's
+    # request) are the main server's verdict tool's too — one shared function in verdicts.py
+    from localagents import verdicts
 
-    try:
-        set_version = calibrate_mod.load_set().version
-    except Exception:  # noqa: BLE001 -- a malformed manifest only silences the set-upgrade notice
-        set_version = None
-    hub = boot.local()
-    # 7.10d: the pointer read is the caller's. job_brief answers whether the job has a ticket,
-    # and the tool reads the brief when the job has none OR the verdict carries a correction —
-    # the two branches that resolved it in apply_verdict before the move — and sends the text
-    # or the refusal as data; the act reads no file.
-    jb = await hub.job_brief(job_id)
-    if "error" in jb:
-        return jb  # unknown_job: the dict this tool answered for one before the move
-    brief = None
-    if not jb["ticketed"] or correction is not None:
-        try:
-            brief = {"text": resolve_brief(jb["task"] or "", jb["cwd"] or os.getcwd())}
-        except BriefUnresolved as e:
-            brief = {"error": e.to_dict()}
-    return await hub.verdict({"job_id": job_id, "accepted": accepted,
-                              "dimensions": dimensions, "correction": correction,
-                              "brief": brief, "set_version": set_version})
+    return await verdicts.record_verdict(boot.local(), job_id, accepted, dimensions, correction)
 
 
 @mcp.tool()

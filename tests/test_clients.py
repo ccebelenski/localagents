@@ -98,9 +98,15 @@ CHANGED_SINCE: list[tuple[str, str, str]] = [
      "        (use `list_models(brief=True)` to repeat it cheaply), or a router entry's name to route\n"
      "        (the record names the real endpoint and model, plus `routed_by`). A named model outside\n"
      "        that listing is refused with `look_first`.\n"),
+    # R3: step 4 names the verdict the review ends with
+    ("R3", "  4. Review the work (`diff_files`: a worktree job's changes, null without one; `files_touched`\n"
+     "     misses shell writes): local models are less reliable than Claude; treat output as a draft.\n",
+     "  4. Review the work (`diff_files`: a worktree job's changes, null without one; `files_touched`\n"
+     "     misses shell writes): local models are less reliable than Claude; treat output as a draft.\n"
+     "     After reviewing a job, record `verdict(job_id, accepted)`.\n"),
 ]
 # tools added since the snapshot, with the story that added each: their text is their own
-ADDED_SINCE = {"set_sampling": "sampling"}
+ADDED_SINCE = {"set_sampling": "sampling", "verdict": "R3"}
 # run_agent arguments added since the snapshot, with the story that added each
 ARGS_ADDED_SINCE = {"effort": "effort", "sampling": "sampling"}
 ARGS_MARK = "\n    Args:\n"

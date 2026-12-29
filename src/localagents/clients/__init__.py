@@ -45,6 +45,7 @@ Workflow:
   3. `cancel_job` stops a job; `list_jobs` / `job_status` / `job_log` follow one.
   4. Review the work (`diff_files`: a worktree job's changes, null without one; `files_touched`
      misses shell writes): local models are less reliable than {reviewer}; treat output as a draft.
+     After reviewing a job, record `verdict(job_id, accepted)`.
 `local_complete`: cheap one-shot generation, no tools (summaries, drafts, classification).
 """
 

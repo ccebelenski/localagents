@@ -379,6 +379,25 @@ def test_pass_pending_counts_evidence_items_not_axes(conn):
     assert scorecard.notices(conn, probe_row.id, "2026.11") == ["pass pending"]
 
 
+def test_unscored_verdicts_are_no_evidence_items(conn):
+    """R3: a verdict with no ticket is no evidence — _evidence_items counts none of them and
+    they add no "pass pending" notice — while the same verdicts carrying tickets count one
+    item each, as before."""
+    row = _setup(conn)
+    axes = {d: 2 for d in ("software_dev", "tool_use", "computer_use", "complexity", "judgement")}
+    for i in range(scorecard.PASS_PENDING_N):
+        _job(conn, f"u{i}", row.endpoint_id, row.model_id, finished_at=100.0 + i)
+        conn.execute("INSERT INTO verdicts (job_id, accepted, at) VALUES (?, 1, ?)",
+                     (f"u{i}", 100.0 + i))          # unscored: a verdict, no ticket
+    assert scorecard._evidence_items(conn, row, float("-inf")) == 0
+    assert scorecard.notices(conn, row.id, "2026.11") == []
+    for i in range(scorecard.PASS_PENDING_N):
+        _job(conn, f"s{i}", row.endpoint_id, row.model_id, finished_at=100.0 + i)
+        _ticket_verdict(conn, f"s{i}", dict(axes), at=100.0 + i)
+    assert scorecard._evidence_items(conn, row, float("-inf")) == scorecard.PASS_PENDING_N
+    assert scorecard.notices(conn, row.id, "2026.11") == ["pass pending"]
+
+
 def test_set_version_compare_is_numeric(conn):
     row = _setup(conn)
     conn.execute("UPDATE scorecard_rows SET set_version = '2026.9' WHERE id = ?", (row.id,))
@@ -409,6 +428,35 @@ def test_observations_read_the_three_evidence_sources(conn):
     r = next(r for r in scorecard.rows(conn) if r.id == row.id)
     assert r.band_times == {3: 100.0}          # the probe's complexity label and its seconds
     assert r.speed_factor == pytest.approx(2.0)  # 100 s against the 50 s nominal
+
+
+def test_observations_read_the_scored_verdict_only(conn):
+    """R3: a row with one unscored and one scored verdict yields only the scored one's
+    observations — the unscored verdict is no evidence, by the one join both readers share."""
+    row = _setup(conn)
+    _job(conn, "v1", row.endpoint_id, row.model_id, started_at=100.0, finished_at=200.0)
+    _ticket_verdict(conn, "v1", {"tool_use": 2}, accepted=1, at=300.0)
+    _job(conn, "v2", row.endpoint_id, row.model_id, started_at=100.0, finished_at=200.0)
+    conn.execute("INSERT INTO verdicts (job_id, accepted, at) VALUES ('v2', 1, 300.0)")
+    obs = scorecard.observations(conn, row.id)
+    assert [(o.dimension, o.band, o.accepted, o.source) for o in obs] == \
+        [("tool_use", 2, True, "job")]
+
+
+def test_run_pass_with_only_unscored_verdicts_changes_no_cell(conn):
+    """R3: a pass over a row whose only evidence is unscored verdicts writes the cells of a
+    row with no evidence at all — the verdicts changed no cell."""
+    row = _setup(conn)
+    bare = _setup(conn, name="bare", served_id="bare")
+    _job(conn, "v1", row.endpoint_id, row.model_id, started_at=100.0, finished_at=200.0)
+    conn.execute("INSERT INTO verdicts (job_id, accepted, at) VALUES ('v1', 1, 300.0)")
+    scorecard.run_pass(conn, row.id)
+    scorecard.run_pass(conn, bare.id)
+
+    def shape(cells):
+        return [(c.dimension, c.language, c.estimate, c.count, c.thin) for c in cells]
+
+    assert shape(scorecard.cells(conn, row.id)) == shape(scorecard.cells(conn, bare.id))
 
 
 def test_unreadable_rows_are_skipped_and_counted(conn):

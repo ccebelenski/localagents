@@ -17,11 +17,11 @@ from pathlib import Path
 
 import pytest
 
-from localagents.brief import resolve_brief
+from localagents.brief import BriefUnresolved, resolve_brief
 from localagents.jobs import Job, JobStore
 from localagents.registry import Defaults, Endpoint, Registry, Resolution
 from localagents.router import definitions, feedback, scorecard
-from localagents.router.decision import BriefScores
+from localagents.router.decision import BriefScores, DecisionUnavailable
 from localagents.harnesses import claude_code
 from localagents.hub import boot
 from localagents.hub import run as hub_run
@@ -560,11 +560,14 @@ def test_verdict_on_named_job_scores_now(conn, tmp_path, monkeypatch):
     monkeypatch.setattr(feedback, "score", no_score)
     assert asyncio.run(feedback.apply_verdict(conn, _router_reg(), "j1", False))["recorded"] is True
 
-    # no router entry to score with: refused, nothing written
+    # no router entry to score with: recorded unscored (R3), no ticket written
     _row_job(conn, "j2", task="plain brief")
     empty = Registry(path=None, endpoints={}, defaults=Defaults(), raw={}, local={})
-    assert asyncio.run(feedback.apply_verdict(conn, empty, "j2", True))["error"] == "no_router_entry"
-    assert conn.execute("SELECT 1 FROM verdicts WHERE job_id = 'j2'").fetchone() is None
+    out = asyncio.run(feedback.apply_verdict(conn, empty, "j2", True))
+    assert out["recorded"] is True and out["scored"] is False
+    assert out["unscored"] == "no_router_entry"
+    assert conn.execute("SELECT 1 FROM verdicts WHERE job_id = 'j2'").fetchone() is not None
+    assert conn.execute("SELECT 1 FROM router_tickets WHERE job_id = 'j2'").fetchone() is None
 
 
 def test_verdict_adds_no_observation_for_undetermined_axes(conn):
@@ -601,6 +604,160 @@ def test_correction_is_logged_with_defs_version(conn, tmp_path):
         assert got["error"] == "bad_argument", bad
     assert conn.execute("SELECT COUNT(*) FROM category_corrections").fetchone()[0] == 1
     assert conn.execute("SELECT accepted FROM verdicts WHERE job_id = 'j1'").fetchone()[0] == 0
+
+
+# --- R3: a plain verdict can always be recorded ---------------------------------------------------
+
+def test_verdict_without_a_router_entry_is_recorded_unscored(conn, tmp_path):
+    """R3: no router entry to score with — the situation that used to refuse a correction-less
+    verdict — records it unscored instead: one verdicts row, zero router_tickets rows, the
+    reply's scored false, unscored the reason, scored_at_verdict false; accepted false stores
+    as 0. An unknown job still answers unknown_job first, whatever the registry holds."""
+    (tmp_path / "brief.md").write_text("Refactor the parser.")
+    _row_job(conn, "j1", task="cat brief.md and follow it", cwd=str(tmp_path))
+    empty = Registry(path=None, endpoints={}, defaults=Defaults(), raw={}, local={})
+    brief = {"text": resolve_brief("cat brief.md and follow it", str(tmp_path))}
+    assert asyncio.run(feedback.apply_verdict(conn, empty, "nope", True))["error"] == "unknown_job"
+    out = asyncio.run(feedback.apply_verdict(conn, empty, "j1", False, brief=brief))
+    assert out["recorded"] is True
+    assert out["scored"] is False and out["unscored"] == "no_router_entry"
+    assert out["scored_at_verdict"] is False
+    assert set(out) == {"recorded", "job_id", "accepted", "scored_at_verdict", "scored",
+                        "unscored", "no_observation", "notices"}
+    rows = conn.execute("SELECT accepted FROM verdicts WHERE job_id = 'j1'").fetchall()
+    assert len(rows) == 1 and rows[0]["accepted"] == 0
+    assert conn.execute("SELECT COUNT(*) FROM router_tickets WHERE job_id = 'j1'").fetchone()[0] == 0
+
+
+def test_verdict_without_a_brief_is_recorded_unscored(conn):
+    """R3: a ticketless job whose caller sent no brief at all — the act's old bad_argument —
+    is recorded unscored, no_brief; every axis in dimensions is no_observation (none is
+    observed), and no ticket is written."""
+    _row_job(conn, "j1")
+    out = asyncio.run(feedback.apply_verdict(conn, _router_reg(), "j1", True,
+                                             dimensions={"complexity": 1, "tool_use": -1}))
+    assert out["recorded"] is True and out["scored"] is False
+    assert out["unscored"] == "no_brief" and out["scored_at_verdict"] is False
+    assert out["no_observation"] == ["complexity", "tool_use"]
+    assert conn.execute("SELECT COUNT(*) FROM verdicts WHERE job_id = 'j1'").fetchone()[0] == 1
+    assert conn.execute("SELECT COUNT(*) FROM router_tickets WHERE job_id = 'j1'").fetchone()[0] == 0
+
+
+def test_verdict_with_an_unreadable_brief_is_recorded_unscored(conn, tmp_path):
+    """R3: the caller's pointer read failed and rode its error dict — the very dict the act
+    refused with before — is recorded unscored, brief_unresolved; no ticket is written."""
+    gone = tmp_path / "gone.md"
+    _row_job(conn, "j1", task=f"cat {gone} and follow it", cwd=str(tmp_path))
+    try:
+        resolve_brief(f"cat {gone} and follow it", str(tmp_path))
+        raise AssertionError("the pointer should not resolve")
+    except BriefUnresolved as e:
+        brief = {"error": e.to_dict()}
+    out = asyncio.run(feedback.apply_verdict(conn, _router_reg(), "j1", True, brief=brief))
+    assert out["recorded"] is True and out["scored"] is False
+    assert out["unscored"] == "brief_unresolved" and out["scored_at_verdict"] is False
+    assert conn.execute("SELECT COUNT(*) FROM verdicts WHERE job_id = 'j1'").fetchone()[0] == 1
+    assert conn.execute("SELECT COUNT(*) FROM router_tickets WHERE job_id = 'j1'").fetchone()[0] == 0
+
+
+def test_verdict_when_scoring_is_unavailable_is_recorded_unscored(conn, tmp_path, monkeypatch):
+    """R3: d3 could not score the brief — the dict DecisionUnavailable's refusal rode — is
+    recorded unscored, decision_unavailable; no ticket is written."""
+    (tmp_path / "brief.md").write_text("Refactor the parser.")
+    _row_job(conn, "j1", task="cat brief.md and follow it", cwd=str(tmp_path))
+
+    async def down(client, url, model, text, defs, **kw):
+        raise DecisionUnavailable("down", "cannot reach the d3 server")
+
+    monkeypatch.setattr(feedback, "score", down)
+    brief = {"text": resolve_brief("cat brief.md and follow it", str(tmp_path))}
+    out = asyncio.run(feedback.apply_verdict(conn, _router_reg(), "j1", True, brief=brief))
+    assert out["recorded"] is True and out["scored"] is False
+    assert out["unscored"] == "decision_unavailable" and out["scored_at_verdict"] is False
+    assert conn.execute("SELECT COUNT(*) FROM verdicts WHERE job_id = 'j1'").fetchone()[0] == 1
+    assert conn.execute("SELECT COUNT(*) FROM router_tickets WHERE job_id = 'j1'").fetchone()[0] == 0
+
+
+def test_a_second_unscored_verdict_replaces_the_first(conn):
+    """R3: the verdicts row is the job's (the table's primary key); a second unscored verdict
+    replaces the first — one row, the last answer standing, still no ticket."""
+    _row_job(conn, "j1")
+    first = asyncio.run(feedback.apply_verdict(conn, _router_reg(), "j1", True))
+    assert first["unscored"] == "no_brief"
+    second = asyncio.run(feedback.apply_verdict(conn, _router_reg(), "j1", False))
+    assert second["recorded"] is True and second["unscored"] == "no_brief"
+    rows = conn.execute("SELECT accepted FROM verdicts WHERE job_id = 'j1'").fetchall()
+    assert len(rows) == 1 and rows[0]["accepted"] == 0
+    assert conn.execute("SELECT COUNT(*) FROM router_tickets").fetchone()[0] == 0
+
+
+def test_the_four_unscored_situations_refuse_with_a_correction(conn, tmp_path, monkeypatch):
+    """R3: a correction corrects scores, and there are none — with a correction the same four
+    situations refuse as they always did, and nothing is written."""
+    (tmp_path / "brief.md").write_text("Refactor the parser.")
+    gone = tmp_path / "gone.md"
+    _row_job(conn, "j1", task="cat brief.md and follow it", cwd=str(tmp_path))
+    _row_job(conn, "j2", task="cat brief.md and follow it", cwd=str(tmp_path))
+    _row_job(conn, "j3", task=f"cat {gone} and follow it", cwd=str(tmp_path))
+    _row_job(conn, "j4", task="cat brief.md and follow it", cwd=str(tmp_path))
+    empty = Registry(path=None, endpoints={}, defaults=Defaults(), raw={}, local={})
+    correction = {"complexity": 1}   # valid against the seed document, as the ticketless branch checks it
+
+    # no router entry
+    assert asyncio.run(feedback.apply_verdict(conn, empty, "j1", True,
+                                              correction=correction))["error"] == "no_router_entry"
+    # no brief at all
+    assert asyncio.run(feedback.apply_verdict(conn, _router_reg(), "j2", True,
+                                              correction=correction))["error"] == "bad_argument"
+    # the caller's read failed
+    try:
+        resolve_brief(f"cat {gone} and follow it", str(tmp_path))
+        raise AssertionError("the pointer should not resolve")
+    except BriefUnresolved as e:
+        brief = {"error": e.to_dict()}
+    assert asyncio.run(feedback.apply_verdict(conn, _router_reg(), "j3", True,
+                                              correction=correction, brief=brief))["error"] \
+        == "brief_unresolved"
+    # d3 unavailable
+    async def down(client, url, model, text, defs, **kw):
+        raise DecisionUnavailable("down", "cannot reach the d3 server")
+
+    monkeypatch.setattr(feedback, "score", down)
+    got = asyncio.run(feedback.apply_verdict(conn, _router_reg(), "j4", True,
+                                             correction=correction,
+                                             brief={"text": "Refactor the parser."}))
+    assert got["error"] == "model_unavailable" and got["reason"] == "down"
+    # nothing written anywhere
+    for table in ("verdicts", "router_tickets", "category_corrections"):
+        assert conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0
+
+
+def test_an_unscored_verdict_followed_by_a_scored_one_leaves_one_row_and_a_ticket(
+        conn, tmp_path, monkeypatch):
+    """R3: the unscored verdict stands until scoring works; a later verdict on the same job
+    scores it through the existing path — the ticket is written then, the verdict row replaced,
+    the reply scored true with no unscored key."""
+    (tmp_path / "brief.md").write_text("Refactor the parser across three modules.")
+    _row_job(conn, "j1", task="cat brief.md and follow it", cwd=str(tmp_path))
+    brief = {"text": resolve_brief("cat brief.md and follow it", str(tmp_path))}
+    empty = Registry(path=None, endpoints={}, defaults=Defaults(), raw={}, local={})
+    first = asyncio.run(feedback.apply_verdict(conn, empty, "j1", True, brief=brief))
+    assert first["scored"] is False and first["unscored"] == "no_router_entry"
+
+    async def fake_score(client, url, model, text, defs, **kw):
+        return BriefScores(values={"complexity": 3}, confidences={"complexity": 0.9},
+                           undetermined=set(), truncated=False, raw={},
+                           defs_version=defs.version)
+
+    monkeypatch.setattr(feedback, "score", fake_score)
+    second = asyncio.run(feedback.apply_verdict(conn, _router_reg(), "j1", False, brief=brief))
+    assert second["recorded"] is True
+    assert second["scored"] is True and second["scored_at_verdict"] is True
+    assert "unscored" not in second
+    rows = conn.execute("SELECT accepted FROM verdicts WHERE job_id = 'j1'").fetchall()
+    assert len(rows) == 1 and rows[0]["accepted"] == 0   # the second verdict replaced the first
+    t = conn.execute("SELECT flags FROM router_tickets WHERE job_id = 'j1'").fetchone()
+    assert json.loads(t["flags"]) == {"scored_at_verdict": True}
 
 
 def test_verdict_tool_answers_dicts(conn, monkeypatch):
@@ -688,18 +845,21 @@ def test_verdict_tool_reads_no_pointer_for_a_ticketed_job_without_a_correction(c
     assert conn.execute("SELECT COUNT(*) FROM category_corrections").fetchone()[0] == 0
 
 
-def test_verdict_tool_unreadable_pointer_on_a_ticketless_job_is_the_refusal(conn, tmp_path,
-                                                                             monkeypatch):
-    """7.10d: the tool's read fails and the act refuses with the very dict the read returned
-    before the move (``feedback.py`` :613-614, ``return e.to_dict()``); nothing is written."""
+def test_verdict_tool_unreadable_pointer_on_a_ticketless_job_is_recorded_unscored(conn, tmp_path,
+                                                                                 monkeypatch):
+    """7.10d: the tool's read fails and sends the very dict the read returned before the move
+    (``feedback.py`` :613-614, ``return e.to_dict()``). R3: without a correction that dict is no
+    longer a refusal — the verdict is recorded unscored, ``unscored`` naming ``brief_unresolved``
+    — and no ticket is written."""
     from localagents.router import mcp as router
     _verdict_tool_setup(conn, monkeypatch)
     gone = tmp_path / "gone.md"
     _row_job(conn, "j1", task=f"cat {gone} and follow it", cwd=str(tmp_path))
     out = asyncio.run(router.verdict(job_id="j1", accepted=True))
-    assert out["error"] == "brief_unresolved"
-    assert out["path"] == str(gone)
-    assert conn.execute("SELECT COUNT(*) FROM verdicts").fetchone()[0] == 0
+    assert out["recorded"] is True and out["scored"] is False
+    assert out["unscored"] == "brief_unresolved"
+    assert conn.execute("SELECT COUNT(*) FROM verdicts WHERE job_id = 'j1'").fetchone()[0] == 1
+    assert conn.execute("SELECT COUNT(*) FROM router_tickets WHERE job_id = 'j1'").fetchone()[0] == 0
 
 
 def test_verdict_tool_unreadable_pointer_on_a_correction_is_the_fallback_row(conn, tmp_path,

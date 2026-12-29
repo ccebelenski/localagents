@@ -345,6 +345,21 @@ def test_a_verdict_written_by_apply_verdict_shows_in_the_record(store):
     assert got["rejected"] == 1 and "accepted" not in got
 
 
+def test_an_unscored_verdict_is_counted_in_the_record(store):
+    """R3: the record counts every verdict on a counted job, scored or not — a verdict written
+    unscored (no router entry to score with, no ticket) still shows as `accepted`."""
+    conn = store.conn
+    eid, mid = _ids(conn, "e0", "m")
+    _job(conn, "j1", eid, mid)
+    empty = Registry(path=None, endpoints={}, defaults=Defaults(), raw={}, local={})
+    out = asyncio.run(feedback.apply_verdict(conn, empty, "j1", True))
+    assert out["recorded"] is True and out["scored"] is False
+    assert out["unscored"] == "no_router_entry"
+    assert conn.execute("SELECT COUNT(*) FROM router_tickets").fetchone()[0] == 0
+    got = record.records(conn, NOW)[("e0", "m")]
+    assert got["accepted"] == 1 and "rejected" not in got
+
+
 # ---------------------------------------------------------------- the fold of the reviews
 
 

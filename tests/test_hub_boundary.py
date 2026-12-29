@@ -43,8 +43,11 @@ PKG = Path(__file__).resolve().parent.parent / "src" / "localagents"
 # (calibrate.py) left router/ for the prefix below — router/mcp.py's import of it sat under it —
 # and joins as itself; router/mcp.py joins by path, the one file of the router package that is
 # job-side: it reaches the set loader and the hub's acts and nothing else on the store's side.
+# R3: verdicts.py (the two verdict tools' shared front steps) joins it the same way: it reaches
+# the hub only through the hub it is given and imports nothing on the store's side.
 JOB_SIDE = ("server.py", "launch.py", "runner.py", "status.py", "tree.py", "brief.py",
-            "shared.py", "probeset.py", "calibrate.py", "router/mcp.py", "harnesses", "clients")
+            "shared.py", "probeset.py", "calibrate.py", "router/mcp.py", "verdicts.py",
+            "harnesses", "clients")
 
 # What a job-side module may not import: the store, the readers over it, the config and probes,
 # the queue and router, the monitor, the relay. ``localagents.hub`` is the way in.

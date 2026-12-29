@@ -54,6 +54,19 @@ _CONSTANT_NAMES = ("ACCEPT_RATE", "MIN_COUNT", "THIN_BELOW", "PROBE_WEIGHT", "JO
 _RATE_GROUPS = {"completeness": ("tests", "not_capped", "stop_rule"),
                 "adherence": ("no_tmp", "files_within", "lint")}
 
+# The one definition of "a verdict the scorecard reads" (R3), shared by observations() and
+# _evidence_items() so the two cannot drift: a verdict joined to its ticket — an unscored
+# verdict (R3's plain record, no ticket) is no evidence — and to a job that had a session
+# (fix wave 3, D3: a sessionless job's verdict is no evidence, whatever a row written before
+# apply_verdict refused one carries; fail-closed).
+_VERDICT_EVIDENCE = (
+    " FROM verdicts v"
+    " JOIN router_tickets t ON t.job_id = v.job_id"
+    " JOIN jobs j ON j.id = v.job_id"
+    " JOIN endpoints e ON e.id = j.endpoint_id"
+    " JOIN models m ON m.id = j.model_id"
+    " WHERE e.name = ? AND m.served_id = ? AND j.started_at IS NOT NULL")
+
 
 @dataclass
 class Row:
@@ -268,14 +281,7 @@ def observations(conn, row_id, probes=None, errors=None) -> list[Observation]:
                 obs.append(Observation(axis, "", band, accepted, PROBE_WEIGHT, at, "probe"))
 
     for v in conn.execute(
-            "SELECT v.job_id, v.accepted, v.dimensions, v.at, t.scores"
-            " FROM verdicts v JOIN router_tickets t ON t.job_id = v.job_id"
-            " JOIN jobs j ON j.id = v.job_id"
-            " JOIN endpoints e ON e.id = j.endpoint_id"
-            " JOIN models m ON m.id = j.model_id"
-            # fix wave 3 (D3): a job that never had a session is no evidence, whatever verdict
-            # a row written before apply_verdict refused one carries (fail-closed)
-            " WHERE e.name = ? AND m.served_id = ? AND j.started_at IS NOT NULL",
+            "SELECT v.job_id, v.accepted, v.dimensions, v.at, t.scores" + _VERDICT_EVIDENCE,
             (row.endpoint_name, row.served_id)):
         scores = _decode(v["scores"])
         if not isinstance(scores, dict):
@@ -571,12 +577,7 @@ def _evidence_items(conn, row, since) -> int:
     observation — a verdict that determines five axes is still one thing to pass over."""
     n = 0
     for v in conn.execute(
-            "SELECT v.at AS at FROM verdicts v"
-            " JOIN jobs j ON j.id = v.job_id"
-            " JOIN endpoints e ON e.id = j.endpoint_id"
-            " JOIN models m ON m.id = j.model_id"
-            # the verdicts observations() reads: a sessionless job's verdict is no item (D3)
-            " WHERE e.name = ? AND m.served_id = ? AND j.started_at IS NOT NULL",
+            "SELECT v.at AS at" + _VERDICT_EVIDENCE,
             (row.endpoint_name, row.served_id)):
         if v["at"] > since:
             n += 1

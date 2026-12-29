@@ -21,6 +21,8 @@ from .paths import state_dir
 # since 7.10a the brief's pointer read and the job's task live in launch.py, the one job-side
 # launch module (design review 19): this front keeps the tools and calls it
 from . import launch
+# R3: the verdict's front steps, shared with the router server's verdict tool (verdicts.py)
+from . import verdicts
 from .hub import boot
 
 import logging
@@ -358,6 +360,21 @@ async def job_log(job_id: str, tail_lines: int = 80, tools: int = 0) -> dict[str
     present (the finished job — its text, surviving the file's retention), else the file (a
     running job, or a job from before this change); the note is said only when neither exists."""
     return await hub.job_log(job_id, tail_lines=tail_lines, tools=tools)
+
+
+@mcp.tool()
+async def verdict(job_id: str, accepted: bool) -> dict[str, Any]:
+    """Record your verdict on a finished job: accepted or rejected.
+
+    One verdict per job: a second replaces the first. It is counted in `list_models`' `record`
+    for the served model (`accepted` / `rejected`), and it feeds the scorecard when the job's
+    brief could be scored — `scored` in the reply says which, and `unscored` names why not (no
+    router entry to score with, an unreadable brief, or d3 not answering). An unscored verdict
+    is recorded all the same. The router server's `verdict` takes per-axis marks and
+    corrections beside these two arguments.
+    """
+    # the front steps are the router server's verdict tool's too (R3): one shared function
+    return await verdicts.record_verdict(hub, job_id, accepted)
 
 
 @mcp.tool()

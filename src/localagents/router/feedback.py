@@ -11,7 +11,9 @@ evidence for the pass (§8) and never a cell.
 - **The verdict**, explicit: ``apply_verdict`` (the ``verdict`` tool, §11) upserts the
   coordinator's accepted/rejected with the per-axis detail, scores a directly named job's brief
   with d3 now so the demand bands exist (a ticket flagged ``scored_at_verdict``), and logs a
-  category correction with the ticket's definitions version.
+  category correction with the ticket's definitions version. Where scoring cannot happen and no
+  correction rides (R3), the verdict is recorded unscored — one row, no ticket — rather than
+  refused: a plain verdict can always be recorded.
 
 ``jobs.gates`` is the shape ``scorecard.observations`` and ``scorecard._ceiling`` read
 (scorecard.py's pinned wire shapes): ``tests``, ``stop_rule``, ``not_capped``, ``no_tmp``,
@@ -560,7 +562,11 @@ async def apply_verdict(conn, reg, job_id: str, accepted: bool, dimensions: dict
     caller asserts over the job-level verdict; an axis the ticket left undetermined (or never
     scored) adds no observation and is named in ``no_observation``. A job with no ticket (a
     directly named model) has its brief scored by d3 now and a ticket written with
-    ``flags.scored_at_verdict``, the row being the one that ran it. ``correction`` logs a
+    ``flags.scored_at_verdict``, the row being the one that ran it. Where scoring cannot happen
+    — no router entry, no brief, an unreadable brief, d3 unavailable — and no correction rides
+    (R3), the verdict is recorded unscored instead: one ``verdicts`` row, no ticket, the reply's
+    ``scored`` false and ``unscored`` naming why, every axis in ``dimensions`` unobserved. With
+    a correction those four still refuse and write nothing. ``correction`` logs a
     ``category_corrections`` row at the ticket's definitions version (the next verdict's
     correction replaces it; a verdict without one leaves it). Every refusal is a dict and
     writes nothing. A job that never had a session (``started_at`` null: dropped, lost or
@@ -572,9 +578,10 @@ async def apply_verdict(conn, reg, job_id: str, accepted: bool, dimensions: dict
     the job's directory is the front's, and this side reads no file: ``{"text": ...}``, or
     ``{"error": <the brief_unresolved dict>}``, or None (a ticketed job without a correction
     needs none). Where the read used to happen here it keeps its answer: for a ticketless job
-    an ``{"error"}`` is the refusal it returned, and a ticketless job with no brief at all is
-    ``bad_argument``; in the correction branch an ``{"error"}`` (or no brief) falls back to the
-    task exactly as the unreadable read did."""
+    without a correction an ``{"error"}`` names the unscored reason ``brief_unresolved`` and no
+    brief at all ``no_brief`` (R3; with a correction they are the refusal, as today); in the
+    correction branch an ``{"error"}`` (or no brief) falls back to the task exactly as the
+    unreadable read did."""
     job = conn.execute(
         "SELECT j.id, j.task, j.cwd, j.status, j.started_at, e.name AS endpoint_name, m.served_id"
         " FROM jobs j LEFT JOIN endpoints e ON e.id = j.endpoint_id"
@@ -609,35 +616,47 @@ async def apply_verdict(conn, reg, job_id: str, accepted: bool, dimensions: dict
         return _bad(problem)
 
     new_scores: dict[str, Any] | None = None
+    unscored: str | None = None
     if ticket is None:
         ep = _router_entry(reg)
         if ep is None:
-            return {"error": "no_router_entry",
-                    "message": f"job {job_id} has no ticket, and scoring its brief at verdict"
-                               " time needs a backend: router entry in models.yaml"}
-        # 7.10d: the pointer read is the caller's now (it asked Hub.job_brief for the row's
-        # task and cwd and resolved the brief against them). An {"error"} brief is the refusal
-        # the read returned before the move; a ticketless job whose caller sent no brief at
-        # all is a bad_argument here, never a file read.
-        if brief is None:
-            return _bad(f"job {job_id} has no ticket: its brief must ride with the verdict,"
-                        " as {'text': ...} or {'error': ...}")
-        if "error" in brief:
-            return brief["error"]
-        own = client is None
-        http = client if client is not None else httpx.AsyncClient()
-        try:
-            got = await score(http, ep.decision_url, ep.decision_model, brief["text"], defs,
-                              timeout_s=ep.decision_timeout_s, max_tokens=ep.decision_max_tokens)
-        except DecisionUnavailable as e:
-            return e.to_dict()
-        finally:
-            if own:
-                await http.aclose()
-        defs_version = got.defs_version
-        new_scores = {"values": got.values, "confidences": got.confidences,
-                      "undetermined": sorted(got.undetermined), "truncated": got.truncated,
-                      "defs_version": got.defs_version}
+            if correction is not None:
+                return {"error": "no_router_entry",
+                        "message": f"job {job_id} has no ticket, and scoring its brief at verdict"
+                                   " time needs a backend: router entry in models.yaml"}
+            # R3: scoring cannot happen, so the verdict rides without scores — one verdicts row,
+            # no ticket, the reply saying scored false and why. A correction still refuses here
+            # and below: it corrects scores, and there are none.
+            unscored = "no_router_entry"
+        elif brief is None:
+            if correction is not None:
+                return _bad(f"job {job_id} has no ticket: its brief must ride with the verdict,"
+                            " as {'text': ...} or {'error': ...}")
+            unscored = "no_brief"
+        elif "error" in brief:
+            if correction is not None:
+                return brief["error"]
+            unscored = "brief_unresolved"
+        else:
+            # 7.10d: the pointer read is the caller's now (it asked Hub.job_brief for the row's
+            # task and cwd and resolved the brief against them); the text scores through d3.
+            own = client is None
+            http = client if client is not None else httpx.AsyncClient()
+            try:
+                got = await score(http, ep.decision_url, ep.decision_model, brief["text"], defs,
+                                  timeout_s=ep.decision_timeout_s, max_tokens=ep.decision_max_tokens)
+            except DecisionUnavailable as e:
+                if correction is not None:
+                    return e.to_dict()
+                unscored = "decision_unavailable"
+            else:
+                defs_version = got.defs_version
+                new_scores = {"values": got.values, "confidences": got.confidences,
+                              "undetermined": sorted(got.undetermined), "truncated": got.truncated,
+                              "defs_version": got.defs_version}
+            finally:
+                if own:
+                    await http.aclose()
 
     row_id = _live_row_id(conn, job["endpoint_name"], job["served_id"])
     now = time.time()
@@ -673,21 +692,31 @@ async def apply_verdict(conn, reg, job_id: str, accepted: bool, dimensions: dict
                 (job_id, logged, current["scores"], json.dumps(correction),
                  current["defs_version"], now))
 
-    try:
-        scores = json.loads(current["scores"])
-    except (TypeError, ValueError):
-        scores = {}
-    if not isinstance(scores, dict):
-        scores = {}
-    values = scores.get("values") or {}
-    undetermined = set(scores.get("undetermined") or ())
-    no_observation = sorted(axis for axis in (dimensions or {})
-                            if axis not in values or axis in undetermined)
-    return {
+    if unscored is not None:
+        scored = False
+        # an unscored verdict observes nothing: every axis the caller asserted is unobserved
+        no_observation = sorted(dimensions or {})
+    else:
+        scored = True   # the verdict rides with a ticket: an existing one, or one just written
+        try:
+            scores = json.loads(current["scores"])
+        except (TypeError, ValueError):
+            scores = {}
+        if not isinstance(scores, dict):
+            scores = {}
+        values = scores.get("values") or {}
+        undetermined = set(scores.get("undetermined") or ())
+        no_observation = sorted(axis for axis in (dimensions or {})
+                                if axis not in values or axis in undetermined)
+    reply = {
         "recorded": True,
         "job_id": job_id,
         "accepted": accepted,
         "scored_at_verdict": new_scores is not None,
+        "scored": scored,
         "no_observation": no_observation,
         "notices": scorecard.notices(conn, row_id, set_version) if row_id is not None else [],
     }
+    if unscored is not None:
+        reply["unscored"] = unscored
+    return reply

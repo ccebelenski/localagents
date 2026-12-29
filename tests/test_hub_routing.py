@@ -240,7 +240,7 @@ def test_verdict_act(hub, monkeypatch):
     """The act's reply equals the tool's for the same state: a ticketed job's verdict rides
     without a brief (test_verdict_tool_answers_dicts pins the tool's); a ticketless job with
     the tool's resolved text is scored at verdict; and a ticketless job whose caller sent no
-    brief at all is the act's ``bad_argument`` — never a file read (7.10d)."""
+    brief at all is recorded unscored — ``no_brief`` (R3) — never a file read (7.10d)."""
     from localagents.router import feedback
     _fleet_config(monkeypatch)
     store = boot.store
@@ -261,6 +261,7 @@ def test_verdict_act(hub, monkeypatch):
     tool = asyncio.run(router.verdict(job_id=ticketed.id, accepted=True))
     assert act == tool
     assert act["recorded"] is True and act["scored_at_verdict"] is False
+    assert act["scored"] is True   # R3: the verdict rides with the ticket's scores
     assert json.loads(json.dumps(act)) == act
 
     async def fake_score(client, url, model, text, defs, **kw):
@@ -273,9 +274,13 @@ def test_verdict_act(hub, monkeypatch):
     act = asyncio.run(hub.verdict({**request, "job_id": ticketless.id,
                                    "brief": {"text": "refactor the parser"}}))
     assert act["recorded"] is True and act["scored_at_verdict"] is True
+    assert act["scored"] is True and "unscored" not in act
 
     bare = _finished(_named_job(store))
-    refused = asyncio.run(hub.verdict({**request, "job_id": bare.id}))
-    assert refused["error"] == "bad_argument"
+    out = asyncio.run(hub.verdict({**request, "job_id": bare.id}))
+    assert out["recorded"] is True and out["scored"] is False
+    assert out["unscored"] == "no_brief"
     assert store.conn.execute("SELECT COUNT(*) FROM verdicts WHERE job_id = ?",
+                              (bare.id,)).fetchone()[0] == 1
+    assert store.conn.execute("SELECT COUNT(*) FROM router_tickets WHERE job_id = ?",
                               (bare.id,)).fetchone()[0] == 0
