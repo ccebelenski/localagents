@@ -26,8 +26,8 @@ the existing state dot carry it.
 ## Anti-goals
 
 - A second derivation of "calibrated" or "needs recalibration" beside the scorecard's own
-  (`scorecard.core_complete`, `scorecard.notices`) or of "a run is live" beside the calibration
-  runner's (`calibrate.lock_held`).
+  (`scorecard.core_complete`, `scorecard.notices`) or of "a server is live" beside
+  `hub/live.py`'s.
 - Red for an endpoint that is merely untried: on this page red means down.
 - A ring that pulses for ever after a calibration run crashed.
 - A row that gets taller or a table that gets wider.
@@ -48,10 +48,20 @@ A new read in `router/scorecard.py` answers, for every live scorecard row at onc
 
 | state | when |
 |---|---|
-| `calibrating` | the row has a `calibration_runs` row with status `running` AND its run lock is held (`calibrate.lock_held`); a `running` row whose lock nobody holds is a crashed run and is not this state |
+| `calibrating` | the row has a `calibration_runs` row with status `running` AND that run is live (see "Is a run live" below); a `running` row that is not live is a crashed run and is not this state |
 | `needs_recalibration` | not calibrating, `core_complete`, and `notices` includes "needs recalibration" (the probe set was upgraded since, or the latest pass's disagreement is over its threshold) |
 | `calibrated` | not calibrating, `core_complete`, no such notice |
 | `none` | everything else: no row, or no completed core run |
+
+**Is a run live** (corrected while planning, 2026-12-30). The design first said "its run lock
+is held (`calibrate.lock_held`)". That lock is a file on the job side of the hub boundary, and
+this read is on the store side: `hub/calibration.py`'s `running_run` says of the same question
+"the row alone cannot tell", and the fleet view cannot open a job-side file. The store-side
+fact is the session's heartbeat: a calibration runs under a session row (`open_session` with
+transport `calibrate`) that beats while the process lives. So a run is live when the server
+that owns the row's newest calibration job is live by `hub/live.py`'s rule (its one predicate,
+not a second window). A run that has not launched its first job yet is not shown as
+calibrating; the ring starts to pulse with the first probe.
 
 with `at`: when the newest completed core run finished (null for `none`). Keyed by endpoint
 name and served id, as the scorecard's rows are. An endpoint and model with no scorecard row is
