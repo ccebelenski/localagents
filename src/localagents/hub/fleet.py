@@ -126,7 +126,7 @@ async def fleet_view(store: JobStore, reg: Registry) -> dict[str, Any]:
         exposed, pools = await _exposed_endpoints(reg, conn, probes, now)
         router_facts = _exposed_router(conn, pools)
         recent = record.records(conn, now)
-    except (sqlite3.Error, db.SchemaError) as e:
+    except (sqlite3.Error, db.SchemaError, OSError) as e:  # OSError: its directory cannot be made
         exposed, router_facts, recent = {}, {}, {}
         facts_error = f"{type(e).__name__}: {e}"
     endpoints = {}
@@ -154,6 +154,17 @@ async def fleet_view(store: JobStore, reg: Registry) -> dict[str, Any]:
     return out
 
 
+def free_and_queued(entry: dict) -> tuple[int | None, int | None]:
+    """One endpoint entry's free slots and our queue's waiting count, each None when the view
+    carries no fact for it: the one computation behind the short listing and the terminal's
+    (``fleet_list.py``)."""
+    sessions = entry.get("sessions")
+    queue = entry.get("queue")
+    free = (max(0, sessions["capacity"] - sessions["ours"] - sessions["foreign"])
+            if sessions is not None else None)
+    return free, queue.get("count") if isinstance(queue, dict) else None
+
+
 def brief(view: dict) -> dict[str, Any]:
     """The short listing, derived from a full ``fleet_view`` dict and read nowhere else: one
     entry per served id of each real endpoint that is up, in config order, with its context
@@ -163,11 +174,7 @@ def brief(view: dict) -> dict[str, Any]:
     up, down = look.real_and_down(view)
     models: list[dict[str, Any]] = []
     for name, entry in up:
-        sessions = entry.get("sessions")
-        queue = entry.get("queue")
-        free = (max(0, sessions["capacity"] - sessions["ours"] - sessions["foreign"])
-                if sessions is not None else None)
-        queued = queue.get("count") if isinstance(queue, dict) else None
+        free, queued = free_and_queued(entry)
         context = entry.get("context") or {}
         rec = entry.get("record") if isinstance(entry.get("record"), dict) else None
         for served in entry.get("models") or []:

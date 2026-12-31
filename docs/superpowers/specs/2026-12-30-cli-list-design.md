@@ -86,8 +86,14 @@ returns, without `valid_s`, which is about the MCP server's look and means nothi
 
 ### Exit status
 
-0 when at least one endpoint is up; 1 when none is (including none configured); 2 when the
+0 when at least one real endpoint is up; 1 when none is (including none configured); 2 when the
 config cannot be read, with one sentence on stderr.
+
+Amended at the review (2026-12-30): a router entry that is up does not count towards 0, because
+with every server behind it down there is nothing to run a job on and `--json` lists no model;
+the footer still counts it, as the table shows it. A `--config` path that names no file is exit
+2: a typed path that is not there is a mistake, where a default lookup that finds nothing is an
+empty fleet.
 
 ### The store
 

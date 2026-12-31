@@ -130,6 +130,16 @@ served model with its context window, free slots, queue length and record. A job
 a router entry is not held to this, and neither is a resume that continues on the endpoint and
 model its session ran on. Set `defaults.require_look: false` to turn the check off.
 
+`localagents list` prints the same listing in a terminal, without an MCP client or the monitor.
+It is for you to read, and does not count as the look `run_agent` asks for. SLOTS, QUEUE and
+JOBS belong to the endpoint, so they repeat on each row of an endpoint that serves several
+models. JOBS counts the sessions localagents has there as `running` and other clients' requests
+as `foreign`. If the job database cannot be read those three columns show `-` and the reason
+goes to stderr. `--json` prints what `list_models(brief=true)` returns, without its `valid_s`.
+The exit status is 0 when at least one model server is up, 1 when none is, and 2 when the
+config cannot be read or `--config` names no file. A router entry that answers while every
+server behind it is down still shows as up in the table, and the status is 1.
+
 ## Tools
 
 | tool | what it does |

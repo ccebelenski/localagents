@@ -145,6 +145,19 @@ subagent. Whichever client you use, `run_agent(harness="opencode")` (or
 [docs/opencode.md](docs/opencode.md) covers both, including how the job settings
 translate.
 
+For a quick look from a terminal, `localagents list` asks every endpoint in `models.yaml`
+once and prints what is up and what it serves. `--json` prints the same facts for a script,
+and the exit status is 0 when at least one model server is up.
+
+```
+$ localagents list
+ENDPOINT  BACKEND    STATE  MODEL           CONTEXT  SLOTS     QUEUE  JOBS
+box-a     llama.cpp  up     qwen-coder-32b  131k     1/2 free  0      1 running
+box-b     vllm       down   (box-b reachable, port 8000 no response)
+
+1 of 2 up · config ~/.config/localagents/models.yaml
+```
+
 `localagents monitor` opens the [Monitor](#monitor) at <http://127.0.0.1:8765/> when you
 want to watch. The tools, the relay subagent, the status line and where a job's record
 lives are in [docs/using.md](docs/using.md).

@@ -40,6 +40,12 @@ def main() -> None:
 
         check(sys.argv[2:])
         return
+    if sys.argv[1:2] == ["list"]:
+        # lazy, as the others: the registry, the store and httpx load only for this command
+        from .fleet_list import main as fleet_list
+
+        fleet_list(sys.argv[2:])
+        return
     if sys.argv[1:2] == ["prune"]:
         import argparse
 
