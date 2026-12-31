@@ -2,9 +2,10 @@
 
 Resume note for the next session. Rewritten at every session close; history is in git.
 
-**2026-12-30: three terminal commands, a registry fix and the calibration indicator are landed,
-NOT pushed.** Main at the commit this note rides on, suite 2361 passed, 1 skipped,
-schema 14 unchanged. The remote's tip is still 17a64df. Table, job ids and what is left open:
+**2026-12-30: three terminal commands, a registry fix and the calibration indicator are landed
+and PUSHED on the operator's word ("Push to github please").** Main at the commit this note
+rides on, suite 2361 passed, 1 skipped,
+schema 14 unchanged. The remote's tip is this commit. Table, job ids and what is left open:
 `docs/EPICS.md`, "Terminal commands for the monitor and the fleet".
 
 - `localagents monitor start | stop | restart | status` runs the monitor detached; `start`
