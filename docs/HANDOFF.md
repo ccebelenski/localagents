@@ -15,13 +15,11 @@ schema 14 unchanged. The remote's tip is still 17a64df. Table, job ids and what 
 - An endpoint with a null or non-string `base_url` is a bad entry and no longer a crash.
 - The monitor's state dot wears a ring for the model's calibration (slate none, green
   calibrated, yellow needs recalibration, pulsing yellow calibrating); `localagents list`
-  prints a glyph after `up`; `list_models` carries `calibration` per model. The operator has
-  not yet seen it on the real page: their monitor (started before the landing) needs
-  `localagents monitor restart`, and an open page then reloads itself.
+  prints a glyph after `up`; `list_models` carries `calibration` per model. The operator looked
+  at it on the real page: "Looks good on a brief review."
 - Running MCP servers carry the old package until reconnected (the registry fix and
   `list_models`' new `OSError` guard reach them only then).
-- One worktree is open, `.claude/worktrees/cal-indicator` (landed; kept until the operator has
-  looked at the page). The four earlier branches are deleted (operator: "we're done with those
+- No worktree is open; the session's five branches are deleted (operator: "we're done with those
   branches now"). The reviewers' reports and probes are kept in `t/review-2026-12-30/`.
 - Step 2 (the network hub) is still on hold, as below.
 
