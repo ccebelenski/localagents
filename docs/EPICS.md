@@ -3519,7 +3519,7 @@ The operator: "currently running the monitor requires taking an interactive CLI.
 
 The operator ran `start`, `status`, `stop` and `restart` on the real install the same day: "no anomolies found".
 
-Left open, written into the calibration spec: a run started through the router's `calibrate` tool that dies on an exception is never closed, so its ring pulses until the session ends (the fix is the runner closing its run); the snapshot re-reads the probe-set file for its version on every push (about 7 ms); `●` and `◎` are ambiguous-width glyphs.
+Left open, written into the calibration spec: a run started through the router's `calibrate` tool that dies on an exception is never closed, so its ring pulses until the session ends (the fix is the runner closing its run; the operator, 2026-12-30: "Edge case on a failure mode - not a concern to me", so it stays as it is); the snapshot re-reads the probe-set file for its version on every push (about 7 ms); `●` and `◎` are ambiguous-width glyphs.
 
 Left open, written into the monitor spec: two monitors on one port at different addresses share a record; a monitor bound to one LAN address that lost its record cannot be found; `restart --db <new file>` creates that file even when the restart then refuses. `port_free` answers False both for a taken port and for a host with no bindable address, and `serve.main` says "already in use" for both (story 3.2c's skip; the new check in `prepare` now refuses the second case first).
 
