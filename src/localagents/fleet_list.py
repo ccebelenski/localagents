@@ -48,9 +48,18 @@ def _tilde(path: str | Path) -> str:
 
 
 def _window(tokens: int | None) -> str:
+    """A window as a person reads it: 131072 is ``131k``, 1048576 is ``1.0M`` (the operator's
+    fleet printed ``1049k``); under 1000 as it is. Halves round up, not to even. The monitor
+    page's ``fmt.compact`` writes the same figures from a million up."""
     if tokens is None:
         return "-"
-    return str(tokens) if tokens < 1000 else f"{(tokens + 500) // 1000}k"  # halves up, not to even
+    if tokens < 1000:
+        return str(tokens)
+    thousands = (tokens + 500) // 1000
+    if thousands < 1000:
+        return f"{thousands}k"
+    tenths = (tokens + 50_000) // 100_000
+    return f"{tenths // 10}.{tenths % 10}M"
 
 
 def _jobs(sessions: dict | None) -> str:

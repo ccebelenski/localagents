@@ -133,7 +133,8 @@ model its session ran on. Set `defaults.require_look: false` to turn the check o
 `localagents list` prints the same listing in a terminal, without an MCP client or the monitor.
 It is for you to read, and does not count as the look `run_agent` asks for. SLOTS, QUEUE and
 JOBS belong to the endpoint, so they repeat on each row of an endpoint that serves several
-models. JOBS counts the sessions localagents has there as `running` and other clients' requests
+models. CONTEXT is the model's window in tokens, in thousands (`131k`) and from a million up
+in millions (`1.0M`); the monitor's context tile shows a large window the same way. JOBS counts the sessions localagents has there as `running` and other clients' requests
 as `foreign`. If the job database cannot be read those three columns show `-` and the reason
 goes to stderr. `--json` prints what `list_models(brief=true)` returns, without its `valid_s`.
 The exit status is 0 when at least one model server is up, 1 when none is, and 2 when the

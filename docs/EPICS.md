@@ -3504,6 +3504,22 @@ The operator, on a coordinator that picks models from habit and old notes: "What
 
 R3 settled what this section first left open. The store held 0 verdicts on 2026-12-28 because recording one needed the router's MCP server and its scoring service. The operator asked whether that was a question for them "or something to be settled in fact"; the router design's own reason for scoring at verdict time ("so the demand bands exist") settled it.
 
+## Terminal commands for the monitor and the fleet (operator 2026-12-30)
+
+The operator: "currently running the monitor requires taking an interactive CLI... it would be good if we could expand the 'localagents monitor' command to take three new subcommands: start, stop, restart", for a headless VM; then "Another command: list - this would be CLI only, and a quick summary of the endpoints that are up, what models are running on them". Specs: `docs/superpowers/specs/2026-12-30-monitor-start-stop-restart-design.md` and `2026-12-30-cli-list-design.md`, each with an "Amended at the review" section; plan: `docs/superpowers/plans/2026-12-30-monitor-start-stop-restart.md`.
+
+| story | build | review | landed |
+|---|---|---|---|
+| C1: `localagents monitor start \| stop \| restart \| status` (`monitor/daemon.py`, `monitor/record.py`); the serving process keeps a per-port record of itself; `tools/monitor.sh` retired | Opus (Agent tool), 4 commits; the coordinator added the page reload and three folds | DeepSeek-V4.1-Flash/dgx2-a, job c61c8e18 (4 defects reproduced); Hy4.1-flash/dgx1-a, job 3458e991, on the fold (4 reproduced, two in the coordinator's own fix); Qwen4-35B/ai9, job 7312b18a, on the second fold (2 reproduced). The third fold (a mismatched record is kept; a host that is not this machine's) rode unreviewed | 5066bae, suite 2300 passed, 1 skipped |
+| C2: a page left open across a restart reloads once when the server's build changed (`app.js` `codeChanged`) | coordinator | with C1: DeepSeek found the non-string build loop | 5066bae |
+| C3: `localagents list [--config] [--json]` (`fleet_list.py`), a rendering of `fleet.fleet_view`; `fleet.free_and_queued` lifted out of `brief` | Opus (Agent tool), 3 commits; one fold by the coordinator | Qwen4-35B/ai9, job b8a954a1 (4 reproduced, one of them the registry bug below); Hy4.1-flash, job 3458e991, on the fold (clean) | 304d72a |
+| C4: an endpoint whose `base_url` is null or not a string is a bad entry and no longer crashes `list_models` and `localagents list` (`Endpoint.url`, `Registry.validate`) | coordinator, on the operator's word ("Of course that needs a fix") | Qwen4-35B, job 7312b18a (clean; two notes folded: spaces alone, the sentence's advice) | 9f79fd3 |
+| C5: a window of a million tokens and up prints in millions (`1.0M`) in `list` and on the page's ctx tile | coordinator, after the operator's first real listing printed `1049k` | none: two formatters and their tests, the coordinator's read | the commit after 5066bae, suite 2310 passed, 1 skipped |
+
+The operator ran `start`, `status`, `stop` and `restart` on the real install the same day: "no anomolies found".
+
+Left open, written into the monitor spec: two monitors on one port at different addresses share a record; a monitor bound to one LAN address that lost its record cannot be found; `restart --db <new file>` creates that file even when the restart then refuses. `port_free` answers False both for a taken port and for a host with no bindable address, and `serve.main` says "already in use" for both (story 3.2c's skip; the new check in `prepare` now refuses the second case first).
+
 ## Epic 4: operations (V2, not scheduled)
 
 Open items the operator has named but not shaped (2026-10-30): database purge ("It does need to

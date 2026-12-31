@@ -2,6 +2,24 @@
 
 Resume note for the next session. Rewritten at every session close; history is in git.
 
+**2026-12-30: three terminal commands and a registry fix are landed, NOT pushed.** Main at the
+commit this note rides on, suite 2310 passed, 1 skipped,
+schema 14 unchanged. The remote's tip is still 17a64df. Table, job ids and what is left open:
+`docs/EPICS.md`, "Terminal commands for the monitor and the fleet".
+
+- `localagents monitor start | stop | restart | status` runs the monitor detached; `start`
+  opens no browser unless `--open`. `tools/monitor.sh` is gone. The operator tested the four
+  on the real install: no anomalies.
+- A page left open across a restart reloads once when the server's build changed.
+- `localagents list` prints the fleet in a terminal from the same function as `list_models`.
+- An endpoint with a null or non-string `base_url` is a bad entry and no longer a crash.
+- Running MCP servers carry the old package until reconnected (the registry fix and
+  `list_models`' new `OSError` guard reach them only then).
+- Open worktrees, kept for the reviewers' reports and probes under each `t/`:
+  `.claude/worktrees/{monitor-daemon,cli-list,null-base-url,window-format}`. The operator has
+  not said to remove them.
+- Step 2 (the network hub) is still on hold, as below.
+
 **2026-12-29, session close: the operator put a pin in the work ("this is a good state for
 now").** Main at 17a64df is the remote's tip, CI green on Python 3.12 and 3.13, suite
 2157 passed, 1 skipped, schema 14. Nothing is running and no worktree is open. Step 2 (the

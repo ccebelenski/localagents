@@ -54,10 +54,12 @@
       return Math.round(v).toLocaleString();
     },
     // a compact count (3.7n: the ctx tile's window, 262,144 -> "262k", 1,500 -> "1.5k";
-    // under 1,000 as is); the exact fmt.int number rides in the tile's title
+    // under 1,000 as is; from a million up in millions with one decimal, 1,048,576 -> "1.0M",
+    // the figures `localagents list` prints); the exact fmt.int number rides in the tile's title
     compact: function (v) {
       if (v == null || !isFinite(v)) return "";
       if (Math.abs(v) < 1000) return String(Math.round(v));
+      if (Math.abs(v) >= 999500) return (Math.round(v / 100000) / 10).toFixed(1) + "M";
       var k = v / 1000;
       return (Math.abs(k) >= 100 ? Math.round(k) : Math.round(k * 10) / 10) + "k";
     },

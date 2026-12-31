@@ -191,9 +191,13 @@ def test_the_default_lookup_finding_nothing_is_still_an_empty_fleet(monkeypatch,
 
 
 @pytest.mark.parametrize("tokens,text", [(999, "999"), (1000, "1k"), (1499, "1k"), (1500, "2k"),
-                                         (2500, "3k"), (131_072, "131k"), (262_144, "262k")])
+                                         (2500, "3k"), (131_072, "131k"), (262_144, "262k"),
+                                         (786_432, "786k"), (999_499, "999k"), (999_500, "1.0M"),
+                                         (1_000_000, "1.0M"), (1_048_576, "1.0M"), (1_050_000, "1.1M"),
+                                         (2_097_152, "2.1M"), (10_000_000, "10.0M")])
 def test_a_window_rounds_halves_up(tokens, text):
-    """Review of the build: round() goes to even, so 2500 printed 2k beside 1500's 2k."""
+    """Review of the build: round() goes to even, so 2500 printed 2k beside 1500's 2k. From a
+    million up the figure is in millions (the operator's listing printed 1049k, 2026-12-30)."""
     assert fleet_list._window(tokens) == text
 
 
