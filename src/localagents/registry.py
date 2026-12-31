@@ -206,7 +206,11 @@ class Endpoint:
 
     @property
     def url(self) -> str:
-        return self.base_url.rstrip("/")
+        """The address without a trailing slash; ``""`` when the file gave none or gave something
+        that is not text (``base_url: null``, a number, a list). ``validate`` marks such a real
+        entry invalid, and this still answers for it: the fleet listing reads every entry's
+        ``url``, so one bad line must not take the listing down."""
+        return self.base_url.strip().rstrip("/") if isinstance(self.base_url, str) else ""
 
     def auth_headers(self) -> dict[str, str]:
         """Both header forms, because llama.cpp and vLLM check ``Authorization: Bearer`` while
@@ -422,8 +426,11 @@ class Registry:
         for ep in self.endpoints.values():
             if ep.is_router:
                 ep.invalid = None if ep.decision_url else "backend router needs decision_url"
-            elif not ep.base_url:
+            elif ep.base_url is None or (isinstance(ep.base_url, str) and not ep.base_url.strip()):
                 ep.invalid = "needs base_url"
+            elif not isinstance(ep.base_url, str):
+                ep.invalid = ("base_url must be a string such as http://host:8080, "
+                              f"got {type(ep.base_url).__name__}")
             else:
                 ep.invalid = None
             mc = ep.max_concurrent
