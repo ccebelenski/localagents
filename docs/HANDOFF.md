@@ -15,9 +15,8 @@ schema 14 unchanged. The remote's tip is still 17a64df. Table, job ids and what 
 - An endpoint with a null or non-string `base_url` is a bad entry and no longer a crash.
 - Running MCP servers carry the old package until reconnected (the registry fix and
   `list_models`' new `OSError` guard reach them only then).
-- Open worktrees, kept for the reviewers' reports and probes under each `t/`:
-  `.claude/worktrees/{monitor-daemon,cli-list,null-base-url,window-format}`. The operator has
-  not said to remove them.
+- No worktree is open; the four branches are deleted (operator: "we're done with those
+  branches now"). The reviewers' reports and probes are kept in `t/review-2026-12-30/`.
 - Step 2 (the network hub) is still on hold, as below.
 
 **2026-12-29, session close: the operator put a pin in the work ("this is a good state for
