@@ -12,6 +12,7 @@ import asyncio
 import contextlib
 import errno
 import http.client
+import os
 import signal
 import socket
 import sqlite3
@@ -21,8 +22,11 @@ import webbrowser
 from pathlib import Path
 from typing import Iterator
 
+import yaml
+
 from .. import db
 from ..registry import Registry, config_path
+from . import record
 from .config import MonitorSettings, load_settings
 
 GRACEFUL_SHUTDOWN_S = 3  # uvicorn's wait for open connections after the stop
@@ -35,10 +39,14 @@ def _port(text: str) -> int:
     return n
 
 
-def parse_args(argv: list[str]) -> argparse.Namespace:
+def parse_args(argv: list[str], into: argparse.Namespace | None = None) -> argparse.Namespace:
+    """The monitor's flags. A key already in ``into`` keeps its value unless its flag is given, so a
+    caller can tell a flag that was given from a default (daemon.py)."""
     ap = argparse.ArgumentParser(
         prog="localagents monitor",
-        description="web dashboard for the endpoints in models.yaml and the jobs localagents runs on them")
+        description="web dashboard for the endpoints in models.yaml and the jobs localagents runs on them",
+        epilog="In the background: `localagents monitor start` with the same flags (no browser opens unless --open), "
+               "then stop, restart and status, each with --port when it is not the default one.")
     ap.add_argument("--port", type=_port, default=None,
                     help="port to serve on (default: the monitor: section's port, else 8765)")
     ap.add_argument("--host", default="127.0.0.1",
@@ -50,18 +58,71 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
                     help="models.yaml (default: LOCALAGENTS_CONFIG, ./models.yaml, ~/.config/localagents/models.yaml)")
     ap.add_argument("--no-collect", action="store_true",
                     help="serve the database as it is, without probing (a seeded file: localagents seed)")
-    ap.add_argument("--no-open", action="store_true", dest="no_open",
-                    help="do not open the page in a browser (by default it opens in a new tab once it is "
-                         "serving, $BROWSER is honoured; if it is already running on the port, the page "
-                         "is opened and the command exits 0)")
-    return ap.parse_args(argv)
+    browser = ap.add_mutually_exclusive_group()
+    browser.add_argument("--open", action="store_true", dest="open_",
+                         help="open the page in a browser: the default here, and what `start` needs to be told")
+    browser.add_argument("--no-open", action="store_true", dest="no_open",
+                         help="do not open the page in a browser (by default it opens in a new tab once it is "
+                              "serving, $BROWSER is honoured; if it is already running on the port, the page "
+                              "is opened and the command exits 0)")
+    return ap.parse_args(argv, into)
+
+
+def settings_and_port(a: argparse.Namespace) -> tuple[Path, MonitorSettings, int]:
+    """The config file, its ``monitor:`` settings and the port, for the server and for every command
+    that has to find it. A config that cannot be read is one sentence on stderr and exit 2."""
+    cfg = Path(a.config).expanduser() if a.config else config_path()
+    try:
+        settings = load_settings(cfg)
+    except (ValueError, OSError, yaml.YAMLError) as e:
+        print(f"localagents monitor: {cfg}: {' '.join(str(e).split())}", file=sys.stderr)  # yaml's spans lines
+        sys.exit(2)
+    return cfg, settings, a.port if a.port is not None else settings.port
+
+
+def prepare(a: argparse.Namespace) -> tuple[Path, MonitorSettings, Registry, Path, int]:
+    """What a monitor needs before it binds, each failure one sentence on stderr and exit 2: the
+    config and its settings, the endpoints, the database file (created or migrated here, so a bad
+    file fails now and not in the first route) a host that resolves, and the port. The server starts from it, and
+    ``restart`` asks it before it stops anything (daemon.py): what cannot come back is not taken
+    down."""
+    cfg, settings, port = settings_and_port(a)
+    try:
+        reg = Registry.load(cfg)
+    except Exception as e:  # noqa: BLE001  the file is operator input: say it, never a traceback
+        print(f"localagents monitor: {cfg}: {type(e).__name__}: {' '.join(str(e).split())}", file=sys.stderr)
+        sys.exit(2)
+    path = db_file(a.db, settings)
+    try:
+        db.open_db(path).close()
+    except (db.SchemaError, sqlite3.Error, OSError) as e:
+        print(f"localagents monitor: cannot open {path}: {type(e).__name__}: {e}", file=sys.stderr)
+        sys.exit(2)
+    try:
+        # a name that is no address binds nowhere, and neither does an address that is not this
+        # machine's. Asked on port 0, so a port the monitor being restarted still holds says nothing.
+        failure: OSError = OSError(f"no address for {a.host}")
+        for family, stype, proto, _, sa in socket.getaddrinfo(a.host, port, type=socket.SOCK_STREAM):
+            with socket.socket(family, stype, proto) as s:
+                try:
+                    s.bind((sa[0], 0, *sa[2:]))
+                    break
+                except OSError as e:
+                    failure = e
+        else:
+            raise failure
+    except OSError as e:
+        print(f"localagents monitor: cannot bind {a.host}:{port}: {type(e).__name__}: {e}", file=sys.stderr)
+        sys.exit(2)
+    return cfg, settings, reg, path, port
 
 
 def browse_url(host: str, port: int) -> str:
     """The URL a browser visits for a bind address: a bind-all address (0.0.0.0, ::) is not a URL
-    to visit, so the page is opened on loopback."""
-    visit = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
-    return f"http://{visit}:{port}/"
+    to visit, so the page is opened on loopback, the IPv6 one for ``::`` (asyncio binds it
+    IPv6-only, so 127.0.0.1 would refuse)."""
+    visit = {"0.0.0.0": "127.0.0.1", "": "127.0.0.1", "::": "::1"}.get(host, host)
+    return f"http://[{visit}]:{port}/" if ":" in visit else f"http://{visit}:{port}/"
 
 
 def open_browser(url: str) -> None:
@@ -114,9 +175,11 @@ def port_free(host: str, port: int) -> bool:
 
 def already_serving(host: str, port: int) -> bool:
     """Step 2: the port is taken, but is it OUR monitor? A 200 from its own JSON route within
-    2 s says so; anything else on the port (no answer, another server, an error page) is not."""
+    2 s says so; anything else on the port (no answer, another server, an error page) is not.
+    Asked directly, whatever ``http_proxy`` says: the address is one of this machine's own."""
+    direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        with urllib.request.urlopen(browse_url(host, port) + "api/snapshot", timeout=2) as r:
+        with direct.open(browse_url(host, port) + "api/snapshot", timeout=2) as r:
             return r.status == 200
     except (OSError, ValueError, http.client.HTTPException):
         return False
@@ -147,7 +210,9 @@ def backfill_at_start(conn: sqlite3.Connection) -> None:
 
 
 async def serve(reg: Registry, settings: MonitorSettings, path: Path, host: str, port: int, collect_: bool,
-                open_url: str | None = None) -> None:
+                open_url: str | None = None, argv: list[str] | None = None) -> None:
+    """Serve until SIGINT or SIGTERM. With ``argv`` (the flags the command was given) the process
+    keeps its record (record.py) for as long as it serves; without, it leaves none."""
     import uvicorn
 
     from . import collect
@@ -196,18 +261,33 @@ async def serve(reg: Registry, settings: MonitorSettings, path: Path, host: str,
         await asyncio.sleep(0)
         await app.state.fanout.close()
 
-    async def opener() -> None:
-        # --open: one call, after uvicorn has bound (its `started` flag). The browser launch runs
-        # in a thread: a slow launcher never holds up the loop that serves the page.
+    async def started() -> bool:
+        # uvicorn has bound (its `started` flag); False when the stop came first
         while not server.started:
             if stop.is_set():
-                return
+                return False
             await asyncio.sleep(0.05)
-        await asyncio.to_thread(open_browser, open_url)
+        return True
+
+    async def opener() -> None:
+        # one call, once the page answers. The browser launch runs in a thread: a slow launcher
+        # never holds up the loop that serves the page.
+        if await started():
+            await asyncio.to_thread(open_browser, open_url)
+
+    async def recorder() -> None:
+        if await started():
+            try:
+                record.write(port, host, argv)
+            except OSError as e:  # the page is up and does not need it: say so, and serve on
+                print(f"localagents monitor: could not record this process for stop and status: "
+                      f"{type(e).__name__}: {e}", file=sys.stderr, flush=True)
 
     tasks = [stopper(), server.serve()]
     if open_url is not None:
         tasks.append(opener())
+    if argv is not None:
+        tasks.append(recorder())
     conn = None
     if collect_:
         conn = db.open_db(path)  # the collector's own connection, used on this loop only
@@ -220,24 +300,18 @@ async def serve(reg: Registry, settings: MonitorSettings, path: Path, host: str,
         stop.set()
         if conn is not None:
             conn.close()
+        if argv is not None:
+            record.remove(port, os.getpid())
 
 
 def main(argv: list[str]) -> None:
+    from . import daemon  # here: it imports this module
+
+    if argv[:1] and argv[0] in daemon.VERBS:
+        daemon.main(argv)
+        return
     a = parse_args(argv)
-    cfg = Path(a.config).expanduser() if a.config else config_path()
-    try:
-        settings = load_settings(cfg)
-    except ValueError as e:
-        print(f"localagents monitor: {cfg}: {e}", file=sys.stderr)
-        sys.exit(2)
-    reg = Registry.load(cfg)
-    path = db_file(a.db, settings)
-    port = a.port if a.port is not None else settings.port
-    try:
-        db.open_db(path).close()  # create or migrate now: a bad file fails here, not in the first route
-    except (db.SchemaError, sqlite3.Error, OSError) as e:
-        print(f"localagents monitor: cannot open {path}: {type(e).__name__}: {e}", file=sys.stderr)
-        sys.exit(2)
+    cfg, settings, reg, path, port = prepare(a)
     try:
         free = port_free(a.host, port)
     except OSError as e:  # an unresolvable host, a privileged port: the same one-sentence rule
@@ -256,4 +330,4 @@ def main(argv: list[str]) -> None:
     print(f"localagents monitor: http://{a.host}:{port}/ · database {path} · "
           f"{n} endpoint{'' if n == 1 else 's'}{mode}", flush=True)
     asyncio.run(serve(reg, settings, path, a.host, port, not a.no_collect,
-                      open_url=None if a.no_open else browse_url(a.host, port)))
+                      open_url=None if a.no_open else browse_url(a.host, port), argv=argv))

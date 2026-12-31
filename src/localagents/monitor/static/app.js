@@ -2261,6 +2261,22 @@
 
   var stream = { source: null, delay: RECONNECT_MIN_MS, timer: null };
 
+  // The build of the server this tab's scripts came from: the first snapshot's `build` (the
+  // server computes it once at its start, so within one server it never changes). A later
+  // snapshot with another build means the monitor was restarted onto other code while this tab
+  // stayed open, and the page reloads to run that code's scripts (the shell and the scripts are
+  // served no-cache, so a reload always fetches them). The reloaded page takes the new build as
+  // its own first, so it reloads once. A missing or empty build says nothing either way, and
+  // neither does one that is not a string: an object would differ from itself at every parse
+  // and reload the page for ever (review of the build).
+  var pageBuild = null;
+
+  function codeChanged(build) {
+    if (typeof build !== "string" || build === "") return false; // a build is a non-empty string
+    if (pageBuild === null) { pageBuild = build; return false; }
+    return build !== pageBuild;
+  }
+
   function connect() {
     if (stream.timer) { clearTimeout(stream.timer); stream.timer = null; }
     if (stream.source) stream.source.close();
@@ -2273,6 +2289,7 @@
     es.addEventListener("snapshot", function (e) {
       var snap;
       try { snap = JSON.parse(e.data); } catch (err) { showBanner("unreadable snapshot: " + err.message); return; }
+      if (codeChanged(snap.build)) { window.location.reload(); return; }
       setConnected(true);
       clearBanner();
       render(snap);
@@ -2619,6 +2636,7 @@
     fmt: fmt,
     render: render,
     connect: connect,
+    codeChanged: codeChanged, // the reload-on-new-build rule (a restart onto other code)
     fetchHistory: fetchHistory,
     timeline: timeline, // 3.7l: the fleet timeline (the smoke hand-renders it with two endpoints)
     range: range,

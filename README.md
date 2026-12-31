@@ -334,14 +334,30 @@ endpoints:
 ```bash
 localagents monitor                 # http://127.0.0.1:8765/, opens in your browser
 localagents monitor --port 9000 --config ~/.config/localagents/models.yaml
+
+localagents monitor start           # the same, in the background
+localagents monitor status
+localagents monitor restart
+localagents monitor stop
 ```
 
 One process probes every endpoint in `models.yaml` into the shared database and serves
 a page of them and the jobs running on them: a card per host, a table of recent jobs,
 a timeline, and a page per endpoint and per job. Flags: `--port`, `--host` (default
 `127.0.0.1`; the page has no authentication), `--db`, `--config`, `--no-collect` (serve
-the database without probing) and `--no-open`. It stops on Ctrl-C. `tools/monitor.sh
-start|status|log|stop` keeps it running in the background from a checkout.
+the database without probing) and `--no-open`. It stops on Ctrl-C.
+
+`localagents monitor start` takes the same flags, detaches from the terminal and returns
+once the page answers. It opens no browser unless you add `--open`, so it works as it is
+on a machine without a display. `restart` with no flags brings the monitor back the way
+it was started, which is what you want after upgrading localagents. Each port has its own
+log and a small record of the running process in the state directory
+(`~/.local/state/localagents`); for a monitor on another port, give `stop`, `restart` and
+`status` that `--port`.
+
+To read the page from another machine, start it with `--host 0.0.0.0` or one of the
+machine's own addresses. The page has no authentication, so anyone who can reach the port
+can read it.
 
 Its settings are an optional `monitor:` section in `models.yaml`:
 

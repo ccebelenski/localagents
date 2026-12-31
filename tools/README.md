@@ -10,7 +10,6 @@ with the reader. Run from anywhere inside the checkout (they find the root).
 | a page story's acceptance | `tools/smoke/` (see its README) | the DOM-only browser probe over the DevTools protocol (ruling (j)). |
 | running the router's d3 decision server in the background | `tools/d3.sh start \| stop \| status \| log` | the foreground `localagents d3 serve` dying with the terminal (setsid, a pidfile, a log), the wait on `/health` until the weights are resident (start returns only when the server answers ok, and stops it when the loader failed, with the reason), and the port read back from the start line. Needs the tool install WITH the router extra: `uv tool install -e '.[router]'`. |
 | a Claude Code status line for someone who has none | `tools/statusline.sh` (INSTALL.md step 4a sets it as `statusLine`) | the session's model, directory and context use (with `jq`), then `localagents statusline`'s rows. |
-| running the monitor dashboard in the background | `tools/monitor.sh start \| stop \| status \| log` | the uv command, the browser opened by hand, the "port in use" dead end when it is already up (start opens the running page), and the monitor dying with the terminal (setsid, a pidfile, a log). |
 
 The order is: `accept.sh` → read the diff → `land.sh` → remove the worktree by hand (never
 one a running review has as its cwd).

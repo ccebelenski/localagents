@@ -8,6 +8,7 @@ TestClient buffers a whole response body before returning (testclient.py ``handl
 hand back the first event of an endless stream."""
 import asyncio
 import errno
+import http.server
 import json
 import os
 import re
@@ -16,6 +17,7 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -1273,6 +1275,118 @@ def test_a_second_run_on_a_running_port_opens_it_and_exits_0(tmp_path):
         if first.poll() is None:
             first.kill()
             first.wait()
+
+
+# --- the record, --open, the one port resolver (monitor start | stop | restart | status) ---------
+
+
+def _wait_for(ready, proc, seconds=30):
+    deadline = time.monotonic() + seconds
+    while not ready():
+        assert proc.poll() is None, proc.stderr.read()
+        assert time.monotonic() < deadline, f"not ready within {seconds} s"
+        time.sleep(0.05)
+
+
+def test_a_running_monitor_writes_its_record_and_removes_it_on_sigterm(tmp_path):
+    port = _free_port()
+    flags = ["--port", str(port), "--no-collect", "--no-open"]
+    cfg = write_config(tmp_path / "models.yaml", "")
+    rec = tmp_path / "state" / "localagents" / f"monitor-{port}.json"
+    proc = subprocess.Popen([sys.executable, "-m", "localagents", "monitor", *flags], cwd=_SRC,
+                            env=_env(tmp_path, tmp_path / "x.db", cfg),
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        _wait_for(rec.exists, proc)
+        assert serve_mod.already_serving("127.0.0.1", port)  # written only once it serves
+        body = json.loads(rec.read_text())
+        assert body["pid"] == proc.pid and body["port"] == port and body["host"] == "127.0.0.1"
+        assert body["argv"] == flags
+        proc.send_signal(signal.SIGTERM)
+        assert proc.wait(timeout=15) == 0
+        assert not rec.exists()
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+
+def test_a_monitor_that_cannot_write_its_record_still_serves(tmp_path):
+    """The record is for stop and status; the page does not need it. One stderr line, no exit."""
+    port = _free_port()
+    cfg = write_config(tmp_path / "models.yaml", "")
+    (tmp_path / "state" / "localagents" / f"monitor-{port}.json").mkdir(parents=True)  # os.replace fails
+    err = tmp_path / "stderr"
+    with err.open("w") as f:
+        proc = subprocess.Popen([sys.executable, "-m", "localagents", "monitor", "--port", str(port), "--no-collect",
+                                 "--no-open"], cwd=_SRC, env=_env(tmp_path, tmp_path / "x.db", cfg),
+                                stdout=subprocess.DEVNULL, stderr=f)
+    try:
+        assert "could not record" in _wait_for_lines(err, 1, 30)[0]
+        assert serve_mod.already_serving("127.0.0.1", port)
+        proc.send_signal(signal.SIGTERM)
+        assert proc.wait(timeout=15) == 0
+        assert "Traceback" not in err.read_text()
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+
+
+def test_open_and_no_open_together_exit_2(tmp_path):
+    out = subprocess.run([sys.executable, "-c", _cli(["--open", "--no-open"])], capture_output=True, text=True,
+                         cwd=_SRC, env=_env(tmp_path, tmp_path / "x.db", tmp_path / "models.yaml"), timeout=60)
+    assert out.returncode == 2
+    assert "not allowed with argument" in out.stderr
+
+
+def test_settings_and_port_prefers_the_flag(tmp_path):
+    cfg = write_config(tmp_path / "models.yaml", "monitor:\n  port: 9001\n")
+    path, settings, port = serve_mod.settings_and_port(serve_mod.parse_args(["--config", str(cfg)]))
+    assert (path, settings.port, port) == (cfg, 9001, 9001)
+    assert serve_mod.settings_and_port(serve_mod.parse_args(["--config", str(cfg), "--port", "9002"]))[2] == 9002
+
+
+def test_a_models_yaml_that_is_not_yaml_is_one_sentence_and_exit_2(tmp_path, capsys):
+    cfg = tmp_path / "models.yaml"
+    cfg.write_text("endpoints: [1\n")
+    with pytest.raises(SystemExit) as e:
+        serve_mod.settings_and_port(serve_mod.parse_args(["--config", str(cfg)]))
+    assert e.value.code == 2
+    err = capsys.readouterr().err
+    assert err.startswith(f"localagents monitor: {cfg}: ") and err.count("\n") == 1
+
+
+@pytest.mark.parametrize("host, url", [("127.0.0.1", "http://127.0.0.1:9/"), ("0.0.0.0", "http://127.0.0.1:9/"),
+                                       ("::", "http://[::1]:9/"), ("::1", "http://[::1]:9/"),
+                                       ("localhost", "http://localhost:9/")])
+def test_browse_url_is_one_the_bound_address_answers(host, url):
+    """``--host ::`` binds IPv6 alone (asyncio sets IPV6_V6ONLY), so 127.0.0.1 would refuse."""
+    assert serve_mod.browse_url(host, 9) == url
+
+
+def test_already_serving_does_not_ask_a_proxy(monkeypatch):
+    """The address is this machine's own; ``http_proxy`` in the shell says nothing about it."""
+    seen = []
+
+    class _Page(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen.append(self.path)
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, *a):
+            pass
+
+    with http.server.HTTPServer(("127.0.0.1", 0), _Page) as srv:
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        for name in ("no_proxy", "NO_PROXY"):
+            monkeypatch.delenv(name, raising=False)
+        monkeypatch.setenv("http_proxy", f"http://127.0.0.1:{_free_port()}")
+        monkeypatch.setattr(serve_mod.urllib.request, "_opener", None)  # urlopen caches the first proxy set it saw
+        assert serve_mod.already_serving("127.0.0.1", srv.server_port)
+        srv.shutdown()
+    assert seen == ["/api/snapshot"]
 
 
 # --- item 5: the spec's §5a names every key the routes emit -------------------------------------

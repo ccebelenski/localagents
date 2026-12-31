@@ -102,6 +102,49 @@ page has no authentication; the docs say both in one place.
 `tools/monitor.sh` is deleted. README, `docs/monitor.md` and `tools/README.md` point at the
 subcommands instead.
 
+### A page open across a restart (added 2026-12-30, on the operator's word)
+
+An open page already reconnects after a restart (its stream retries from 1 s, doubling to 30 s),
+but it keeps running the scripts it loaded before. The operator: "a reload on reconnecting would
+be a good step to pick up any changed code".
+
+Every snapshot carries the server's `build` (package version plus the checkout's commit,
+computed once at the server's start). The page keeps the first build it saw. A later snapshot
+naming another build reloads the page before anything is drawn. The reloaded page takes the new
+build as its own, so it reloads once. A snapshot with no build neither sets the page's build nor
+counts as a change. A restart onto the same code, or a dropped connection, reloads nothing, so
+a network blip does not cost the tab its sort, filter or range.
+
+Known limits: any commit on the install's checkout changes the build, so a docs-only commit
+also causes one reload at the next restart; uncommitted edits to the page's files do not change
+it and still need a reload by hand.
+
+### Amended at the review (2026-12-30)
+
+- A pid counts as the recorded monitor only if its command line says so AND it is the very
+  process that wrote the record: the record keeps that process's start mark (`born`: on Linux
+  the kernel's start tick from `/proc`, elsewhere `ps`'s start stamp), and a later process on a
+  reused pid has another. No clock is compared (a first version compared the record's time
+  with the process's age; a stepped clock cost a live monitor its record, and an unreadable
+  age failed open). A mark that cannot be read now is not a match.
+- `restart` asks everything a start can know is wrong (config, endpoints, the database file, a
+  host that resolves, a log it can open) before it stops the running monitor, and exits 2 with
+  it still running. The check opens the database a start would open, so a database named for
+  the first time is created even when the restart then refuses.
+- With no record, `stop` and `status` ask both loopbacks whether a monitor answers on the port,
+  so one bound to the IPv6 wildcard is not called stopped.
+- Only a non-empty string is a build for the page's reload rule.
+- A monitor that answers but has no record (an older version, another state directory): `stop`
+  and `restart` exit 1 and say so; `status` says running. This replaces "no record: stopped,
+  exit 0" for that case.
+- The record also keeps the directory the monitor was started in, and a flagless `restart`
+  returns to it. Only `--port` alone counts as "no flags".
+
+Known and left: two monitors on one port at different addresses share a record; a monitor
+bound to one LAN address and missing its record cannot be found by `stop` or `status`; a
+hand-written record naming an older process whose command line carries the two words would
+still be signalled.
+
 ## Left to the builder
 
 - How the child is invoked (the same interpreter and package the parent runs).

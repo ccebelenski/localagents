@@ -28,21 +28,60 @@ Flags:
   port, the command opens the page and exits 0 instead of failing; with `--no-open`
   the "port in use" failure stands.
 
+- `--open` — open the browser. The foreground command does that anyway; `start`, below,
+  does it only when asked.
+
 It prints the URL and the database path at start and stops on Ctrl-C or SIGTERM. (To
 look at the page with no servers at all, `CONTRIBUTING.md` describes a seeded database.)
 
-To keep it running in the background from a checkout, `tools/monitor.sh` wraps it:
+## In the background
 
 ```bash
-tools/monitor.sh start            # detached with setsid; the page opens
-tools/monitor.sh status           # running (pid, last start line) or stopped
-tools/monitor.sh log              # tail -f the log
-tools/monitor.sh stop             # SIGTERM, waits up to 10 s
+localagents monitor start            # any of the flags above; returns once the page answers
+localagents monitor status           # pid, URL, start time and flags, or "stopped"
+localagents monitor restart          # as it was started
+localagents monitor stop             # SIGTERM, waits up to 10 s
 ```
 
-It writes its pid to `${XDG_STATE_HOME:-~/.local/state}/localagents/monitor.pid` and its
-output to `monitor.log` beside it, needs `localagents` on PATH, and passes any other
-arguments after `start` to `localagents monitor`.
+The monitor these run is the same command in a session of its own, so closing the terminal
+does not end it. They find it by port (`--port`, else the `monitor:` section's, else 8765),
+and they also find one that was started in the foreground.
+
+`start` opens no browser unless given `--open`. It exits 0 once the page answers, or when a
+monitor already answers on that port. If the process ends first, it prints the last line of
+its log and exits with its status. If the page has not answered after 30 s, it exits 1 and
+leaves the process running, since a large database can take that long to migrate.
+
+`stop` exits 0 when the monitor is gone or there was none, and 1 when the process outlives
+the 10 s wait; it does not kill it. `status` exits 0 when a monitor is running and 1 when it
+is stopped. Both take only `--port` and `--config`. A monitor that answers on the port but
+left no record (one started by a version before these commands, or with another
+`XDG_STATE_HOME`) shows as running in `status`, and `stop` exits 1 and leaves it alone: end
+that one where it was started.
+
+`restart` is a stop and a start, and ends there if the stop fails. With no flags, or with
+`--port` alone, it uses the flags the monitor was started with, in the directory it was
+started from. Any other flag replaces all of them. The environment is the shell's you
+restart from: a `LOCALAGENTS_CONFIG` or `LOCALAGENTS_DB` set only in the first shell has to
+be set again.
+
+A page left open across a restart reconnects by itself, within a second or two when the
+monitor comes straight back. If the restart brought other code (the build each snapshot
+carries is no longer the one the page first saw), the page reloads once, so it runs that
+code's scripts; an open job or endpoint page comes back to the same address, and a sort,
+filter or range chosen in the tab is reset. A restart onto the same code, or a dropped
+connection, reloads nothing.
+
+A bad flag, a `models.yaml` that cannot be read or a state directory that cannot be written
+exits 2 with a sentence on stderr.
+
+The files are in `${XDG_STATE_HOME:-~/.local/state}/localagents`. `monitor-<port>.log` has
+the output of every background start on that port, appended and not rotated.
+`monitor-<port>.json` is the running monitor's record of itself, removed when it exits.
+
+To read the page from another machine, bind an address that machine can reach
+(`--host 0.0.0.0` for all of them). The page has no authentication, so do that only on a
+network you trust.
 
 ## Settings
 
