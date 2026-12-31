@@ -10,13 +10,16 @@ every display state at once:
 - ``dgx1-a`` (vllm, host ``dgx1``) — down since 20 min ago (a refused connection: the box
   answers, nothing listens);
 - ``llamacpp`` (llama.cpp, host ``local``) — dormant, last up a week ago;
+- a calibration state each: ai1's model calibrated two days ago, dgx1-a's ten days ago under an
+  older probe set (it asks for a recalibration), llamacpp's never tried;
 - one finished job with requests and tool calls (the real story-1.9 export, re-timed to have
   ended 10 min ago) and one running job (the same export truncated to its first 40 requests
   and 50 tool calls, started 5 min ago).
 
-``seed`` is a pure function of ``now`` and the fixture bytes: no network, no wall clock. It
-refuses a database that already holds a ``jobs`` or ``probes`` row unless ``force=True`` —
-which deletes every row of every table and seeds fresh, never appending to a live database.
+``seed`` is a pure function of ``now``, the fixture bytes and the installed probe set's version:
+no network, no wall clock. It refuses a database that already holds a ``jobs`` or ``probes`` row
+unless ``force=True`` — which deletes every row of every table and seeds fresh, never appending
+to a live database.
 """
 
 from __future__ import annotations
@@ -33,6 +36,7 @@ from pathlib import Path
 
 from .. import db
 from ..hub import live
+from ..probeset import load_set
 from ..registry import classify_connect_failure, parse_metrics, parse_strata_extra, parse_strata_metrics
 from . import rates, read, rows
 from .collect import _event
@@ -59,6 +63,10 @@ BUSY_TAIL_S = 5 * 60.0  # ai1's slot is busy for the last five minutes (the runn
 AI1_CONTEXT = 131072
 LCPP_CONTEXT = 262144
 LATENCY_MS = 12
+CALIBRATED_AGO_S = 2 * 24 * 3600.0  # ai1's core run finished two days ago
+STALE_CALIBRATED_AGO_S = 10 * 24 * 3600.0  # dgx1-a's ten days ago, under STALE_SET
+STALE_SET = "0"  # older than any probe set's version
+CALIBRATION_RUN_S = 40 * 60.0
 
 
 class SeedRefused(RuntimeError):
@@ -324,7 +332,9 @@ def seed(conn: sqlite3.Connection, now: float, fixtures_dir: Path | str, force: 
             # every table the schema has (3.11a: host_probes, v5, was missing — a reseed kept
             # the previous world's node-fallback answers; transcripts went by cascade)
             for table in ("probe_hardware", "probe_counters", "probes", "endpoint_events",
-                          "host_probes", "endpoint_load", "requests", "tool_calls", "transcripts",
+                          "host_probes", "calibration_results", "calibration_runs",
+                          "scorecard_cells", "scorecard_passes", "scorecard_rows",
+                          "endpoint_load", "requests", "tool_calls", "transcripts",
                           "jobs", "mcp_servers", "paths", "models", "endpoints"):
                 conn.execute(f"DELETE FROM {table}")
         _write(conn, now, world)
@@ -474,6 +484,22 @@ def _write(conn: sqlite3.Connection, now: float, world: _World) -> None:
         )
     _event(conn, lcpp_down_event_t, lcpp, "down", refused_lcpp)
 
+    # --- calibration: one endpoint calibrated, one stale, llamacpp untried -------
+    for name, eid, mid, set_version, ago in (
+            ("ai1", ai1, model, load_set().version, CALIBRATED_AGO_S),
+            ("dgx1-a", dgx, dgx_model_id, STALE_SET, STALE_CALIBRATED_AGO_S)):
+        finished = now - ago
+        served = conn.execute("SELECT served_id FROM models WHERE id = ?", (mid,)).fetchone()[0]
+        row_id = conn.execute(
+            "INSERT INTO scorecard_rows (endpoint_name, served_id, endpoint_id, model_id, created,"
+            " set_version) VALUES (?, ?, ?, ?, ?, ?)",
+            (name, served, eid, mid, finished - CALIBRATION_RUN_S, set_version)).lastrowid
+        conn.execute(
+            "INSERT INTO calibration_runs (id, row_id, tier, set_version, plan, estimate_s, actual_s,"
+            " started, finished, status) VALUES (?, ?, 'core', ?, '{}', ?, ?, ?, ?, 'complete')",
+            (db.new_uuid(), row_id, set_version, CALIBRATION_RUN_S, CALIBRATION_RUN_S,
+             finished - CALIBRATION_RUN_S, finished))
+
     # --- endpoint load: ai1 is busy with the running job -------------------------
     conn.execute("INSERT INTO endpoint_load (endpoint_id, updated, load) VALUES (?, ?, ?)",
                  (ai1, now, "1/1 slots"))
@@ -481,5 +507,6 @@ def _write(conn: sqlite3.Connection, now: float, world: _World) -> None:
 
 def _counts(conn: sqlite3.Connection) -> dict[str, int]:
     tables = ("probes", "probe_counters", "probe_hardware", "endpoint_events", "endpoint_load",
-              "endpoints", "models", "mcp_servers", "jobs", "requests", "tool_calls", "paths")
+              "endpoints", "models", "mcp_servers", "jobs", "requests", "tool_calls", "paths",
+              "scorecard_rows", "calibration_runs")
     return {t: conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in tables}

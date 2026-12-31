@@ -222,6 +222,7 @@ VARIABLE_KEY_READS = {
 # router 8: the router design's §10 calibration flag rides the snapshot's running_job entry
 # and the job detail body. The monitor spec §5a predates it and this lane may not edit docs/,
 # so the field is allowed by name here; the §5a text catches up in its own doc pass.
+# The endpoint entry's ``calibration`` (2026-12-30, the state dot's ring) is the same case.
 ROUTER_JOB_FIELDS = {"calibration"}
 
 
@@ -585,7 +586,8 @@ def test_endpoint_js_reads_only_section_5a_field_names():
             "count", "cache_creation_tokens", "errors",
             "kind", "detail", "dropped_job_id", "last_seen", "base_url",
             "host", "last_model", "last_context"} <= fields
-    missing = sorted(f for f in fields if not re.search(r"(?<![A-Za-z_])" + re.escape(f) + r"(?![A-Za-z_])", spec))
+    missing = sorted(f for f in fields if f not in ROUTER_JOB_FIELDS
+                     and not re.search(r"(?<![A-Za-z_])" + re.escape(f) + r"(?![A-Za-z_])", spec))
     assert missing == []
 
 

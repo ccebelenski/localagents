@@ -15,7 +15,7 @@ from collections import deque
 from typing import Any
 
 from .. import db, derive, status
-from ..hub import live, status_view
+from ..hub import calibration_state, fleet, live, status_view
 from ..registry import Endpoint, backend_kind
 from . import jobs as monitor_jobs
 from . import rates, state
@@ -347,9 +347,11 @@ def _recent_jobs(conn: sqlite3.Connection, now: float,
 
 
 def _endpoint(conn: sqlite3.Connection, ep: Endpoint, eid: int | None, now: float, window_s: float,
-              running: list[tuple[int | None, dict[str, Any]]]) -> tuple[dict[str, Any], dict[str, Any] | None]:
+              running: list[tuple[int | None, dict[str, Any]]],
+              calibrations: dict[tuple[str, str], dict]) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """One endpoint's overview entry, and its last probe's ``{"up", "host"}`` for the node state
-    (None when it has no probe)."""
+    (None when it has no probe). ``calibrations`` is ``calibration_state.states``' answer, read
+    once for the whole snapshot."""
     last2 = (conn.execute(_PROBE_SELECT + " WHERE p.endpoint_id = ? ORDER BY p.t DESC, p.id DESC LIMIT 2",
                           (eid,)).fetchall() if eid is not None else [])
     last = last2[0] if last2 else None
@@ -406,6 +408,11 @@ def _endpoint(conn: sqlite3.Connection, ep: Endpoint, eid: int | None, now: floa
         "jobs_running": sum(1 for job_eid, job in running
                             if eid is not None and job_eid == eid and not job.get("calibration")),
     }
+    # the calibration of the model the card shows, or of the one a down or dormant endpoint last
+    # served (a calibration stands while the box is off); null with no model to speak of (a router
+    # entry never has one)
+    shown = entry["model"] or entry["last_model"]
+    entry["calibration"] = calibration_state.of(calibrations, ep.name, shown) if shown else None
     node_input = {"up": up, "host": last["host"]} if last is not None else None
     return entry, node_input
 
@@ -436,6 +443,7 @@ def overview(conn: sqlite3.Connection, reg: Any, now: float, window_s: float,
     ran other code; null when the app was built without one. An endpoint in the database but
     not in the config is ignored (its events too)."""
     recent = _recent_jobs(conn, now)
+    calibrations = calibration_state.states(conn, fleet.installed_set_version()[0], now)
     # the cards' ``jobs_running`` stays a live count (story 3.7e's contract: the card's jobs
     # block is running rows); the log tail is only for the snapshot's ``jobs`` list (3.7g)
     live = [(eid, j) for eid, j in recent if j["status"] in LIVE_STATUSES]
@@ -450,7 +458,7 @@ def overview(conn: sqlite3.Connection, reg: Any, now: float, window_s: float,
             eid = endpoint_row_id(conn, ep)
             if eid is not None:
                 configured_ids.append(eid)
-            entry, node_input = _endpoint(conn, ep, eid, now, window_s, live)
+            entry, node_input = _endpoint(conn, ep, eid, now, window_s, live, calibrations)
             entries.append(entry)
             # router 14a (design §4): a router entry's decision server is not the host's
             # hardware, so its probe is no evidence of the node's state

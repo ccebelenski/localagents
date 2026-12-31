@@ -90,11 +90,14 @@ def test_brief_lists_served_ids_of_up_endpoints_in_config_order(monkeypatch, sto
     assert got["models"][0] == {"endpoint": "first", "model": "m0", "context": 131072,
                                 "free": 3, "queued": 0,
                                 "record": {"jobs": 1, "succeeded": 1, "median_minutes": 1,
-                                           "last_days": 0.0}}
+                                           "last_days": 0.0},
+                                "calibration": {"state": "none", "at": None}}
     assert got["models"][1] == {"endpoint": "first", "model": "m1", "context": 65536,
-                                "free": 3, "queued": 0, "record": {"jobs": 0}}
+                                "free": 3, "queued": 0, "record": {"jobs": 0},
+                                "calibration": {"state": "none", "at": None}}
     assert got["models"][2] == {"endpoint": "second", "model": "m2", "context": 262144,
-                                "free": 1, "queued": 0, "record": {"jobs": 0}}
+                                "free": 1, "queued": 0, "record": {"jobs": 0},
+                                "calibration": {"state": "none", "at": None}}
 
 
 def test_brief_free_is_clamped_at_zero_when_foreign_exceeds_capacity(monkeypatch, store):
@@ -175,9 +178,11 @@ def test_fleet_brief_derives_from_one_view_and_one_probe_round(monkeypatch, stor
     got = asyncio.run(hub.fleet_brief())
     assert calls == ["first", "second"]
     assert got == {"models": [{"endpoint": "first", "model": "m", "context": None,
-                               "free": 1, "queued": 0, "record": {"jobs": 0}},
+                               "free": 1, "queued": 0, "record": {"jobs": 0},
+                               "calibration": {"state": "none", "at": None}},
                               {"endpoint": "second", "model": "m", "context": None,
-                               "free": 1, "queued": 0, "record": {"jobs": 0}}],
+                               "free": 1, "queued": 0, "record": {"jobs": 0},
+                               "calibration": {"state": "none", "at": None}}],
                    "down": [], "valid_s": look.LOOK_VALID_S}
 
     # prove the derivation reads the view's dict and nothing else: one canned full view, one call

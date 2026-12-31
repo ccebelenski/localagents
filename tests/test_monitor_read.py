@@ -13,6 +13,7 @@ import pytest
 from localagents import db
 from localagents.jobs import state_dir
 from localagents.monitor import rates, read, rows, seed
+from localagents.probeset import load_set
 from localagents.registry import Registry
 
 from monitor_seeded import FX, NOW, endpoint_id, registry, seed_file, write_config
@@ -144,7 +145,7 @@ ENDPOINT_KEYS = {
     "name", "backend", "base_url", "host", "state", "last_seen", "last_active", "model", "context",
     "probe_state", "last_model", "last_context", "slots", "requests", "kv_cache_usage", "latency_ms",
     "since", "error", "dropped_job_id", "rates", "gen_tps_live", "hardware",
-    "jobs_running",
+    "jobs_running", "calibration",
 }
 
 
@@ -620,6 +621,71 @@ def test_a_configured_endpoint_with_no_rows_is_dormant_cold_start(world, tmp_pat
                               "spec_acceptance": None, "reason": "no probes"}
     # read-only: the overview created no endpoints row for it
     assert conn.execute("SELECT COUNT(*) FROM endpoints WHERE name = 'fresh'").fetchone()[0] == 0
+
+
+# --- the calibration state (docs/superpowers/specs/2026-12-30-calibration-indicator-design.md) ---
+
+
+def test_the_snapshot_carries_each_endpoints_calibration(world, tmp_path):
+    """For the model the entry already shows, on the snapshot's own clock; an endpoint that never
+    served a model has no state to show, which is null and not "none"."""
+    conn, _ = world
+    cfg = write_config(tmp_path / "new.yaml",
+                       "  fresh:\n    base_url: http://10.0.0.99:8080\n    backend: llama.cpp\n    host: ai1\n")
+    ov = read.overview(conn, Registry.load(cfg), NOW, WINDOW_S)
+    finished = conn.execute("SELECT r.finished FROM calibration_runs r JOIN scorecard_rows s"
+                            " ON s.id = r.row_id WHERE s.endpoint_name = 'ai1'").fetchone()[0]
+    assert isinstance(finished, float)
+    assert _ep(ov, "ai1")["calibration"] == {"state": "calibrated", "at": finished}
+    assert _ep(ov, "llamacpp")["calibration"] == {"state": "none", "at": None}
+    assert _ep(ov, "fresh")["model"] is None and _ep(ov, "fresh")["calibration"] is None
+    json.dumps(ov)
+    # another model under the same endpoint name is another pair
+    conn.execute("UPDATE scorecard_rows SET served_id = 'something-else' WHERE endpoint_name = 'ai1'")
+    assert _ep(read.overview(conn, Registry.load(cfg), NOW, WINDOW_S), "ai1")["calibration"] == {
+        "state": "none", "at": None}
+
+
+def test_a_down_endpoint_shows_its_last_models_calibration(world):
+    """Review Focus 5: the calibration stands while the box is off, and its date is there."""
+    conn, reg = world
+    dgx = _ep(read.overview(conn, reg, NOW, WINDOW_S), "dgx1-a")
+    assert dgx["state"] == "down" and dgx["model"] is None and dgx["last_model"]
+    assert dgx["calibration"]["state"] == "needs_recalibration"
+    assert 0 < dgx["calibration"]["at"] < NOW
+    # dormant the same: give the week-old endpoint's last model the calibrated row's place
+    conn.execute("UPDATE scorecard_rows SET endpoint_name = 'llamacpp', served_id = ?"
+                 " WHERE endpoint_name = 'ai1'",
+                 (_ep(read.overview(conn, reg, NOW, WINDOW_S), "llamacpp")["last_model"],))
+    lcpp = _ep(read.overview(conn, reg, NOW, WINDOW_S), "llamacpp")
+    assert lcpp["state"] == "dormant" and lcpp["calibration"]["state"] == "calibrated"
+
+
+def test_the_snapshot_reads_the_states_once(world, monkeypatch):
+    conn, reg = world
+    asked = []
+    real = read.calibration_state.states
+
+    def counted(conn, installed, now):
+        asked.append((installed, now))
+        return real(conn, installed, now)
+
+    monkeypatch.setattr(read.calibration_state, "states", counted)
+    read.overview(conn, reg, NOW, WINDOW_S)
+    assert len(reg.endpoints) == 3 and asked == [(load_set().version, NOW)]
+
+
+def test_an_empty_scorecard_costs_the_snapshot_one_statement(world):
+    """Review Focus 4: no router ever configured. Every endpoint reads none, whatever the fleet."""
+    conn, reg = world
+    for table in ("calibration_runs", "scorecard_rows"):
+        conn.execute(f"DELETE FROM {table}")
+    stmts: list[str] = []
+    conn.set_trace_callback(stmts.append)
+    ov = read.overview(conn, reg, NOW, WINDOW_S)
+    conn.set_trace_callback(None)
+    assert [e["calibration"] for h in ov["hosts"] for e in h["endpoints"]] == [{"state": "none", "at": None}] * 3
+    assert len([s for s in stmts if "scorecard" in s or "calibration_runs" in s]) == 1
 
 
 # --- endpoint history ----------------------------------------------------------------------

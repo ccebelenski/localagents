@@ -76,13 +76,16 @@ async def list_models(brief: bool = False) -> dict[str, Any]:
     30 days with `jobs`, `succeeded`, `timeout`, `failed`, `lost`, `cancelled`, `dropped`,
     `empty`, `compacted`, `median_minutes`, `last_days`, `accepted` and `rejected` (zero counts
     and a missing median are omitted, and a served id with no jobs reads `jobs`: 0).
+    Beside it, `calibration` gives each served id's `state` (`none`, `calibrated`,
+    `needs_recalibration` or `calibrating`) and `at`, when its last completed core run finished.
     A `router` entry serves only its own name: it carries `router: True` and the fleet's
     `context_range` — the smallest and largest real windows probed right now — instead of a
     window of its own, plus `calibrated_rows` (endpoint x served id with a complete core
     calibration), `notices` (per scorecard row) and `pools` (name: cap, members, used).
     `facts_error` names a database failure that left the queue facts out.
     `brief=True` returns the short form (`models`, `down`, `valid_s`, and `facts_error` when set)
-    with one entry per served id and its window, free slots, queue count and recent record.
+    with one entry per served id and its window, free slots, queue count, recent record and
+    calibration.
     Repeat this short form shortly before `run_agent`: it is the cheap look that lets it name a model.
     """
     # the listing is the hub's act (story 7.6); this front adds only its own two keys, in

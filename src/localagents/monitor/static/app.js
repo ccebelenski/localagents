@@ -528,13 +528,31 @@
     return name || id;
   }
 
+  // the one state dot: the dot says live, down or dormant, the ring around it (app.css) the
+  // calibration of the endpoint's model, and the title both. No fact, no ring: a snapshot from
+  // before the key, or an endpoint that never served a model.
+  var CAL_WORDS = { none: "not calibrated", calibrated: "calibrated",
+    needs_recalibration: "needs recalibration", calibrating: "calibrating now" };
+  function stateDot(state, calibration) {
+    var cal = calibration && Object.prototype.hasOwnProperty.call(CAL_WORDS, calibration.state)
+      ? calibration.state : null;
+    // a date only from a finite number: anything else printed "NaN-NaN-NaN" (review of the build)
+    var at = cal ? calibration.at : null;
+    var day = typeof at === "number" && isFinite(at) ? localDay(at) : "";
+    var said = state + (cal ? " · " + CAL_WORDS[cal] : "");
+    if (day && cal === "calibrated") said += " " + day;
+    if (day && cal === "needs_recalibration") said += " (calibrated " + day + ")";
+    return h("span", { class: "sdot sdot-" + state + (cal ? " cal-" + cal : ""),
+      title: said, role: "img", "aria-label": said });
+  }
+
   function liveEndpoint(snap, ep) {
     var rates = ep.rates || {};
     var act = activeInfo(ep, snap);
     return h("div", { class: "endpoint state-live", "data-endpoint": ep.name }, [
       // the state dot (3.7f): the first thing on the head; the down/dormant kinds take the
       // same span with their variant (their CSS lives here too — see the 3.7d-f block)
-      h("div", { class: "ep-head" }, [h("span", { class: "sdot sdot-live", "aria-hidden": "true" }),
+      h("div", { class: "ep-head" }, [stateDot(ep.state, ep.calibration),
         endpointLink(ep.name), h("span", { class: "tag", title: ep.backend, text: ep.backend }),
         ep.model ? h("span", { class: "ep-model", title: ep.model, text: shortModel(ep.model) }) : null,
         // 3.7-fold-3 (3.7s page half): the last-active phrase at the right of the head line;
@@ -556,7 +574,7 @@
     var seen = ep.last_seen != null ? "last seen " + fmt.ago(ep.last_seen, snap.now) : "";
     return h("div", { class: "endpoint state-down", "data-endpoint": ep.name }, [
       // the state dot (3.7c lane contract): first child of the head; lane B styles .sdot
-      h("div", { class: "ep-head" }, [h("span", { class: "sdot sdot-" + ep.state, "aria-hidden": "true" }),
+      h("div", { class: "ep-head" }, [stateDot(ep.state, ep.calibration),
         endpointLink(ep.name), h("span", { class: "tag", title: ep.backend, text: ep.backend }),
         h("span", { class: "ep-seen ep-line", title: seen || null, text: seen })]),
       ep.error && !quiet ? h("div", { class: "ep-error ep-line", title: ep.error, text: ep.error }) : null,
@@ -572,7 +590,7 @@
     // ep-head of its own; lane B styles .sdot
     return h("div", { class: "endpoint state-dormant ep-line", "data-endpoint": ep.name,
       title: ep.name + " " + ep.backend + ", " + seen },
-      [h("span", { class: "sdot sdot-" + ep.state, "aria-hidden": "true" }),
+      [stateDot(ep.state, ep.calibration),
        endpointLink(ep.name), " ", h("span", { text: ep.backend + ", " + seen })]);
   }
 
@@ -2636,6 +2654,7 @@
     pages: pages,
     h: h,
     fmt: fmt,
+    stateDot: stateDot, // the state dot and its calibration ring: the endpoint page's head draws it too
     render: render,
     connect: connect,
     codeChanged: codeChanged, // the reload-on-new-build rule (a restart onto other code)

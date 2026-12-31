@@ -146,13 +146,15 @@ subagent. Whichever client you use, `run_agent(harness="opencode")` (or
 translate.
 
 For a quick look from a terminal, `localagents list` asks every endpoint in `models.yaml`
-once and prints what is up and what it serves. `--json` prints the same facts for a script,
-and the exit status is 0 when at least one model server is up.
+once and prints what is up and what it serves. The mark after `up` says whether that model has
+been calibrated there; `◉` means it has, and [docs/using.md](docs/using.md#looking-before-a-job)
+explains the other three. `--json` prints the same facts for a script, and the exit status is 0
+when at least one model server is up.
 
 ```
 $ localagents list
 ENDPOINT  BACKEND    STATE  MODEL           CONTEXT  SLOTS     QUEUE  JOBS
-box-a     llama.cpp  up     qwen-coder-32b  131k     1/2 free  0      1 running
+box-a     llama.cpp  up ◉   qwen-coder-32b  131k     1/2 free  0      1 running
 box-b     vllm       down   (box-b reachable, port 8000 no response)
 
 1 of 2 up · config ~/.config/localagents/models.yaml

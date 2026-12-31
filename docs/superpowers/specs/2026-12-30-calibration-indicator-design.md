@@ -63,6 +63,20 @@ that owns the row's newest calibration job is live by `hub/live.py`'s rule (its 
 not a second window). A run that has not launched its first job yet is not shown as
 calibrating; the ring starts to pulse with the first probe.
 
+Amended at the build and its review (2026-12-30):
+
+- A run counts as possibly live when it is anything but `complete`, not only when it is marked
+  `running`: a resumed run keeps its `stopped` or `incomplete` mark (`calibration.open_run`),
+  and would never have shown.
+- Only a calibration job made strictly after the unfinished run's start and after every
+  finished run of the row counts: a router session outlives its runs, so an older job under a
+  server that still beats says nothing about this run.
+- Known and left: a run started through the router's `calibrate` tool that dies on an exception
+  is never closed while its session keeps beating, so the ring pulses until that session ends
+  (the fix is the runner closing its run); two tiers of one row running at once can hide the
+  earlier one's pulse when the other finishes; `●` and `◎` are ambiguous-width in Unicode, so a
+  terminal set to draw such characters wide shifts those rows by one column.
+
 with `at`: when the newest completed core run finished (null for `none`). Keyed by endpoint
 name and served id, as the scorecard's rows are. An endpoint and model with no scorecard row is
 `none`.

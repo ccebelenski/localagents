@@ -77,7 +77,10 @@ const probe = `(() => {
     tiles: q('.endpoint.state-live').map(e => Array.from(e.querySelectorAll('.fig .label')).map(l => l.textContent)),
     jobsBlocks: q('.ep-jobs').map(e => e.textContent.replace(/\\s+/g,' ').trim()),
     sparkPolylines: q('.fig svg polyline').length,
-    sdots: q('.sdot').map(e => e.className),
+    // the dot, its tooltip and the calibration ring's computed colour, and the line it sits on
+    sdots: q('.sdot').map(e => { const s = getComputedStyle(e); return { cls: e.className, title: e.title,
+      ring: s.outlineStyle === 'none' ? null : s.outlineWidth + ' ' + s.outlineStyle + ' ' + s.outlineColor,
+      lineHeight: e.parentElement.getBoundingClientRect().height }; }),
     // 3.7n height invariant: a live card's rendered height; two hand-rendered variants of the
     // same snapshot (shortest/longest values) must report the same height here
     cardHeights: q('.endpoint.state-live').map(e => ({ endpoint: e.dataset.endpoint, h: e.getBoundingClientRect().height })),
@@ -143,6 +146,8 @@ const probe = `(() => {
     // and keep.js's node-identity record across pushes and one in-place render
     floor: (typeof window !== "undefined" && window.__floor) || null,
     keep: (typeof window !== "undefined" && window.__keep) || null,
+    // the calibration ring's record and gates (ring.js)
+    ring: (typeof window !== "undefined" && window.__ring) || null,
   });
 })()`;
 let r = await send("Runtime.evaluate", { expression: probe, returnByValue: true });
@@ -164,7 +169,7 @@ if (hashAfter) {
   // 3.7-fold-5: the two-line job row's fields and the hand-measured heights ride along too
   // (the first probe long predates the js: script that captures them)
   console.log("AFTER_JSON " + JSON.stringify({ jobRows: o.jobRows, jobHeaders: o.jobHeaders, pills: o.pills, errorLinks: o.errorLinks, jobsEmpty: o.jobsEmpty, jobsNote: o.jobsNote, tlTitle: o.tlTitle, tlAxis: o.tlAxis, tlRows: o.tlRows.map(r => ({ label: r.label, bands: r.bands, jobs: r.jobs.length })), tlHeight: o.tlHeight, epJobLines: o.epJobLines, cardHeights: o.cardHeights, tileLabels: o.tileLabels, t5: o.t5,
-    cardOverflow: o.cardOverflow, hostsWidth: o.hostsWidth, gridCols: o.gridCols, columns: o.columns, hostBoxes: o.hostBoxes, u: o.u, d1: o.d1, d3: o.d3, floor: o.floor, keep: o.keep }));
+    cardOverflow: o.cardOverflow, hostsWidth: o.hostsWidth, gridCols: o.gridCols, columns: o.columns, hostBoxes: o.hostBoxes, u: o.u, d1: o.d1, d3: o.d3, floor: o.floor, keep: o.keep, ring: o.ring }));
   console.log("AFTER " + hashAfter + ": detail=" + JSON.stringify(o.detail) + " overviewHidden=" + o.overviewHidden + " range=" + o.rangeButtons + " canvases=" + o.canvases + " strips=" + o.strips + " sparklines=" + o.sparklines + " banner=" + o.banner
     + " reqHeaders=" + JSON.stringify(o.reqHeaders) + " reqRows=" + JSON.stringify(o.reqRows)
     + " reqPills=" + JSON.stringify(o.reqPills) + " reqRowClasses=" + JSON.stringify(o.reqRowClasses));

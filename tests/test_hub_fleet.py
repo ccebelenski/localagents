@@ -13,6 +13,7 @@ import json
 import os
 import sqlite3
 import threading
+import types
 from pathlib import Path
 
 import httpx
@@ -20,9 +21,10 @@ import pytest
 import yaml
 
 from localagents import jobs, registry, server
-from localagents.hub import core
+from localagents.hub import calibration, calibration_state, core, fleet
 from localagents.registry import Registry, local_path
 from localagents.hub import boot
+from test_hub_calibration import LABELS, _open, _row
 
 KEY = "sk-fleet-secret-1"
 
@@ -90,6 +92,86 @@ def test_a_failing_store_read_is_named_and_the_listing_stands(monkeypatch):
     monkeypatch.setattr(boot, "store", BrokenStore())
     out = asyncio.run(server.list_models())
     assert list(out)[-1] == "facts_error" and out["guidance"] == server.GUIDANCE
+
+
+def _calibrate(store, name, served):
+    """A completed core run of the pair, through the calibration acts' own bodies; its finish."""
+    row = _row(store.conn, name=name, served=served)
+    run_id = _open(core.Hub(lambda: store), row, endpoint_name=name, served_id=served)["run_id"]
+    calibration.close_run(store, run_id, {"status": "complete", "set_version": "2026.11", "labels": LABELS})
+    return store.conn.execute("SELECT finished FROM calibration_runs WHERE id = ?", (run_id,)).fetchone()[0]
+
+
+def test_fleet_view_carries_each_served_models_calibration(monkeypatch, fleet_store):
+    """Per real endpoint that is up, served id: {state, at}; two models on one endpoint each keep
+    their own; a down endpoint and a router entry have none."""
+    _config("endpoints:\n  ai1:\n    base_url: http://ai1:8080\n  ai2:\n    base_url: http://ai2:8080\n"
+            "  auto:\n    backend: router\n    decision_url: http://d3:8766\n")
+    at = _calibrate(fleet_store, "ai1", "m1")
+    _calibrate(fleet_store, "ai2", "m3")
+
+    async def probe(self, ep):
+        if ep.name == "ai2":
+            return {"up": False, "models": [], "error": "gone"}
+        return {"up": True, "models": ["auto"] if ep.is_router else ["m1", "m2"]}
+
+    monkeypatch.setattr(Registry, "probe", probe)
+    monkeypatch.setattr(fleet, "load_set", lambda: types.SimpleNamespace(version="2026.11"))
+    endpoints = asyncio.run(core.Hub(lambda: fleet_store, lambda: Registry.load()).fleet_view())["endpoints"]
+    assert endpoints["ai1"]["calibration"] == {"m1": {"state": "calibrated", "at": at},
+                                               "m2": {"state": "none", "at": None}}
+    assert "calibration" not in endpoints["ai2"] and "calibration" not in endpoints["auto"]
+    assert endpoints["auto"]["calibrated_rows"][0] == {"endpoint": "ai1", "served_id": "m1"}
+
+
+def test_the_installed_set_reaches_the_state_and_an_unreadable_one_says_nothing(monkeypatch, fleet_store):
+    _config("endpoints:\n  ai1:\n    base_url: http://ai1:8080\n"
+            "  auto:\n    backend: router\n    decision_url: http://d3:8766\n")
+    _calibrate(fleet_store, "ai1", "m1")
+    _fake_probe(monkeypatch, {"ai1": ["m1"], "auto": ["auto"]})
+    hub = core.Hub(lambda: fleet_store, lambda: Registry.load())
+    monkeypatch.setattr(fleet, "load_set", lambda: types.SimpleNamespace(version="2027.1"))
+    endpoints = asyncio.run(hub.fleet_view())["endpoints"]
+    assert endpoints["ai1"]["calibration"]["m1"]["state"] == "needs_recalibration"
+    assert endpoints["auto"]["notices"] == [
+        {"endpoint": "ai1", "served_id": "m1", "notices": ["needs recalibration"]}]
+
+    def broken():
+        raise ValueError("bad manifest")
+
+    monkeypatch.setattr(fleet, "load_set", broken)
+    view = asyncio.run(hub.fleet_view())
+    assert view["endpoints"]["ai1"]["calibration"]["m1"]["state"] == "calibrated"
+    assert view["endpoints"]["auto"]["probe_set_error"] == "ValueError: bad manifest"
+    assert "facts_error" not in view
+
+
+def test_a_failing_store_leaves_calibration_out_and_names_it(monkeypatch, fleet_store):
+    """The state's own read failing takes the guard's one exit: the key is absent, not "none",
+    and so are the facts read before it."""
+    _config("endpoints:\n  ai1:\n    base_url: http://ai1:8080\n")
+    _fake_probe(monkeypatch, {"ai1": ["m1"]})
+
+    def locked(conn, installed, now):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(calibration_state, "states", locked)
+    view = asyncio.run(core.Hub(lambda: fleet_store, lambda: Registry.load()).fleet_view())
+    assert view["facts_error"] == "OperationalError: database is locked"
+    ai1 = view["endpoints"]["ai1"]
+    assert ai1["up"] is True and not {"calibration", "record", "sessions"} & set(ai1)
+    assert "calibration" not in fleet.brief(view)["models"][0]
+
+
+def test_brief_passes_calibration_through(monkeypatch, fleet_store):
+    _config("endpoints:\n  ai1:\n    base_url: http://ai1:8080\n")
+    at = _calibrate(fleet_store, "ai1", "m1")
+    _fake_probe(monkeypatch, {"ai1": ["m1", "m2"]})
+    monkeypatch.setattr(fleet, "load_set", lambda: types.SimpleNamespace(version="2026.11"))
+    monkeypatch.setattr(boot, "store", fleet_store)
+    models = asyncio.run(server.list_models(brief=True))["models"]
+    assert [(m["model"], m["calibration"]) for m in models] == [
+        ("m1", {"state": "calibrated", "at": at}), ("m2", {"state": "none", "at": None})]
 
 
 # ---------------------------------------------------------------- update_local: the lock

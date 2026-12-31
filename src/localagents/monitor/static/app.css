@@ -11,6 +11,7 @@
   --muted: #898781;
   --grid: #2c2c2a;
   --accent: #3987e5;
+  --untried: #6f86a6; /* the slate of a model with no calibration: neither --muted nor --accent */
   --good: #0ca30c;
   --warning: #fab219;
   --critical: #d03b3b;
@@ -293,6 +294,19 @@ h3 { font-size: 14.5px; font-weight: 600; color: var(--ink-2); margin: 0 0 6px; 
 .sdot-live { background: var(--good); }
 .sdot-down { background: var(--critical); }
 .sdot-dormant { background: var(--muted); }
+/* the calibration ring (app.js stateDot): 2 px at a 1 px gap, 14 px across in all. An outline
+   takes no part in layout, so no row grows; the side margins keep it off the name and inside the
+   heads that clip (overflow: hidden). A dot without a cal- class is the bare 8 px one. */
+.sdot[class*=" cal-"] { margin-left: 3px; margin-right: 9px; }
+.sdot.cal-none { outline: 2px solid var(--untried); outline-offset: 1px; }
+.sdot.cal-calibrated { outline: 2px solid var(--good); outline-offset: 1px; }
+.sdot.cal-needs_recalibration { outline: 2px solid var(--warning); outline-offset: 1px; }
+.sdot.cal-calibrating { outline: 2px solid var(--warning); outline-offset: 1px;
+  animation: cal-pulse 2.5s ease-in-out infinite; }
+@keyframes cal-pulse { 50% { outline-color: rgba(250, 178, 25, 0.2); } }
+@media (prefers-reduced-motion: reduce) {
+  .sdot.cal-calibrating { animation: none; outline-style: dashed; }
+}
 /* the KV meter's line: the jobs table's bar with the percent beside it */
 .kv { display: inline-flex; align-items: center; white-space: nowrap; }
 /* the decode tile's sparkline fills the tile (viewBox stretches; the stroke does not) */

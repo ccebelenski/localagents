@@ -91,7 +91,7 @@ def test_the_endpoint_entry_keys_are_named_without_dropped_job(world):
         "name", "backend", "base_url", "host", "state", "last_seen", "last_active", "model",
         "context", "probe_state", "last_model", "last_context", "slots", "requests",
         "kv_cache_usage", "latency_ms", "since", "error", "dropped_job_id", "rates",
-        "gen_tps_live", "hardware", "jobs_running",
+        "gen_tps_live", "hardware", "jobs_running", "calibration",
     }
 
 

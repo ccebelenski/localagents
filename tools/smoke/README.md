@@ -76,6 +76,12 @@ node tools/smoke/cdp.mjs 9231 http://127.0.0.1:8771/ 1400 900 t/range.png "js:$(
 # from the monitor's" note must appear — and the real snapshot again, which must clear it. Read
 # d1 in AFTER_JSON: d1.ok is true when all three reads match.
 node tools/smoke/cdp.mjs 9231 http://127.0.0.1:8771/ 1400 900 t/stamp.png "js:$(cat tools/smoke/stamp.js)"
+# the calibration ring: ring.js reads every seeded dot (class, title, ring colour, the 8 px dot, the
+# heights of its line and card with the cal-* rules on and off), hand-renders the four states on the
+# live endpoint and a snapshot without the fact, then reads the endpoint page's head. Read
+# `ring.gates` in AFTER_JSON: all true. With the browser started under
+# --force-prefers-reduced-motion the calibrating ring reads `dashed` and its animation `none`.
+node tools/smoke/cdp.mjs 9231 http://127.0.0.1:8771/ 1400 900 t/ring.png "js:$(cat tools/smoke/ring.js)"
 ```
 
 The seeded world needs a `models.yaml` naming the seed's three endpoints (tests/monitor_seeded.py

@@ -21,9 +21,11 @@ from pathlib import Path
 import pytest
 
 from localagents import db, derive, status
+from localagents.hub import calibration_state
 from localagents.monitor import collect, rates, retention, seed, state
 from localagents.monitor import jobs as monitor_jobs
 from localagents.monitor import rows as rows_mod
+from localagents.probeset import load_set
 
 FX = Path(__file__).resolve().parent / "fixtures" / "monitor"
 _SRC = Path(__file__).resolve().parent.parent / "src"
@@ -57,6 +59,8 @@ EXPECTED_COUNTS = {
     "requests": 152,
     "tool_calls": 192,
     "paths": 3,
+    "scorecard_rows": 2,  # ai1 calibrated, dgx1-a stale; llamacpp was never tried
+    "calibration_runs": 2,
 }
 
 
@@ -81,6 +85,26 @@ def test_up_probes_carry_their_served_model_like_the_collector_does(tmp_path):
         assert conn.execute(
             "SELECT COUNT(*) FROM probes p JOIN models m ON m.id = p.model_id"
             " JOIN endpoints e ON e.id = p.endpoint_id WHERE e.name = ? AND p.up = 0", (ep,)).fetchone()[0] == 0
+
+
+def test_the_seed_shows_three_calibration_states(seeded_states):
+    """One endpoint each, for the model its card shows: the page's three steady rings. The stale
+    one is stale by the probe set's own version, so a new set leaves the seed as it is."""
+    states, served = seeded_states
+    assert {ep: calibration_state.of(states, ep, served[ep])["state"] for ep in served} == {
+        "ai1": "calibrated", "dgx1-a": "needs_recalibration", "llamacpp": "none"}
+    assert len(states) == 2  # the untried endpoint has no row at all, as a real one has none
+    assert all(0 < s["at"] < NOW for s in states.values())
+
+
+@pytest.fixture
+def seeded_states(tmp_path):
+    conn, _ = _seed(tmp_path)
+    served = {r["name"]: r["served_id"] for r in conn.execute(
+        "SELECT DISTINCT e.name, m.served_id FROM probes p JOIN models m ON m.id = p.model_id"
+        " JOIN endpoints e ON e.id = p.endpoint_id WHERE p.up = 1")}
+    yield calibration_state.states(conn, load_set().version, NOW), served
+    conn.close()
 
 
 def test_second_seed_refuses_without_force(tmp_path):

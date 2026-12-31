@@ -110,6 +110,16 @@ endpoints never seen at all aren't drawn, just counted under the cards. Cards ar
 500 px wide and share the window's width, so the number across follows the window; a line
 too long for its card ends in "…", and hovering it shows the whole text.
 
+The dot before an endpoint's name is green while it is live, red while it is down and grey once
+it is dormant. The ring around the dot is the calibration of the model the endpoint serves. A
+grey-blue ring means nobody has calibrated that model there, and a green one means the core
+calibration is complete. Yellow asks for a new calibration, and the yellow ring pulses while one
+is running (it is dashed instead if your system asks for reduced motion). A down or dormant
+endpoint keeps the ring of the model it served last, because a calibration outlives a restart.
+Hovering the dot says both in words, with the date of the calibration. The same dot heads the
+endpoint's own page. An endpoint that serves several models shows the first one's ring;
+`localagents list` has a mark for each.
+
 Under the cards is the **Recent jobs** table: running and queued jobs, then the last ten
 finished. Each row has a status pill — one of them is `lost`, for a job whose MCP server
 stopped beating — and the numbers from the status line: where it ran, how long, turns,

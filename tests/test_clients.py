@@ -104,6 +104,14 @@ CHANGED_SINCE: list[tuple[str, str, str]] = [
      "  4. Review the work (`diff_files`: a worktree job's changes, null without one; `files_touched`\n"
      "     misses shell writes): local models are less reliable than Claude; treat output as a draft.\n"
      "     After reviewing a job, record `verdict(job_id, accepted)`.\n"),
+    # the calibration indicator: list_models names the state each served model stands in
+    ("calibration", "    and a missing median are omitted, and a served id with no jobs reads `jobs`: 0).\n",
+     "    and a missing median are omitted, and a served id with no jobs reads `jobs`: 0).\n"
+     "    Beside it, `calibration` gives each served id's `state` (`none`, `calibrated`,\n"
+     "    `needs_recalibration` or `calibrating`) and `at`, when its last completed core run finished.\n"),
+    ("calibration", "    with one entry per served id and its window, free slots, queue count and recent record.\n",
+     "    with one entry per served id and its window, free slots, queue count, recent record and\n"
+     "    calibration.\n"),
 ]
 # tools added since the snapshot, with the story that added each: their text is their own
 ADDED_SINCE = {"set_sampling": "sampling", "verdict": "R3"}

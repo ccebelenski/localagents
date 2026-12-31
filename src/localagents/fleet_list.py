@@ -22,6 +22,9 @@ from .registry import DEFAULT_CONFIG_LOCATIONS, Registry, config_path
 
 HEADER = ["ENDPOINT", "BACKEND", "STATE", "MODEL", "CONTEXT", "SLOTS", "QUEUE", "JOBS"]
 
+# The model's calibration state (hub.calibration_state.STATES), printed after the state word.
+GLYPHS = {"none": "●", "calibrated": "◉", "needs_recalibration": "◎", "calibrating": "◌"}
+
 
 class _Reader:
     """What ``fleet_view`` reads of a store: its connection, opened inside the view's own guard so
@@ -68,6 +71,13 @@ def _jobs(sessions: dict | None) -> str:
                      if s.get(key)) or "-"
 
 
+def _up(entry: dict, model: str) -> str:
+    """The STATE cell of a served model: the word, and its glyph when the view has the fact."""
+    known = (entry.get("calibration") or {}).get(model)
+    glyph = GLYPHS.get(known.get("state")) if isinstance(known, dict) else None  # anything else is no fact
+    return f"up {glyph}" if glyph else "up"
+
+
 def _rows(name: str, entry: dict, up: bool) -> list[list[str]]:
     head = [name, entry["backend"], "up" if up else "down"]
     if not up:
@@ -83,7 +93,7 @@ def _rows(name: str, entry: dict, up: bool) -> list[list[str]]:
     load = ["-" if free is None else f"{free}/{sessions['capacity']} free",
             "-" if queued is None else str(queued), _jobs(sessions)]
     context = entry.get("context") or {}
-    return [[*head, m, _window(context.get(m)), *load] for m in models]
+    return [[*head[:2], _up(entry, m), m, _window(context.get(m)), *load] for m in models]
 
 
 def render(view: dict[str, Any]) -> str:
@@ -116,8 +126,10 @@ def main(argv: list[str]) -> None:
     ap = argparse.ArgumentParser(
         prog="localagents list",
         description="which endpoints are up and what they serve: probes each one once and prints a "
-                    "table; exits 0 when at least one model server is up, 1 when none is, 2 when "
-                    "the config cannot be read or --config names no file")
+                    "table; the mark after `up` is the model's calibration: ● none, ◉ calibrated, "
+                    "◎ needs recalibration, ◌ calibrating now; exits 0 when at least one model "
+                    "server is up, 1 when none is, 2 when the config cannot be read or --config "
+                    "names no file")
     ap.add_argument("--config", help="path to models.yaml (default: LOCALAGENTS_CONFIG, ./models.yaml, "
                                      "~/.config/localagents/models.yaml)")
     ap.add_argument("--json", action="store_true",

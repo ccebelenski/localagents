@@ -17,7 +17,7 @@ import httpx
 
 from .. import db
 from .. import sampling as sampler
-from . import look, record
+from . import calibration_state, look, record
 from ..jobs import JobStore
 from ..probeset import load_set  # shared (7.10e build 3): safe at top, probeset imports nothing of the package
 from ..registry import ModelUnavailable, Registry, local_path, update_local
@@ -72,18 +72,25 @@ async def _exposed_endpoints(reg: Registry, conn: sqlite3.Connection, probes: di
     return per, pools
 
 
-def _exposed_router(conn: sqlite3.Connection, pools: dict[str, dict]) -> dict[str, Any]:
+def installed_set_version() -> tuple[str | None, str | None]:
+    """The installed probe set's version and None, or None and the sentence saying why it could
+    not be read. The manifest is operator input: named, never raised."""
+    try:
+        return load_set().version, None
+    except Exception as e:  # noqa: BLE001
+        return None, f"{type(e).__name__}: {e}"
+
+
+def _exposed_router(conn: sqlite3.Connection, pools: dict[str, dict], installed: str | None,
+                    set_error: str | None) -> dict[str, Any]:
     """Router 14a (design §4, §8 "Notices, not triggers"): the router entry's scorecard facts.
     ``calibrated_rows`` are the live rows with a complete core run; ``notices`` the rows whose
     notices are not empty, each with them; ``pools`` every declared pool. A probe set that
     cannot be read is named as ``probe_set_error``: the set-upgrade notice needs its version,
     so the listing says it could not look rather than reading as no notice."""
     out: dict[str, Any] = {}
-    try:
-        installed = load_set().version
-    except Exception as e:  # noqa: BLE001  the manifest is operator input: named, never raised
-        installed = None
-        out["probe_set_error"] = f"{type(e).__name__}: {e}"
+    if set_error is not None:
+        out["probe_set_error"] = set_error
     live = scorecard.rows(conn)
     out["calibrated_rows"] = [{"endpoint": r.endpoint_name, "served_id": r.served_id}
                               for r in live if scorecard.core_complete(conn, r.id)]
@@ -101,9 +108,10 @@ async def fleet_view(store: JobStore, reg: Registry) -> dict[str, Any]:
     """The whole of ``list_models`` of before this moved, minus the two keys that are the
     front's own (its ``server_cwd``, its ``guidance`` — see ``server.list_models``): probes,
     the fleet's window span, the queue's and scorecard's facts over the store, per endpoint the
-    config entry spread with its probe and (for a real one) the sampler defaults and the
-    exposed facts, for a router entry the scorecard facts. A database failure leaves the facts
-    out and says so as ``facts_error``; the live listing stands (router 14a). Returns
+    config entry spread with its probe and (for a real one) the sampler defaults, the
+    exposed facts and each served model's calibration state, for a router entry the scorecard
+    facts. A database failure leaves the facts out and says so as ``facts_error``; the live
+    listing stands (router 14a). Returns
     ``{"config", "default_model", "endpoints"}`` plus ``facts_error`` when set."""
     probes = await reg.probe_all()
     # the fleet's window span over the real endpoints' probed windows; [] when none answered
@@ -120,12 +128,15 @@ async def fleet_view(store: JobStore, reg: Registry) -> dict[str, Any]:
     exposed: dict[str, dict] = {}
     router_facts: dict[str, Any] = {}
     recent: dict[tuple[str, str], dict] = {}
+    calibrations: dict[tuple[str, str], dict] = {}
     now = time.time()
     try:
         conn = store.conn
         exposed, pools = await _exposed_endpoints(reg, conn, probes, now)
-        router_facts = _exposed_router(conn, pools)
+        installed, set_error = installed_set_version()
+        router_facts = _exposed_router(conn, pools, installed, set_error)
         recent = record.records(conn, now)
+        calibrations = calibration_state.states(conn, installed, now)
     except (sqlite3.Error, db.SchemaError, OSError) as e:  # OSError: its directory cannot be made
         exposed, router_facts, recent = {}, {}, {}
         facts_error = f"{type(e).__name__}: {e}"
@@ -146,6 +157,8 @@ async def fleet_view(store: JobStore, reg: Registry) -> dict[str, Any]:
             if facts_error is None and probes[n].get("up"):
                 d["record"] = {m: recent.get((n, m), {"jobs": 0})
                                for m in probes[n].get("models") or []}
+                d["calibration"] = {m: calibration_state.of(calibrations, n, m)
+                                    for m in probes[n].get("models") or []}
         endpoints[n] = d
     out: dict[str, Any] = {"config": str(reg.path), "default_model": reg.defaults.model,
                            "endpoints": endpoints}
@@ -168,9 +181,9 @@ def free_and_queued(entry: dict) -> tuple[int | None, int | None]:
 def brief(view: dict) -> dict[str, Any]:
     """The short listing, derived from a full ``fleet_view`` dict and read nowhere else: one
     entry per served id of each real endpoint that is up, in config order, with its context
-    window, free slots, queue count and recent record (when the view carries one); plus the down
-    endpoints' names and ``facts_error`` when the view has it. A router entry appears in neither
-    list."""
+    window, free slots, queue count, recent record and calibration state (when the view carries
+    them); plus the down endpoints' names and ``facts_error`` when the view has it. A router
+    entry appears in neither list."""
     up, down = look.real_and_down(view)
     models: list[dict[str, Any]] = []
     for name, entry in up:
@@ -182,6 +195,8 @@ def brief(view: dict) -> dict[str, Any]:
                     "free": free, "queued": queued}
             if rec is not None and served in rec:
                 item["record"] = rec[served]
+            if served in (entry.get("calibration") or {}):
+                item["calibration"] = entry["calibration"][served]
             models.append(item)
     out: dict[str, Any] = {"models": models, "down": down}
     if "facts_error" in view:

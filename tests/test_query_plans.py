@@ -323,3 +323,17 @@ def test_last_named_backend_walks_the_endpoint_rows_and_probes_endpoint_t(conn):
                  "SEARCH p USING COVERING INDEX probes_endpoint_t (endpoint_id=?)")]
     assert len(walks) == 3, plan
     assert not any(d.startswith("SCAN") for d in plan), plan
+
+
+@pytest.mark.parametrize("analyze", [False, True], ids=["fresh", "analyzed"])
+def test_calibration_state_walks_the_jobs_since_the_run_newest_first(conn, analyze):
+    """calibration_state's newest calibration job of a row: a range of ``jobs_created_at`` from
+    the newest back to the run's start, with no sort and no scan. The monitor asks it
+    once per snapshot for each row with a run marked running, and a crashed run keeps that mark."""
+    from localagents.hub import calibration_state
+
+    if analyze:
+        conn.execute("ANALYZE")
+    plan = _plan(conn, calibration_state._NEWEST_JOB_SERVER_SQL, (150.0, "ep", "served"))
+    assert "SEARCH j USING INDEX jobs_created_at (created_at>?)" in plan, plan
+    assert not any(d.startswith("SCAN") or "TEMP B-TREE" in d for d in plan), plan

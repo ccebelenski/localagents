@@ -126,18 +126,27 @@ its scoring service answers, the verdict also becomes evidence for the router's 
 endpoint within the last 15 minutes. Otherwise it answers `look_first` and starts nothing. This
 is there for the coordinating model, which tends to send every job to the model it used last.
 `list_models(brief=true)` is a short listing meant for repeating that look. It has one entry per
-served model with its context window, free slots, queue length and record. A job routed through
-a router entry is not held to this, and neither is a resume that continues on the endpoint and
-model its session ran on. Set `defaults.require_look: false` to turn the check off.
+served model with its context window, free slots, queue length, record and calibration. A job
+routed through a router entry is not held to this, and neither is a resume that continues on the
+endpoint and model its session ran on. Set `defaults.require_look: false` to turn the check off.
+
+`calibration` in both forms of the listing says where a served model stands on that endpoint.
+Its `state` is `calibrated` once the core probe set has been completed there and `none` before
+that. It turns to `needs_recalibration` when a newer probe set has been installed or the model's
+jobs disagree with its probes, and it reads `calibrating` while a run is working. `at` is the
+time the last complete core run finished. Jobs you start on a named model run the same either
+way; the router needs the calibration ([router.md](router.md#calibration)).
 
 `localagents list` prints the same listing in a terminal, without an MCP client or the monitor.
-It is for you to read, and does not count as the look `run_agent` asks for. SLOTS, QUEUE and
+It is for you to read, and does not count as the look `run_agent` asks for. The mark after `up`
+is the model's calibration: `●` for none, `◉` for calibrated, `◎` when it needs recalibration and
+`◌` while a run is working. A router's row and a down endpoint's have no mark. SLOTS, QUEUE and
 JOBS belong to the endpoint, so they repeat on each row of an endpoint that serves several
 models. CONTEXT is the model's window in tokens, in thousands (`131k`) and from a million up
 in millions (`1.0M`); the monitor's context tile shows a large window the same way. JOBS counts the sessions localagents has there as `running` and other clients' requests
-as `foreign`. If the job database cannot be read those three columns show `-` and the reason
-goes to stderr. `--json` prints what `list_models(brief=true)` returns, without its `valid_s`.
-The exit status is 0 when at least one model server is up, 1 when none is, and 2 when the
+as `foreign`. If the job database cannot be read those three columns show `-`, the mark is left
+out and the reason goes to stderr. `--json` prints what `list_models(brief=true)` returns, without
+its `valid_s`. The exit status is 0 when at least one model server is up, 1 when none is, and 2 when the
 config cannot be read or `--config` names no file. A router entry that answers while every
 server behind it is down still shows as up in the table, and the status is 1.
 
@@ -145,7 +154,7 @@ server behind it is down still shows as up in the table, and the status is 1.
 
 | tool | what it does |
 |---|---|
-| `list_models` | endpoints with live health (`host` up/down separately from the endpoint), served ids, context window, slot occupancy, and each served model's `record` of the last 30 days; `brief=true` returns a short form with one entry per served model |
+| `list_models` | endpoints with live health (`host` up/down separately from the endpoint), served ids, context window, slot occupancy, and each served model's `record` of the last 30 days and `calibration`; `brief=true` returns a short form with one entry per served model |
 | `run_agent` | start a job: `task`, `model`, `endpoint`, `harness` (`claude-code`/`opencode`), `cwd`, `isolation` (`none`/`worktree`), `wait_s`, `timeout_s`, `max_turns`, `permission_mode`, `allowed_tools`, `system_prompt_append`, `resume_job`, `background_tasks`, `effort` (`low`/`medium`/`high`), `sampling`, `priority`, and the router's `admit`, `tolerance` and `avoid_job` ([router.md](router.md)) |
 | `verdict` | record whether you accepted a finished job's work: `job_id`, `accepted`. One per job, and a second replaces the first |
 | `wait_job` / `wait_jobs` / `cancel_job` | the waits block on any server's job — another server's is polled from its row in the shared database — reporting progress while they block; `wait_jobs` takes several ids (`mode` all/any); `cancel_job` stops a job this server started and returns its final record once the session's teardown has settled it (up to two minutes, with progress; a `note` says when it has not) |

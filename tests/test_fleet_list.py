@@ -6,12 +6,13 @@ shape; the command's exit statuses run through ``main`` with the view stood in f
 import asyncio
 import json
 import sys
+import unicodedata
 
 import pytest
 
 import localagents
 from localagents import db, fleet_list, jobs, server
-from localagents.hub import boot, fleet
+from localagents.hub import boot, calibration_state, fleet
 from localagents.registry import Registry
 from localagents.router import dispatch
 
@@ -114,6 +115,79 @@ def test_without_session_facts_the_stores_columns_are_dashes():
     view = _view({"box-a": _up({"m1": 131_072}, sessions=None)},
                  facts_error="OperationalError: database is locked")
     assert _rows(view) == [["box-a", "llama.cpp", "up", "m1", "131k", "-", "-", "-"]]
+
+
+def _calibrated(**states):
+    """A view of one endpoint whose models stand in the given calibration states."""
+    e = _up({m: 131_072 for m in states})
+    e["calibration"] = {m: {"state": s, "at": None if s == "none" else 1.0} for m, s in states.items()}
+    return {"box-a": e}
+
+
+FOUR = {"m1": "none", "m2": "calibrated", "m3": "needs_recalibration", "m4": "calibrating"}
+
+
+def test_the_state_word_carries_the_models_calibration_glyph():
+    rows = [line.split("  ") for line in fleet_list.render(_view(_calibrated(**FOUR))).splitlines()[1:5]]
+    cells = [[c.strip() for c in r if c.strip()] for r in rows]
+    assert [(c[2], c[3]) for c in cells] == [("up ●", "m1"), ("up ◉", "m2"), ("up ◎", "m3"), ("up ◌", "m4")]
+    assert set(fleet_list.GLYPHS) == set(calibration_state.STATES)
+
+
+def test_without_the_calibration_fact_the_state_word_stands_alone():
+    e = _up({"m1": 131_072, "m2": 131_072})
+    assert [r[2] for r in _rows(_view({"box-a": e}))] == ["up", "up"]
+    e["calibration"] = {"m2": {"state": "calibrated", "at": 1.0}}  # known for one model only
+    assert [r[2:4] for r in _rows(_view({"box-a": e}))] == [["up", "m1"], ["up ◉", "m2"]]
+    assert _rows(_view({"box-a": {**_up({}), "calibration": {}}}))[0][2] == "up"  # serving nothing
+
+
+@pytest.mark.parametrize("value", [{}, {"state": "bogus"}, {"state": None}, None, "calibrated", 7, ["calibrated"]])
+def test_a_calibration_value_that_is_not_one_of_the_four_states_is_no_fact(value):
+    """Review of the build (probe 3): a state outside the four raised KeyError and a string
+    TypeError, taking the whole table down. Anything but a mapping with a known state prints the
+    bare word."""
+    e = _up({"m1": 131_072, "m2": 131_072})
+    e["calibration"] = {"m1": value, "m2": {"state": "calibrated", "at": 1.0}}
+    assert [r[2] for r in _rows(_view({"box-a": e}))] == ["up", "up ◉"]
+
+
+def test_the_glyph_widens_no_other_column_and_rows_stay_aligned():
+    with_glyphs = _calibrated(**FOUR)
+    without = {"box-a": {k: v for k, v in with_glyphs["box-a"].items() if k != "calibration"}}
+    lines = fleet_list.render(_view(with_glyphs)).splitlines()
+    plain = fleet_list.render(_view(without)).splitlines()
+    assert lines[0] == plain[0]  # the header, so every column's width, is what it was
+    at = lines[0].index("MODEL")
+    for line, bare, model in zip(lines[1:5], plain[1:5], FOUR):
+        assert line.index(model) == at and len(line) == len(bare)
+        # one terminal cell each: not wide, not a combining mark, not an emoji by default
+        glyph = line[lines[0].index("STATE") + 3]
+        assert glyph in fleet_list.GLYPHS.values() and unicodedata.east_asian_width(glyph) in "NA"
+        assert not unicodedata.combining(glyph)
+
+
+def test_a_down_row_and_a_router_row_carry_no_glyph():
+    states = {"m1": {"state": "calibrated", "at": 1.0}, "auto": {"state": "calibrated", "at": 1.0}}
+    view = _view({"box-b": {**_down("gone"), "calibration": states},
+                  "auto": {**_router([131_072]), "calibration": states}})
+    assert [r[2] for r in _rows(view)] == ["down", "up"]
+
+
+def test_json_carries_calibration_per_model(monkeypatch, capsys):
+    view = _view(_calibrated(**FOUR))
+    assert _main(monkeypatch, view, "--json") == 0
+    printed = json.loads(capsys.readouterr().out)
+    assert printed == fleet.brief(view)
+    assert [(m["model"], m["calibration"]["state"]) for m in printed["models"]] == list(FOUR.items())
+
+
+def test_help_names_the_glyphs(capsys):
+    with pytest.raises(SystemExit):
+        fleet_list.main(["--help"])
+    said = " ".join(capsys.readouterr().out.split())
+    for glyph in fleet_list.GLYPHS.values():
+        assert glyph in said
 
 
 def test_no_endpoints_is_one_sentence_with_the_config(tmp_path, monkeypatch):
@@ -288,7 +362,7 @@ def test_the_command_over_the_real_view_and_store(box, monkeypatch, capsys):
         out = capsys.readouterr()
         assert out.err == ""
         lines = out.out.splitlines()
-        assert lines[1].split() == ["box-a", "llama.cpp", "up", QWEN, "262k", "1/2", "free", "1", "1", "running"]
+        assert lines[1].split() == ["box-a", "llama.cpp", "up", "●", QWEN, "262k", "1/2", "free", "1", "1", "running"]
         assert lines[2].endswith("down   (box-a reachable, port 8080 no response)")
         assert lines[4] == f"1 of 2 up · config {box}"
 

@@ -457,6 +457,7 @@
     return h("div", { class: "ep-detail-head endpoint state-" + ep.state, "data-endpoint": ep.name }, [
       back,
       h("div", { class: "ep-head" }, [
+        M.stateDot(ep.state, ep.calibration),
         h("h2", { class: "ep-title", text: ep.name }),
         h("span", { class: "tag", text: ep.backend }),
         h("span", { class: "ep-state", text: ep.state }),
