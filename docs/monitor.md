@@ -120,6 +120,11 @@ Hovering the dot says both in words, with the date of the calibration. The same 
 endpoint's own page. An endpoint that serves several models shows the first one's ring;
 `localagents list` has a mark for each.
 
+If a ring keeps pulsing after a calibration has plainly ended, the run died partway (a
+misconfigured model server is the usual cause) inside an MCP session that is still open. The
+page reads the run as live for as long as that session is. Reconnect that MCP server, with
+`/mcp` in Claude Code, and the ring settles within about a minute.
+
 Under the cards is the **Recent jobs** table: running and queued jobs, then the last ten
 finished. Each row has a status pill — one of them is `lost`, for a job whose MCP server
 stopped beating — and the numbers from the status line: where it ran, how long, turns,
